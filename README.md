@@ -1,3 +1,5 @@
+<img src="docs/mame4p-logo.png" alt="MAME4P logo" width="200">
+
 # MAME4P
 
 MAME4P is an unofficial fork of MAME 0.289 for Macs with Apple silicon and macOS 15 or later. It improves the emulation of a number of arcade boards. **[FORK.md](FORK.md) lists all changes**, how they were tested, who they come from, and how to build the program.
