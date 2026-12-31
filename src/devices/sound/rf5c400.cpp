@@ -5,10 +5,81 @@
 
     Written by Ville Linde
     Improvements by the hoot development team
+
+    There is no documentation for this chip.  The detailed model (see
+    set_detailed) goes by the sound program of the Konami Cobra, NWK-TR and
+    Hornet games, which is a GS compatible synthesiser: what it writes for
+    well-known GS settings tells what the registers mean.  The numbers come
+    from recordings of the line output of two real boards, running Racing Jam:
+    Chapter II and Gradius IV.  Over the first minute of Gradius IV (a jingle,
+    the title music and the demo), both the sum and the difference of the two
+    channels are within 1 to 2 dB of the board in all parts of the spectrum.
+
+    - Volumes, pan and effect sends are attenuations, with 16 steps for a
+      factor of 2 (6 dB).  The program has a table with the same 256 steps for
+      the volume of the music, which it scales outside of this chip.  With
+      them the centre of its pan table is at -3 dB, and a GS volume of 64 at
+      -12 dB, as they should be.
+
+    - Samples are interpolated linearly.
+
+    - Attack and release times are a number from 1 to 31, or 32 times that
+      number if bit 7 is set: the program goes on with 0x81 after 0x1f.  Both
+      are exponential.  An attack of 0x8a gains 66 dB per second and takes
+      0.86 seconds.  The end of a release is a bit faster, as if it went for a
+      level of -1/128.
+      TODO: the times of the release that were measured (see release_samples)
+      aren't quite proportional to the number, and only one attack was.
+
+    - Channel register 0x10 has the cutoff of the low-pass filter in bits 0 to
+      9, from 0 for open to 0x34f, and its resonance in bits 10 to 15.  It has
+      two poles (12 dB per octave) with a Q of about 0.7 without resonance.
+      The register is proportional to its time constant: 0x14 is 13.5 kHz and
+      0x43 is 3.2 kHz.
+      TODO: the scale is less certain above 0x43, the recording has no such
+      sound on its own.  The one resonance that was found in a game is 0x1c, in
+      Gradius IV, where the Q is about 1.4.  The scale is a guess.
+
+    - Chorus: both channels read the delay line at an offset that an LFO
+      changes.  It is subtracted from the left channel and added to the right
+      one, so that nothing of it is left in their sum.
+        0x22, 0x24  end of the delay for either channel.  The program sets the
+                    second one 1 lower, but the delays are the same (1025
+                    samples for 0xa041 and 0xa040).
+        0x23        start of the delay.  The program subtracts 2 for each step
+                    of the depth, so that must be how far the LFO goes.
+        0x2c        level (0x1000 = 1)
+        0x2e, 0x30  LFO rate, the GS setting as it is.  TODO: unit unverified
+        0x2f, 0x31  LFO depth, 32 for each step of the GS setting
+
+    - Reverb: comparing the sum of the two channels of the Gradius IV board, or
+      what is in it of the sound without effects, with their difference gives
+      the response of the effects, and it has few enough echoes to take it
+      apart.  The reverb is a delay, two all-pass filters and four comb filters
+      with one output for either channel (a Schroeder reverb).  After removing
+      these from the response, only noise is left.
+        0x20        time, 0 to 23 for GS settings from 0 to 127.  It is the
+                    feedback of the comb filters: 0.59 for 5, 0.77 for 11 and
+                    0.83 for 14, or 1.2, 2.3 and 3.1 seconds.
+        0x21        end of the delay: 0x5e25 Room 1 and 2, 0x6799 Room 3 and
+                    Hall 1, 0x6429 Hall 2, 0x7000 Plate, 0x8000 Delay, 0x9000
+                    Panning Delay
+        0x2b        level (0x1000 = 1)
+        0x32        low-pass filter in front of the reverb, 0 to 7, for each of
+                    its two poles
+        0x27        level of the chorus in the reverb.  This doesn't go through
+                    the filters, it makes a few echoes of its own.  Those on
+                    the left are of the sound plus the chorus, those on the
+                    right of the sound minus the chorus.
+      TODO: only the first two types were measured.  The two delays probably
+      have feedback of their own.
 */
 
 #include "emu.h"
 #include "rf5c400.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace {
 
@@ -29,6 +100,12 @@ void init_static_tables()
 		pan_table[i] = sqrt(double(0x47 - i)) / sqrt(double(0x47));
 	}
 }
+
+
+// low-pass filter: sin(pi * cutoff frequency / sample rate) = CUTOFF_SCALE / register
+constexpr float CUTOFF_SCALE = 15.5f;
+constexpr float FILTER_DAMPING = 1.47f;     // 1 / Q without resonance
+constexpr float RESONANCE_SCALE = 26.0f;    // steps for a factor of 2
 
 
 /* PCM type */
@@ -188,6 +265,50 @@ void rf5c400_device::device_start()
 	save_item(STRUCT_MEMBER(m_channels, env_scale));
 
 	m_stream = stream_alloc(0, 4, clock() / 384);
+
+	if (m_detailed)
+	{
+		m_attenuation = std::make_unique<float []>(0x100);
+		for (int i = 0; i < 0x100; i++)
+			m_attenuation[i] = (i < 0xff) ? exp2f(-i / 16.0f) : 0.0f;
+
+		m_cutoff = std::make_unique<float []>(0x400);
+		for (int i = 0; i < 0x400; i++)
+		{
+			float const x = CUTOFF_SCALE / std::max(i, 1);
+			m_cutoff[i] = (x < 1.0f) ? tanf(asinf(x)) : 0.0f; // 0: open
+		}
+
+		m_chorus_line = make_unique_clear<float []>(CHORUS_SIZE);
+		m_echo_line = make_unique_clear<float []>(2 * ECHO_SIZE);
+		m_reverb_delay = make_unique_clear<float []>(REVERB_DELAY_SIZE);
+		m_allpass_line = make_unique_clear<float []>(2 * ALLPASS_SIZE);
+		m_comb_line = make_unique_clear<float []>(COMBS * COMB_SIZE);
+		m_lfo_phase[1] = 0x40000000;
+		update_reverb_settings();
+
+		save_item(STRUCT_MEMBER(m_channels, filter));
+		save_item(NAME(m_effect_regs));
+		save_item(NAME(m_effect_tail));
+		save_item(NAME(m_effect_pos));
+		save_pointer(NAME(m_chorus_line), CHORUS_SIZE);
+		save_item(NAME(m_lfo_phase));
+		save_pointer(NAME(m_echo_line), 2 * ECHO_SIZE);
+		save_pointer(NAME(m_reverb_delay), REVERB_DELAY_SIZE);
+		save_pointer(NAME(m_allpass_line), 2 * ALLPASS_SIZE);
+		save_pointer(NAME(m_comb_line), COMBS * COMB_SIZE);
+		save_item(NAME(m_reverb_input));
+	}
+}
+
+//-------------------------------------------------
+//  device_post_load - device-specific post-load
+//-------------------------------------------------
+
+void rf5c400_device::device_post_load()
+{
+	if (m_detailed)
+		update_reverb_settings();
 }
 
 //-------------------------------------------------
@@ -207,6 +328,12 @@ void rf5c400_device::device_clock_changed()
 
 void rf5c400_device::sound_stream_update(sound_stream &stream)
 {
+	if (m_detailed)
+	{
+		update_detailed(stream);
+		return;
+	}
+
 	int i, ch;
 	uint64_t start, end, loop;
 	uint64_t pos;
@@ -345,6 +472,321 @@ void rf5c400_device::rom_bank_pre_change()
 	m_stream->update();
 }
 
+
+/*****************************************************************************
+    DETAILED MODEL
+*****************************************************************************/
+
+namespace {
+
+// the level that an attack starts with, and the part of its level that it gains with every sample
+constexpr double ATTACK_START = 1.0 / 709.0;
+
+double attack_step(uint8_t rate)
+{
+	int32_t const time = (rate & 0x80) ? ((rate & 0x7f) * 32) : rate;
+	return 1.0 / (std::max(time, 1) * 18.1);
+}
+
+// samples that a released note takes to get 8.7 dB quieter (a factor of e)
+constexpr double RELEASE_END = -1.0 / 128.0;
+
+double release_samples(uint8_t rate)
+{
+	if (!(rate & 0x80))
+		return std::max<int32_t>(rate, 1) * 27.0;
+
+	// measured, and straight lines in between
+	static constexpr struct { int32_t rate; double samples; } TIMES[] = {
+			{ 0x00, 5400.0 }, { 0x02, 5800.0 }, { 0x0c, 7700.0 }, { 0x11, 14700.0 }, { 0x1b, 23300.0 }, { 0x34, 33300.0 }, { 0x7f, 63300.0 } };
+	int32_t const number = rate & 0x7f;
+	unsigned i = 1;
+	while (number > TIMES[i].rate)
+		i++;
+	double const fraction = double(number - TIMES[i - 1].rate) / (TIMES[i].rate - TIMES[i - 1].rate);
+	return TIMES[i - 1].samples + ((TIMES[i].samples - TIMES[i - 1].samples) * fraction);
+}
+
+// approximates sin(2 * pi * phase / 2^32)
+inline float lfo_value(uint32_t phase)
+{
+	float const x = int32_t(phase) * (1.0f / 2147483648.0f);
+	return 4.0f * x * (1.0f - fabsf(x));
+}
+
+} // anonymous namespace
+
+
+//-------------------------------------------------
+//  update_detailed - render samples in blocks
+//-------------------------------------------------
+
+void rf5c400_device::update_detailed(sound_stream &stream)
+{
+	for (int done = 0; done < stream.samples(); )
+	{
+		int const samples = std::min<int>(stream.samples() - done, BLOCK_SIZE);
+		float left[BLOCK_SIZE] = { };
+		float right[BLOCK_SIZE] = { };
+		float chorus[BLOCK_SIZE] = { };
+		float reverb[BLOCK_SIZE] = { };
+
+		for (rf5c400_channel &channel : m_channels)
+		{
+			if (channel.env_phase != PHASE_NONE)
+				render_channel(channel, samples, left, right, chorus, reverb);
+		}
+
+		render_effects(samples, left, right, chorus, reverb);
+
+		for (int i = 0; i < samples; i++)
+		{
+			stream.put(0, done + i, left[i]);
+			stream.put(1, done + i, right[i]);
+			stream.put(2, done + i, 0);
+			stream.put(3, done + i, 0);
+		}
+		done += samples;
+	}
+}
+
+
+//-------------------------------------------------
+//  render_channel - add the output of a channel,
+//  and what it sends to the effects
+//-------------------------------------------------
+
+void rf5c400_device::render_channel(rf5c400_channel &channel, int samples, float *left, float *right, float *chorus, float *reverb)
+{
+	uint32_t const start = (uint32_t(channel.startH & 0xff00) << 8) | channel.startL;
+	uint32_t const end = (uint32_t(channel.endHloopH & 0x00ff) << 16) | channel.endL;
+	uint32_t const loop = (uint32_t(channel.endHloopH & 0xff00) << 8) | channel.loopL;
+	uint16_t const type = (channel.volume >> 8) & TYPE_MASK;
+	if (start == end)
+		return;
+
+	float const volume = m_attenuation[channel.volume & 0xff] * (0.5f / 32768.0f);
+	float const left_volume = m_attenuation[channel.pan & 0xff];
+	float const right_volume = m_attenuation[channel.pan >> 8];
+	float const chorus_volume = m_attenuation[channel.effect >> 8];
+	float const reverb_volume = m_attenuation[channel.effect & 0xff];
+
+	// two-pole low-pass filter
+	float const g = m_cutoff[channel.cutoff & 0x3ff];
+	float const damping = FILTER_DAMPING * exp2f(-float(channel.cutoff >> 10) / RESONANCE_SCALE);
+	float const a1 = 1.0f / (1.0f + (g * (g + damping)));
+	float const a2 = g * a1;
+	float const a3 = g * a2;
+
+	auto const fetch =
+			[this, type] (uint32_t address) -> float
+			{
+				int32_t sample = int16_t(read_word(address << 1));
+				switch (type)
+				{
+					case TYPE_16:                               break;
+					case TYPE_8LOW:  sample = int16_t(sample << 8);  break;
+					case TYPE_8HIGH: sample = int16_t(sample & 0xff00); break;
+					default:         sample = 0;                break;
+				}
+				return (sample < 0) ? (sample ^ 0x7fff) : sample;   // sign and magnitude
+			};
+
+	uint32_t address = ~uint32_t(0);
+	float sample0 = 0.0f, sample1 = 0.0f;
+
+	for (int i = 0; i < samples; i++)
+	{
+		// interpolate between two samples
+		uint32_t const new_address = channel.pos >> 16;
+		if (new_address != address)
+		{
+			sample0 = (new_address == (address + 1)) ? sample1 : fetch(new_address);
+			address = new_address;
+			uint32_t const next = (address < end) ? (address + 1) : std::max((end + 1 - loop) & 0xffffff, start);
+			sample1 = fetch(next);
+		}
+		float sample = sample0 + ((sample1 - sample0) * float(channel.pos & 0xffff) * (1.0f / 65536.0f));
+
+		if (g != 0.0f)
+		{
+			float const high = sample - channel.filter[1];
+			float const band = (a1 * channel.filter[0]) + (a2 * high);
+			sample = channel.filter[1] + (a2 * channel.filter[0]) + (a3 * high);
+			channel.filter[0] = (2.0f * band) - channel.filter[0];
+			channel.filter[1] = (2.0f * sample) - channel.filter[1];
+		}
+		else
+		{
+			channel.filter[0] = 0.0f;
+			channel.filter[1] = sample;
+		}
+
+		if (channel.env_phase == PHASE_ATTACK)
+		{
+			channel.env_level += channel.env_level * channel.env_step;
+			if (channel.env_level >= 1.0)
+			{
+				channel.env_phase = PHASE_DECAY;
+				channel.env_level = 1.0;
+				channel.env_step = ((channel.decay & 0x0080) || (channel.decay == 0x100)) ? 0.0 : m_env_tables.dr(channel);
+			}
+		}
+		else
+		{
+			channel.env_level += (channel.env_phase == PHASE_RELEASE) ? ((channel.env_level - RELEASE_END) * channel.env_step) : channel.env_step;
+			if (channel.env_level <= 1.0 / 65536.0)
+			{
+				channel.env_phase = PHASE_NONE;
+				channel.env_level = 0.0;
+				channel.env_step = 0.0;
+				return;
+			}
+		}
+
+		float const out = sample * volume * float(channel.env_level);
+		left[i] += out * left_volume;
+		right[i] += out * right_volume;
+		chorus[i] += out * chorus_volume;
+		reverb[i] += out * reverb_volume;
+
+		channel.pos += channel.step;
+		if ((channel.pos >> 16) > end)
+		{
+			channel.pos = (channel.pos - (uint64_t(loop) << 16)) & 0xffffffffffULL;
+			channel.pos = std::max(channel.pos, uint64_t(start) << 16);
+		}
+	}
+}
+
+
+//-------------------------------------------------
+//  render_effects - add chorus and reverb
+//-------------------------------------------------
+
+void rf5c400_device::render_effects(int samples, float *left, float *right, float *chorus, float *reverb)
+{
+	// nothing to do when everything has died away
+	for (int i = 0; i < samples; i++)
+	{
+		if ((chorus[i] != 0.0f) || (reverb[i] != 0.0f))
+		{
+			m_effect_tail = m_stream->sample_rate() * 10;
+			break;
+		}
+	}
+	if (m_effect_tail <= 0)
+		return;
+	m_effect_tail -= samples;
+	if (m_effect_tail <= 0)
+	{
+		std::fill_n(m_chorus_line.get(), CHORUS_SIZE, 0.0f);
+		std::fill_n(m_echo_line.get(), 2 * ECHO_SIZE, 0.0f);
+		std::fill_n(m_reverb_delay.get(), REVERB_DELAY_SIZE, 0.0f);
+		std::fill_n(m_allpass_line.get(), 2 * ALLPASS_SIZE, 0.0f);
+		std::fill_n(m_comb_line.get(), COMBS * COMB_SIZE, 0.0f);
+		std::fill_n(&m_reverb_input[0][0], 3 * 2, 0.0f);
+		return;
+	}
+
+	float const chorus_level = m_effect_regs[0x2c] * (1.0f / 4096.0f);
+	float const chorus_to_reverb = m_effect_regs[0x27] * (1.0f / 4096.0f);
+	float const reverb_level = m_effect_regs[0x2b] * (1.0f / 4096.0f);
+	float const delay[2] = { float(uint16_t(m_effect_regs[0x22] - m_effect_regs[0x23])), float(uint16_t(m_effect_regs[0x24] - m_effect_regs[0x23] + 1)) };
+	float const depth[2] = { m_effect_regs[0x2f] * (1.0f / 16.0f), m_effect_regs[0x31] * (1.0f / 16.0f) };
+	uint32_t const rate[2] = { uint32_t(m_effect_regs[0x2e]) << 14, uint32_t(m_effect_regs[0x30]) << 14 };
+
+	// echoes of the chorus: three for either channel, the last one goes back to the start
+	static constexpr struct { uint16_t delay; float level; } ECHOES[2][3] = {
+			{ { 1612, 2.00f }, { 2196, 2.48f }, { 3346, 3.84f } },
+			{ { 1918, 1.44f }, { 2295, 2.40f }, { 2904, 5.36f } } };
+	static constexpr float ECHO_FEEDBACK = -0.16f;
+
+	static constexpr struct { uint16_t length; float level; } ALLPASS[2] = { { 974, 0.7f }, { 1219, 0.6f } };
+	static constexpr struct { uint16_t length, output[2]; } COMB[COMBS] = {
+			{ 2979, { 1102, 2198 } },
+			{ 3361, { 5776, 4931 } },
+			{ 3992, { 4439, 3534 } },
+			{ 4673, { 2609, 2003 } } };
+	static constexpr float COMB_LEVEL = 0.172f;
+
+	for (int i = 0; i < samples; i++)
+	{
+		// chorus
+		m_chorus_line[m_effect_pos % CHORUS_SIZE] = chorus[i];
+		float out[2];
+		for (int side = 0; side < 2; side++)
+		{
+			float const offset = std::clamp(delay[side] + (depth[side] * lfo_value(m_lfo_phase[side])), 0.0f, float(CHORUS_SIZE - 2));
+			m_lfo_phase[side] += rate[side];
+			uint32_t const whole = uint32_t(offset);
+			float const newer = m_chorus_line[(m_effect_pos - whole) % CHORUS_SIZE];
+			float const older = m_chorus_line[(m_effect_pos - whole - 1) % CHORUS_SIZE];
+			out[side] = newer + ((older - newer) * (offset - float(whole)));
+		}
+		left[i] -= out[0] * chorus_level;
+		right[i] += out[1] * chorus_level;
+
+		// low-pass filters in front of the reverb
+		float const input[3] = { (chorus[i] + out[1]) * chorus_to_reverb, (chorus[i] - out[0]) * chorus_to_reverb, reverb[i] };
+		for (int j = 0; j < 3; j++)
+		{
+			m_reverb_input[j][0] += (input[j] - m_reverb_input[j][0]) * m_reverb_prefilter[0];
+			m_reverb_input[j][1] += (m_reverb_input[j][0] - m_reverb_input[j][1]) * m_reverb_prefilter[1];
+		}
+
+		// echoes of the chorus
+		float wet[2] = { 0.0f, 0.0f };
+		for (int side = 0; side < 2; side++)
+		{
+			float *const line = &m_echo_line[side * ECHO_SIZE];
+			line[m_effect_pos % ECHO_SIZE] = m_reverb_input[side][1] + (line[(m_effect_pos - ECHOES[side][2].delay) % ECHO_SIZE] * ECHO_FEEDBACK);
+			for (auto const &echo : ECHOES[side])
+				wet[side] += line[(m_effect_pos - echo.delay) % ECHO_SIZE] * echo.level;
+		}
+
+		// the reverb itself: a delay, two all-pass filters
+		m_reverb_delay[m_effect_pos % REVERB_DELAY_SIZE] = m_reverb_input[2][1];
+		float value = m_reverb_delay[(m_effect_pos - m_reverb_predelay) % REVERB_DELAY_SIZE];
+		for (int j = 0; j < 2; j++)
+		{
+			float *const line = &m_allpass_line[j * ALLPASS_SIZE];
+			float const delayed = line[(m_effect_pos - ALLPASS[j].length) % ALLPASS_SIZE];
+			value += delayed * ALLPASS[j].level;
+			line[m_effect_pos % ALLPASS_SIZE] = value;
+			value = delayed - (value * ALLPASS[j].level);
+		}
+
+		// and four comb filters side by side, with an output for either channel
+		for (unsigned j = 0; j < COMBS; j++)
+		{
+			float *const line = &m_comb_line[j * COMB_SIZE];
+			line[m_effect_pos % COMB_SIZE] = value + (line[(m_effect_pos - COMB[j].length) % COMB_SIZE] * m_reverb_feedback);
+			for (int side = 0; side < 2; side++)
+				wet[side] += line[(m_effect_pos - COMB[j].output[side]) % COMB_SIZE] * COMB_LEVEL;
+		}
+
+		left[i] += wet[0] * reverb_level;
+		right[i] += wet[1] * reverb_level;
+
+		m_effect_pos++;
+	}
+}
+
+
+//-------------------------------------------------
+//  update_reverb_settings - work out the reverb
+//  from its registers
+//-------------------------------------------------
+
+void rf5c400_device::update_reverb_settings()
+{
+	m_reverb_feedback = 1.0f - exp2f(-(float(m_effect_regs[0x20] & 0xff) + 3.9f) / 7.0f);
+	m_reverb_predelay = std::clamp<int32_t>(m_effect_regs[0x21] - 0x5e25, 0, REVERB_DELAY_SIZE - 1);
+	for (int i = 0; i < 2; i++)
+		m_reverb_prefilter[i] = exp2f(-0.425f * float((m_effect_regs[0x32] >> (i * 4)) & 0x0f));
+}
+
 /*****************************************************************************/
 
 uint16_t rf5c400_device::rf5c400_r(offs_t offset, uint16_t mem_mask)
@@ -421,8 +863,18 @@ uint16_t rf5c400_device::rf5c400_r(offs_t offset, uint16_t mem_mask)
 
 void rf5c400_device::rf5c400_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
+	// the sample memory can be written to without affecting what is playing
+	if (m_detailed && ((offset < 0x11) || (offset > 0x14)))
+		m_stream->update();
+
 	if (offset < 0x400)
 	{
+		if (m_detailed && (offset >= 0x20) && (offset < std::size(m_effect_regs)))
+		{
+			m_effect_regs[offset] = data;
+			update_reverb_settings();
+		}
+
 		switch(offset)
 		{
 			case 0x00:
@@ -444,6 +896,12 @@ void rf5c400_device::rf5c400_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 						m_channels[ch].env_phase = PHASE_ATTACK;
 						m_channels[ch].env_level = 0.0;
 						m_channels[ch].env_step  = m_env_tables.ar(m_channels[ch]);
+						if (m_detailed)
+						{
+							std::fill(std::begin(m_channels[ch].filter), std::end(m_channels[ch].filter), 0.0f);
+							m_channels[ch].env_level = (m_channels[ch].attack & 0x00ff) ? ATTACK_START : 1.0;
+							m_channels[ch].env_step = (m_channels[ch].attack & 0x00ff) ? attack_step(m_channels[ch].attack >> 8) : 0.0;
+						}
 						break;
 					case 0x40:
 						if (m_channels[ch].env_phase != PHASE_NONE)
@@ -455,7 +913,7 @@ void rf5c400_device::rf5c400_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 							}
 							else
 							{
-								m_channels[ch].env_step = m_env_tables.rr(m_channels[ch]);
+								m_channels[ch].env_step = m_detailed ? (-1.0 / release_samples(m_channels[ch].release >> 8)) : m_env_tables.rr(m_channels[ch]);
 							}
 						}
 						break;

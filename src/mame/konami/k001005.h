@@ -26,9 +26,12 @@ struct k001005_polydata
 	rgb_t fog_color;
 	uint32_t cmd;
 	bool fog_enable;
+	float fog_end_z;
+	float fog_scale;
+	float poly_ooz;     // 1/Z for polygons with a single Z, 0 = per-vertex Z
 };
 
-class k001005_renderer : public poly_manager<float, k001005_polydata, 10>
+class k001005_renderer : public poly_manager<float, k001005_polydata, 8>
 {
 	friend class k001005_device;
 
@@ -47,16 +50,14 @@ public:
 	template<bool UseTexture, bool UseVertexColor>
 	void draw_scanline_generic(int32_t scanline, const extent_t& extent, const k001005_polydata& extradata, int threadid);
 
-	static constexpr int POLY_Z = 0;
-	static constexpr int POLY_FOG = 1;
-	static constexpr int POLY_DIFF = 2;
-	static constexpr int POLY_U = 3;
-	static constexpr int POLY_V = 4;
-	static constexpr int POLY_W = 5;
-	static constexpr int POLY_R = 6;
-	static constexpr int POLY_G = 7;
-	static constexpr int POLY_B = 8;
-	static constexpr int POLY_A = 9;
+	static constexpr int POLY_W = 0;
+	static constexpr int POLY_DIFF = 1;
+	static constexpr int POLY_U = 2;
+	static constexpr int POLY_V = 3;
+	static constexpr int POLY_R = 4;
+	static constexpr int POLY_G = 5;
+	static constexpr int POLY_B = 6;
+	static constexpr int POLY_A = 7;
 
 private:
 	bitmap_rgb32 m_fb[2];

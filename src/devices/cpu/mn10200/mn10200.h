@@ -19,7 +19,11 @@ enum
 	MN10200_PORT1,
 	MN10200_PORT2,
 	MN10200_PORT3,
-	MN10200_PORT4
+	MN10200_PORT4,
+	MN10200_PORT5,
+	MN10200_PORT6,
+
+	MN10200_MAX_PORTS
 };
 
 enum
@@ -44,14 +48,21 @@ public:
 	void io_control_w(offs_t offset, uint8_t data);
 
 	void mn1020012a_internal_map(address_map &map) ATTR_COLD;
+	void mn1020019_internal_map(address_map &map) ATTR_COLD;
 protected:
 	static constexpr unsigned MN10200_NUM_PRESCALERS = 2;
 	static constexpr unsigned MN10200_NUM_TIMERS_8BIT = 10;
 	static constexpr unsigned MN10200_NUM_IRQ_GROUPS = 31;
 
+	// interrupt sources, as group * 4 + position in the group, negative for none
+	struct irq_sources
+	{
+		int8_t timer[MN10200_NUM_TIMERS_8BIT];
+		int8_t ext[MN10200_MAX_EXT_IRQ];
+	};
 
 	// construction/destruction
-	mn10200_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, address_map_constructor program);
+	mn10200_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, address_map_constructor program, unsigned ports, const irq_sources &sources);
 
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
@@ -74,13 +85,15 @@ protected:
 	// device_disasm_interface overrides
 	virtual std::unique_ptr<util::disasm_interface> create_disassembler() override;
 
+	bool m_lazy_timers = false; // only worked out when needed, see timer_sync
+
 private:
 	address_space_config m_program_config;
 	address_space *m_program;
 
 	// i/o handlers
-	devcb_read8::array<5> m_read_port;
-	devcb_write8::array<5> m_write_port;
+	devcb_read8::array<MN10200_MAX_PORTS> m_read_port;
+	devcb_write8::array<MN10200_MAX_PORTS> m_write_port;
 
 	int m_cycles;
 
@@ -95,7 +108,9 @@ private:
 	void take_irq(int level, int group);
 	void check_irq();
 	void check_ext_irq();
+	void request_irq(int source);
 
+	const irq_sources m_irq_sources;
 	uint8_t m_icrl[MN10200_NUM_IRQ_GROUPS];
 	uint8_t m_icrh[MN10200_NUM_IRQ_GROUPS];
 
@@ -109,7 +124,13 @@ private:
 	void refresh_timer(int tmr);
 	void refresh_all_timers();
 	int timer_tick_simple(int tmr);
+	bool timer_running(int tmr) const;
+	int timer_last(int tmr) const;
+	attotime timer_tick(int tmr) const;
+	void timer_sync();
 	TIMER_CALLBACK_MEMBER( simple_timer_cb );
+
+	attotime m_timer_start[MN10200_NUM_TIMERS_8BIT]; // when their counters were up to date
 
 	attotime m_sysclock_base;
 	emu_timer *m_timer_timers[MN10200_NUM_TIMERS_8BIT];
@@ -154,11 +175,14 @@ private:
 	uint8_t m_p3md;
 	uint8_t m_p4;
 
+	const unsigned m_num_ports; // 4, or 7 for the variants with ports 4 to 6
+	void update_high_port(int port);
+
 	struct
 	{
 		uint8_t out;
 		uint8_t dir;
-	} m_port[4];
+	} m_port[MN10200_MAX_PORTS];
 
 	// internal read/write
 	inline uint8_t read_arg8(uint32_t address) { return m_program->read_byte(address); }
@@ -191,9 +215,15 @@ public:
 	mn1020012a_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 };
 
+class mn1020019_device : public mn10200_device
+{
+public:
+	mn1020019_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+};
 
 
 DECLARE_DEVICE_TYPE(MN1020012A, mn1020012a_device)
+DECLARE_DEVICE_TYPE(MN1020019, mn1020019_device)
 
 
 #endif // MAME_CPU_MN10200_MN10200_H

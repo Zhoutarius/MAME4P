@@ -478,6 +478,17 @@ void taito_f3_state::f3_224a(machine_config &config)
 	m_screen->set_visarea(46, 40*8-1 + 46, 31, 31+224-1);
 }
 
+void taito_f3_state::gunlock(machine_config &config)
+{
+	f3_224a(config);
+
+	// The manual of RayForce connects the speakers the other way round than those of other games
+	// (S connector pin 1 is left here, but right for Puzzle Bobble 4).
+	m_taito_en->reset_routes();
+	m_taito_en->add_route(0, "speaker", 1.0, 1);
+	m_taito_en->add_route(1, "speaker", 1.0, 0);
+}
+
 void taito_f3_state::f3_224b(machine_config &config)
 {
 	f3(config);
@@ -4664,10 +4675,10 @@ GAME( 1993, trstaroj,   trstar,   f3,      f3, taito_f3_state, init_trstaroj, RO
 GAME( 1993, prmtmfgt,   trstar,   f3,      f3, taito_f3_state, init_trstaroj, ROT0,   "Taito America",          "Prime Time Fighter (Ver 2.1A 1993/05/21) (New Version)", 0 )
 GAME( 1993, prmtmfgto,  trstar,   f3,      f3, taito_f3_state, init_trstaroj, ROT0,   "Taito America",          "Prime Time Fighter (Ver 2.1A 1993/05/21) (Old Version)", 0 )
 
-GAME( 1993, gunlock,    0,        f3_224a, f3, taito_f3_state, init_gunlock,  ROT90,  "Taito",                  "Gunlock (Ver 2.3O 1994/01/20)",  0 )
-GAME( 1993, gunlocko,   gunlock,  f3_224a, f3, taito_f3_state, init_gunlock,  ROT270, "Taito",                  "Gunlock (Ver 2.0O 1993/12/15)",  0 )
-GAME( 1993, rayforcej,  gunlock,  f3_224a, f3, taito_f3_state, init_gunlock,  ROT90,  "Taito",                  "RayForce (Ver 2.3J 1994/01/20)", 0 )
-GAME( 1993, rayforce,   gunlock,  f3_224a, f3, taito_f3_state, init_gunlock,  ROT90,  "Taito America",          "RayForce (Ver 2.3A 1994/01/20)", 0 )
+GAME( 1993, gunlock,    0,        gunlock, f3, taito_f3_state, init_gunlock,  ROT90,  "Taito",                  "Gunlock (Ver 2.3O 1994/01/20)",  0 )
+GAME( 1993, gunlocko,   gunlock,  gunlock, f3, taito_f3_state, init_gunlock,  ROT270, "Taito",                  "Gunlock (Ver 2.0O 1993/12/15)",  0 )
+GAME( 1993, rayforcej,  gunlock,  gunlock, f3, taito_f3_state, init_gunlock,  ROT90,  "Taito",                  "RayForce (Ver 2.3J 1994/01/20)", 0 )
+GAME( 1993, rayforce,   gunlock,  gunlock, f3, taito_f3_state, init_gunlock,  ROT90,  "Taito America",          "RayForce (Ver 2.3A 1994/01/20)", 0 )
 
 GAME( 1993, scfinals,   0,        f3_224a, f3, taito_f3_state, init_scfinals, ROT0,   "Taito",                  "Super Cup Finals (Ver 2.2O 1994/01/13, single PCB)",   0 )
 GAME( 1993, scfinalso,  scfinals, f3_224a, f3, taito_f3_state, init_scfinals, ROT0,   "Taito",                  "Super Cup Finals (Ver 2.1O 1993/11/19, single PCB)",   0 )

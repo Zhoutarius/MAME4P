@@ -24,6 +24,7 @@ protected:
 	TIMER_CALLBACK_MEMBER(empty_tick);
 
 	uint16_t dma_r();
+	uint32_t dma_block_r(uint8_t *buffer, uint32_t bytes);
 	uint16_t command_r(offs_t offset);
 	uint16_t control_r(offs_t offset);
 

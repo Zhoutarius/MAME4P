@@ -20,6 +20,8 @@
 #include "divtlb.h"
 
 #include <algorithm>
+#include <memory>
+#include <unordered_map>
 
 
 /***************************************************************************
@@ -168,6 +170,7 @@ enum
 #define PPCDRC_ACCURATE_SINGLES       0x0004        // do excessive rounding to make single-precision results "accurate"
 #define PPCDRC_FULL_CACHE_FLUSH       0x0008        // completely flush the DRC cache on ICBI.  Should never be necessary now.
 #define PPCDRC_STRICT_601_SELF_MODIFY 0x0010        // check for self-modifying code on 601 in the write handler (fairly large performance impact & does not work with RAM bypass)
+#define PPCDRC_SKIP_IDLE_LOOPS        0x0020        // fast-forward through loops that only wait for an interrupt or for RAM to change (cycle-exact)
 
 // common sets of options
 #define PPCDRC_COMPATIBLE_OPTIONS   (PPCDRC_STRICT_VERIFY | PPCDRC_FLUSH_PC | PPCDRC_ACCURATE_SINGLES)
@@ -237,6 +240,7 @@ public:
 	void ppcdrc_set_options(uint32_t options);
 	void ppcdrc_add_fastram(offs_t start, offs_t end, uint8_t readonly, void *base);
 	void ppcdrc_add_hotspot(offs_t pc, uint32_t opcode, uint32_t cycles);
+	void ppcdrc_discard_code() { m_cache_dirty = true; }    // another CPU or the driver changed code in memory
 
 	virtual TIMER_CALLBACK_MEMBER(decrementer_int_callback);
 	TIMER_CALLBACK_MEMBER(ppc4xx_buffered_dma_callback);
@@ -250,6 +254,7 @@ public:
 	void ppc_cfunc_unimplemented();
 	void ppc_cfunc_ppccom_mismatch();
 	void ppccom_tlb_fill();
+	void compile_time_tlb_fill(offs_t pc);
 	void ppccom_update_fprf();
 	void ppccom_dcstore_callback();
 	void ppccom_execute_tlbie();
@@ -284,6 +289,8 @@ protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 	virtual void device_stop() override ATTR_COLD;
+	virtual void device_pre_save() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 
 	// device_execute_interface overrides
 	virtual uint32_t execute_min_cycles() const noexcept override { return 1; }
@@ -370,9 +377,15 @@ protected:
 		// FP save values
 		double fpscr_op[2];
 
+		// bit pattern of a finite result whose FPRF is not yet in fpscr, or FPRF_RESULT_NONE
+		uint64_t fprf_result;
+
 		uint32_t m_codepage_any;                    // nonzero if any page bit is set (UML-readable)
 		uint32_t m_translation_generation;          // bumped whenever the MMU mapping may have changed (UML-readable)
 		uint32_t m_codewatch_ea;                    // effective address of an in-progress store (601 write-watch)
+
+		uint32_t m_idle_pc;                         // end of the idle loop being run (UML-readable)
+		int m_idle_icount;                          // icount when it was last reached (UML-readable)
 	};
 
 	internal_ppc_state *m_core;
@@ -546,6 +559,8 @@ protected:
 	uint32_t        m_irqstate;
 	emu_timer *     m_buffered_dma_timer[4];
 	int             m_buffered_dma_rate[4];
+	uint8_t         m_dma_request[4];           // request lines of external peripherals, for channels with a rate of 0
+	uint8_t         m_dma_active[4];            // channels that have something left to transfer for them
 
 	// internal stuff
 	std::function<u32 (offs_t)> m_pr32;
@@ -627,12 +642,42 @@ protected:
 	bool code_page_has_code(offs_t addr) const { uint32_t const page = (addr >> 12) & 0xfffff; return BIT(m_codepage_bits[page >> 3], page & 7); }
 	bool invalidate_code_range(offs_t start, offs_t end);
 
+	// 603-family instruction cache flash invalidate (HID0[ICFI]): code can be
+	// replaced by writers the DRC never sees (DMA, another CPU), and software
+	// then invalidates the whole icache instead of issuing icbi.  Keep a copy of
+	// every compiled code page so an ICFI only discards pages whose bytes
+	// actually changed, rather than flushing the entire cache each time.
+	struct code_page_snapshot
+	{
+		uint32_t physbase;
+		bool raw;                           // words hold the page's host memory bytes, not fetched values
+		std::unique_ptr<uint32_t []> words;
+	};
+	std::unordered_map<uint32_t, code_page_snapshot> m_code_snapshots;    // keyed by effective page number
+	void snapshot_code_page(uint32_t page, uint32_t physbase);
+	bool icache_flash_invalidate();
+
 	// reservation granularity
 	uint32_t m_reservation_mask;
 
 	// register mappings
 	uml::parameter   m_regmap[32];                 // parameter to register mappings for all 32 integer registers
 	uml::parameter   m_fdregmap[32];               // parameter to register mappings for all 32 floating point registers
+
+	// floating-point arithmetic instructions, by the way they treat infinities and NaNs
+	enum fp_kind : unsigned
+	{
+		FP_KIND_ADD,
+		FP_KIND_SUB,
+		FP_KIND_MUL,
+		FP_KIND_DIV,
+		FP_KIND_SQRT,
+		FP_KIND_RSQRT,
+		FP_KIND_RES,
+		FP_KIND_MADD,
+		FP_KIND_RSP,
+		FP_KIND_COUNT
+	};
 
 	// subroutines
 	uml::code_handle *   m_entry;                      // entry point
@@ -663,6 +708,9 @@ protected:
 	uml::code_handle *   m_exception[EXCEPTION_COUNT]; // array of exception handlers
 	uml::code_handle *   m_exception_norecover[EXCEPTION_COUNT];   // array of exception handlers
 	uml::code_handle *   m_fpscr_finish;
+	uml::code_handle *   m_fpscr_sync;
+	uml::code_handle *   m_fpscr_summary;
+	uml::code_handle *   m_fp_special[FP_KIND_COUNT];  // infinite or NaN result of an arithmetic instruction
 	uml::code_handle *   m_code_write_reset;           // 601: recompile after a write to compiled code
 
 	// fast RAM
@@ -688,6 +736,22 @@ protected:
 	};
 	uint32_t              m_hotspot_select;
 	hotspot_info        m_hotspot[PPC_MAX_HOTSPOTS];
+
+	// idle loops in the block being compiled
+	struct idle_loop
+	{
+		struct load
+		{
+			uint32_t            base;                       // base register, or 0 if the address is constant
+			uint32_t            offset;                     // displacement, or the constant address
+		};
+
+		offs_t              branch;                     // branch back to the first instruction
+		uint32_t            cycles;                     // cycles taken by one iteration
+		std::vector<load>   loads;                      // memory polled by the loop
+		std::vector<const void *> isyncs;               // instructions outside this block
+	};
+	std::vector<idle_loop> m_idle_loops;
 
 	uint64_t m_debugger_temp;
 
@@ -716,6 +780,7 @@ protected:
 	bool ppc4xx_dma_fetch_transmit_byte(int dmachan, uint8_t *byte);
 	bool ppc4xx_dma_handle_receive_byte(int dmachan, uint8_t byte);
 	void ppc4xx_dma_exec(int dmachan);
+	void ppc4xx_dma_service_request(int dmachan);
 	void ppc4xx_spu_update_irq_states();
 	void ppc4xx_spu_rx_data(uint8_t data);
 	void ppc4xx_spu_timer_reset();
@@ -737,9 +802,11 @@ protected:
 	void static_generate_exception(uint8_t exception, int recover, const char *name);
 	void static_generate_memory_accessor(int mode, int size, bool iswrite, bool ismasked, bool isreserve, const char *name, uml::code_handle *&handleptr, uml::code_handle *masked);
 	void static_generate_swap_tgpr();
+	void static_generate_memory_handlers();
 	void static_generate_lsw_entries(int mode);
 	void static_generate_stsw_entries(int mode);
 	void static_generate_fpscr_finish();
+	void static_generate_fp_special();
 	void generate_set_fmod(drcuml_block &block);
 	void generate_update_mode(drcuml_block &block);
 	void generate_update_cycles(drcuml_block &block, compiler_state *compiler, uml::parameter param, bool allow_exception);
@@ -749,7 +816,10 @@ protected:
 	void generate_sequence_instruction(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	void generate_compute_flags(drcuml_block &block, const opcode_desc *desc, int updatecr, uint32_t xermask, int invertcarry);
 	void generate_shift_flags(drcuml_block &block, const opcode_desc *desc, uint32_t op);
-	void generate_fp_flags(drcuml_block &block, const opcode_desc *desc);
+	template <typename Op> void generate_fp_arith(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, fp_kind kind, Op &&op);
+	void fpscr_sync();
+	void find_idle_loops(const opcode_desc *desclist);
+	void generate_idle_loop_skip(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
 	void generate_branch(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, int source, uint8_t link);
 	void generate_branch_bo(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, uint32_t bo, uint32_t bi, int source, int link);
 	bool generate_opcode(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc);
@@ -840,6 +910,9 @@ public:
 
 	void ppc4xx_set_dma_read_handler(int channel, read32_delegate callback, int rate);
 	void ppc4xx_set_dma_write_handler(int channel, write32sm_delegate callback, int rate);
+
+	// Channels with a rate of 0 don't transfer whole blocks at once, but only while the peripheral asks for data
+	void ppc4xx_set_dma_request(int channel, int state);
 	void ppc4xx_set_dcr_read_handler(read32sm_delegate dcr_read_func);
 	void ppc4xx_set_dcr_write_handler(write32sm_delegate dcr_write_func);
 

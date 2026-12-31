@@ -63,6 +63,8 @@ std::vector<submenu::option> submenu::advanced_options()
 			{ option_type::EMU,  N_("Speed"),                                   OPTION_SPEED },
 			{ option_type::EMU,  N_("Adjust speed to match refresh rate"),      OPTION_REFRESHSPEED },
 			{ option_type::EMU,  N_("Low latency"),                             OPTION_LOWLATENCY },
+			{ option_type::EMU,  N_("Run-ahead frames"),                        OPTION_RUN_AHEAD },
+			{ option_type::EMU,  N_("3D supersampling (M2, HNG64)"),            OPTION_SUPERSAMPLE },
 
 			{ option_type::HEAD, N_("Rotation Options") },
 			{ option_type::EMU,  N_("Rotate"),                                  OPTION_ROTATE },

@@ -33,6 +33,22 @@ public:
 	auto int_handler() { return m_int_handler.bind(); }
 	auto dma_read_handler() { return m_dma_read_handler.bind(); }
 	auto dma_write_handler() { return m_dma_write_handler.bind(); }
+	// DMA channel rolled over to its next buffer (offset = channel)
+	auto dma_rollover_handler() { return m_dma_rollover_handler.bind(); }
+
+	// Host side interface (DMA registers live in Madam, enables in Clio)
+	void frame_sync();
+	void host_dma_w(int channel, int reg, uint32_t data);
+	uint32_t host_dma_r(int channel, int reg);
+	void host_channel_enable_w(uint32_t set_mask, uint32_t clr_mask);
+	void host_fifo_init_w(uint32_t mask);
+	uint16_t host_fifo_status_r(int channel);
+	void host_tick_reset(bool default_period);
+
+	template <unsigned N> void semaphore_delayed_write(s32 param);
+
+	void host_semaphore_w(uint32_t data);
+	void host_semaphore_ack_w(uint16_t data);
 
 	uint16_t read_output_fifo();
 
@@ -55,8 +71,13 @@ public:
 	uint16_t clock_r();
 	void clock_w(uint16_t data);
 	uint16_t noise_r();
+	uint16_t semaphore_status_r();
+	uint16_t semaphore_data_r();
+	void semaphore_data_w(uint16_t data);
+	void semaphore_ack_w(uint16_t data);
 
-	void update_fifo_dma();
+	bool update_fifo_dma();
+	void set_rmap_from_args() { set_rmap(m_core->m_arg0, m_core->m_arg1); }
 	void print_sums() { printf("%04x: %04x\n", (uint16_t)m_core->m_arg0, (uint16_t)m_core->m_arg1); }
 	void print_branches() { printf("Branch: %d %d %d %d %d\n", m_core->m_arg0 ? 1 : 0, m_core->m_arg1 ? 1 : 0, m_core->m_arg2 ? 1 : 0, m_core->m_arg3 ? 1 : 0, m_core->m_arg4 ? 1 : 0); }
 	void print_value() { printf("Value is %08x\n", m_core->m_arg0); }
@@ -88,6 +109,10 @@ protected:
 	virtual uint32_t execute_min_cycles() const noexcept override;
 	virtual uint32_t execute_max_cycles() const noexcept override;
 	virtual void execute_run() override;
+	void update_ticks();
+	void execute_one(bool check_debugger, bool idle_skip);
+	bool can_run_decoded() const { return bool(m_decoded); }
+	void execute_run_decoded();
 
 	// device_memory_interface implementation
 	virtual space_config_vector memory_space_config() const override;
@@ -156,27 +181,44 @@ private:
 	devcb_write_line    m_int_handler;
 	devcb_read8         m_dma_read_handler;
 	devcb_write8        m_dma_write_handler;
+	devcb_write32       m_dma_rollover_handler;
+
+	uint16_t    m_semaphore_status;
+	uint16_t    m_semaphore_data;
+
+	// Audio frame model
+	uint32_t    m_frame_period;
+	int32_t     m_frame_counter;
+	bool        m_frame_sync;
+	uint16_t    m_tick;
+	uint16_t fifo_peek_r(offs_t offset);
+	void fifo_head_w(offs_t offset, uint16_t data);
+	uint16_t fifo_status_r(offs_t offset);
+	uint16_t outfifo_status_r(offs_t offset);
+	uint16_t fifo_pop_r(offs_t offset);
+	void outfifo_w(offs_t offset, uint16_t data);
+	uint16_t tick_r();
+	void tick_w(uint16_t data);
+	void new_frame();
 
 	// Internal functions
 	uint16_t read_op(offs_t pc);
-	inline uint16_t read_data(offs_t addr);
-	inline void write_data(offs_t addr, uint16_t data);
+	uint16_t read_data(offs_t addr);
+	void write_data(offs_t addr, uint16_t data);
 
-	inline void update_pc();
-	inline void update_ticks();
-	inline void exec_control();
-	inline void exec_super_special();
-	inline void exec_special();
-	inline void exec_branch();
-	inline void exec_complex_branch();
-	inline void exec_arithmetic();
+	void update_pc();
+	void exec_control();
+	void exec_super_special();
+	void exec_special();
+	void exec_branch();
+	void exec_complex_branch();
+	void exec_arithmetic();
 	void parse_operands(uint32_t numops);
 	uint16_t read_next_operand();
 	void write_next_operand(uint16_t value);
-	inline void push_pc();
-	inline uint16_t pop_pc();
-	inline void set_rbase(uint32_t base, uint32_t addr);
-	inline uint16_t translate_reg(uint16_t reg);
+	void push_pc();
+	uint16_t pop_pc();
+	uint16_t translate_reg(uint16_t reg);
 
 	void process_next_dma(int32_t channel);
 	void service_input_dma(int32_t channel);
@@ -202,6 +244,9 @@ protected:
 	uint32_t read_ext_control(offs_t offset);
 	void write_ext_control(offs_t offset, uint32_t data);
 
+	void set_rbase(uint32_t base, uint32_t addr);
+	void set_rmap(uint32_t rmap, uint32_t rbase);
+
 	bool m_isdrc;
 
 	// Address spaces
@@ -220,6 +265,8 @@ private:
 		uint16_t    m_stack[PC_STACK_DEPTH];
 		uint32_t    m_stack_ptr;
 		uint16_t    m_rbase[4];
+		uint32_t    m_rmap;
+		uint32_t    m_rbase_xor;
 		uint32_t    m_acc;
 		uint32_t    m_tclock;
 
@@ -253,8 +300,67 @@ private:
 		// External control registers
 		uint32_t    m_dspx_control;
 	};
+protected:
 	dspp_internal_state* m_core;
+private:
 	dspp_internal_state m_local_core; // for non-DRC mode
+
+	// Idle-loop skipping (interpreter only) - see check_idle_loop()
+	void check_idle_loop(uint16_t loop_pc);
+	void skip_idle_loop();
+	virtual bool idle_safe_read(offs_t addr) const { return false; }
+protected:
+	int32_t     m_idle_pc;
+private:
+	bool        m_idle_dirty;
+	bool        m_idle_armed;
+
+	// Plain RAM at the bottom of the data space, read and written directly
+	// instead of through the address space (0 words when the map has no such RAM)
+	uint16_t *  m_data_ram = nullptr;
+	uint32_t    m_data_ram_words = 0;
+
+	// Instructions decoded in advance (interpreter only) - see execute_run_decoded()
+	enum : uint8_t
+	{
+		DECODED_NONE,           // not looked at yet
+		DECODED_OTHER,          // needs the full interpreter
+		DECODED_NOP,
+		DECODED_JUMP,
+		DECODED_JSR,
+		DECODED_RTS,
+		DECODED_MOVED,
+		DECODED_BRANCH,
+		DECODED_COMPLEX_BRANCH,
+		DECODED_ARITHMETIC,     // only reads RAM and immediate values
+		DECODED_ARITHMETIC_IO   // reads at least one device register
+	};
+
+	static const uint32_t CODE_WORDS = 0x400;
+	static const uint32_t MAX_DECODED_OPERANDS = 5;
+	static const uint16_t NO_ADDRESS = 0xffff;
+
+	struct decoded_op
+	{
+		uint8_t         type = DECODED_NONE;
+		uint8_t         numops = 0;                                 // operand words after the opcode
+		uint16_t        next = 0;                                   // address of the next instruction
+		uint16_t        op = 0;                                     // opcode
+		uint16_t        dest = NO_ADDRESS;                          // branch target, or data address to write to
+		bool            writeback = false;                          // dest was given by a write-back flag
+		uint16_t        imm[MAX_DECODED_OPERANDS] = { };            // immediate values
+		uint16_t        addr[MAX_DECODED_OPERANDS] = { };           // addresses, or NO_ADDRESS for an immediate value
+		const uint16_t *src[MAX_DECODED_OPERANDS] = { };            // where to read each operand, if it isn't a device register
+	};
+
+	void decode_op(uint16_t pc);
+	template <bool Io> void exec_decoded_arithmetic(const decoded_op &d);
+
+	const uint16_t *                m_code_ram = nullptr;
+	std::unique_ptr<uint16_t []>    m_decoded_code;     // program memory as it was when decoded
+	std::unique_ptr<decoded_op []>  m_decoded;
+	bool                            m_dma_check;        // set if the DMA channels may need service
+	dspp_internal_state m_idle_state;
 
 	// DMA
 	struct fifo_dma
@@ -272,13 +378,13 @@ private:
 		uint32_t    m_dma_ptr;
 		uint32_t    m_dspi_ptr;
 		uint32_t    m_depth;
-	} m_fifo_dma[NUM_DMA_CHANNELS];
+	} m_fifo_dma[NUM_DMA_CHANNELS] = { };
 
 	// Oscillator
-	uint32_t    m_last_frame_clock;
-	uint32_t    m_last_osc_count;
-	uint32_t    m_osc_phase;
-	uint32_t    m_osc_freq;
+	uint32_t    m_last_frame_clock = 0;
+	uint32_t    m_last_osc_count = 0;
+	uint32_t    m_osc_phase = 0;
+	uint32_t    m_osc_freq = 0;
 
 	// Output FIFO
 	uint16_t    m_outputs[NUM_OUTPUTS];
@@ -397,7 +503,15 @@ public:
 	void host_write(offs_t offset, uint32_t data);
 
 protected:
+	virtual void device_reset() override ATTR_COLD;
+
+	// device_execute_interface implementation
+	virtual void execute_run() override;
+
 	void data_bulldog_map(address_map &map) ATTR_COLD;
+
+	// Plain RAM and the side-effect-free status registers
+	virtual bool idle_safe_read(offs_t addr) const override { return addr < 0x2e0 || addr == 0x3de || addr == 0x3df; }
 };
 
 /***************************************************************************

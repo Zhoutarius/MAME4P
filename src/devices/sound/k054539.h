@@ -31,6 +31,7 @@ public:
 	};
 
 	using apan_delegate = device_delegate<void (double left, double right)>;
+	using aux_delegate = device_delegate<void (int input, double gain)>;
 
 	// construction/destruction
 	k054539_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
@@ -39,6 +40,13 @@ public:
 	auto timer_handler() { return m_timer_handler.bind(); }
 
 	template <typename... T> void set_analog_callback(T &&... args) { m_apan_cb.set(std::forward<T>(args)...); }
+
+	// For boards with an external effects chip: outputs 2 and 3 carry the two effect sends of the
+	// channels, the volume groups are applied, and the internal reverb is not used
+	void set_effect_sends(bool enable) { m_effect_sends = enable; }
+
+	// volume of the auxiliary inputs, through which an effects chip returns its output
+	template <typename... T> void set_aux_volume_callback(T &&... args) { m_aux_cb.set(std::forward<T>(args)...); }
 
 	void write(offs_t offset, u8 data);
 	u8 read(offs_t offset);
@@ -102,11 +110,14 @@ private:
 	uint32_t m_timer_state;
 	devcb_write_line m_timer_handler;
 	apan_delegate m_apan_cb;
+	aux_delegate m_aux_cb;
+	bool m_effect_sends;
 
 	bool regupdate();
 	void keyon(int channel);
 	void keyoff(int channel);
 	void init_chip();
+	void update_aux_volume(int input);
 };
 
 DECLARE_DEVICE_TYPE(K054539, k054539_device)

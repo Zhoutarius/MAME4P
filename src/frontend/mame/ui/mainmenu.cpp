@@ -11,6 +11,8 @@
 #include "emu.h"
 #include "ui/mainmenu.h"
 
+#include "rollback.h"
+
 #include "ui/about.h"
 #include "ui/audioeffects.h"
 #include "ui/audiomix.h"
@@ -114,11 +116,16 @@ void menu_main::populate()
 {
 	m_phase = machine().phase();
 
+	// online: the room code, for whoever joins again
+	if (std::string status = machine().rollback() ? machine().rollback()->status() : std::string(); !status.empty())
+		set_heading(std::move(status));
+
 	item_append(_("menu-main", "Input Settings"), 0, (void *)INPUT_OPTIONS);
 
-	if (ui().machine_info().has_dips())
+	// online everybody has the host's, which can't change
+	if (ui().machine_info().has_dips() && !(machine().rollback() && machine().rollback()->fixes_settings()))
 		item_append(_("menu-main", "DIP Switches"), 0, (void *)SETTINGS_DIP_SWITCHES);
-	if (ui().machine_info().has_configs())
+	if (ui().machine_info().has_configs() && !(machine().rollback() && machine().rollback()->fixes_settings()))
 		item_append(_("menu-main", "Machine Configuration"), 0, (void *)SETTINGS_DRIVER_CONFIG);
 
 	item_append(_("menu-main", "Bookkeeping Info"), 0, (void *)BOOKKEEPING);

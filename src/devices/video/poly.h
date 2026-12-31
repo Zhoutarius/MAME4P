@@ -282,6 +282,7 @@ public:
 			BaseType dpdx;                      // dp/dx relative to start
 		};
 		int16_t startx, stopx;                  // starting (inclusive)/ending (exclusive) endpoints
+		uint32_t previous;                      // number of pixels in the lines before this one (triangles only)
 		std::array<param_t, MaxParams> param;   // array of parameter start/delays
 		void *userdata;                         // custom per-span data
 	};
@@ -950,6 +951,7 @@ uint32_t poly_manager<BaseType, ObjectType, MaxParams, Flags>::render_triangle(c
 			extent_t &extent = unit.extent[extnum];
 			extent.startx = istartx;
 			extent.stopx = istopx;
+			extent.previous = pixels;
 			pixels += istopx - istartx;
 
 			// fill in the parameters for the extent

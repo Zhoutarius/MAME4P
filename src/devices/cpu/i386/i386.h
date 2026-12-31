@@ -9,6 +9,14 @@
 #include "divtlb.h"
 #include "softfloat3/source/include/softfloat.h"
 #include <algorithm>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+// for tests of the recompiler: executes every block both ways and compares the results (very slow)
+#ifndef I386_DRC_VERIFY
+#define I386_DRC_VERIFY 0
+#endif
 
 #define INPUT_LINE_A20      1
 #define INPUT_LINE_SMI      2
@@ -19,15 +27,32 @@
 
 #define X86_NUM_CPUS        4
 
+class i386_drc;
+
 class i386_device : public cpu_device, public device_vtlb_interface, public i386_disassembler::config
 {
+	friend class i386_drc;
+
 public:
 	// construction/destruction
 	i386_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+	virtual ~i386_device();
 
 	// configuration helpers
 	auto smiact() { return m_smiact.bind(); }
 	auto ferr() { return m_ferr_handler.bind(); }
+	// Access plain memory without going through the memory system every time (see fast_fill). Not for drivers that
+	// have memory banks in the program space: switching them goes unnoticed.
+	void set_direct_access(bool enable) { m_use_fast = enable; }
+	void set_recompiler(bool enable) { m_use_drc = enable; m_use_fast = m_use_fast || enable; } // see i386drc.cpp
+	// Another device has written to memory (offset: physical address, data: number of bytes). Needed with the recompiler
+	// if a program could be loaded that way.
+	void memory_written(offs_t offset, uint32_t data);
+	// For programs that wait by reading the time stamp counter again and again (optimization). Called for every value
+	// they read, with EBP to find out who reads it. Returns the number of cycles that can be skipped because nothing
+	// else happens in them.
+	using tsc_wait_delegate = device_delegate<uint32_t (uint64_t tsc, uint32_t ebp)>;
+	template <typename... T> void set_tsc_wait(T &&... args) { m_tsc_wait.set(std::forward<T>(args)...); }
 
 	uint64_t debug_segbase(int params, const uint64_t *param);
 	uint64_t debug_seglimit(int params, const uint64_t *param);
@@ -41,6 +66,7 @@ protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_pre_save() override;
 	virtual void device_debug_setup() override;
 
 	// device_execute_interface overrides
@@ -49,6 +75,10 @@ protected:
 	virtual bool execute_input_edge_triggered(int inputnum) const noexcept override { return inputnum == INPUT_LINE_NMI; }
 	virtual void execute_run() override;
 	virtual void execute_set_input(int inputnum, int state) override;
+	inline void execute_instruction();
+	void execute_one();
+	void execute_16bit();
+	void fpu_set_control(uint16_t cw);
 
 	// device_memory_interface overrides
 	virtual space_config_vector memory_space_config() const override;
@@ -302,6 +332,7 @@ protected:
 	bool m_auto_clear_RF;
 	uint8_t m_performed_intersegment_jump;
 	uint8_t m_delayed_interrupt_enable;
+	bool m_full_state = false; // save states hold everything, nothing is reloaded from memory
 
 	uint32_t m_cr[5];       // Control registers
 	uint32_t m_dr[8];       // Debug registers
@@ -334,7 +365,7 @@ protected:
 	int m_segment_override;
 
 	int m_cycles;
-	int m_base_cycles;
+	uint64_t m_slice_start; // total_cycles() at the start of the time slice
 	uint8_t m_opcode;
 
 	uint8_t m_irq_state;
@@ -350,6 +381,8 @@ protected:
 	uint32_t m_brand_id;
 	uint32_t m_feature_flags;
 	uint64_t m_tsc;
+	tsc_wait_delegate m_tsc_wait;
+	uint64_t read_tsc() const { return m_tsc + (total_cycles() - m_slice_start); }
 	uint64_t m_perfctr[2];
 
 	// FPU
@@ -358,11 +391,11 @@ protected:
 	uint16_t m_x87_cw;
 	uint16_t m_x87_sw;
 	uint16_t m_x87_tw;
-	uint16_t m_x87_ds;
-	uint32_t m_x87_data_ptr;
-	uint16_t m_x87_cs;
-	uint32_t m_x87_inst_ptr;
-	uint16_t m_x87_opcode;
+	uint16_t m_x87_ds = 0;
+	uint32_t m_x87_data_ptr = 0;
+	uint16_t m_x87_cs = 0;
+	uint32_t m_x87_inst_ptr = 0;
+	uint16_t m_x87_opcode = 0;
 
 	i386_modrm_func m_opcode_table_x87_d8[256];
 	i386_modrm_func m_opcode_table_x87_d9[256];
@@ -426,6 +459,26 @@ protected:
 
 	uint64_t m_debugger_temp;
 
+	// direct memory access and the recompiler
+	bool m_use_fast = false;                // wanted by the driver
+	bool m_use_drc = false;
+	bool m_fast_enabled = false;
+	bool m_fast_low = true;                 // false: the first page is never accessed directly, see i386_drc::impl::flat
+	uintptr_t *m_fast_read[2] = { nullptr, nullptr };   // supervisor, user
+	uintptr_t *m_fast_write[2] = { nullptr, nullptr };
+	std::vector<uint32_t> m_fast_live;      // entries in use: page number, plus table number in bits 20 and 21
+	std::unique_ptr<uint8_t []> m_fast_slow; // pages that can't be accessed directly: bit 0 reading, bit 1 writing
+	std::unique_ptr<uint8_t []> m_fast_checked; // physical pages: bits 0 and 1 reading possible, impossible, bits 2 and 3 writing
+	uint8_t *m_code_map = nullptr;          // physical pages with recompiled code
+	i386_drc *m_drc = nullptr;
+#if I386_DRC_VERIFY
+	struct journal_entry { uint8_t *where; unsigned size; uint8_t old[8]; };
+	std::vector<journal_entry> m_journal;
+	bool m_journal_on = false;
+	bool m_journal_skip = false;
+#endif
+	bool m_x87_double = false;              // calculate with 53 bits instead of 64, like the recompiled code
+
 	void register_state_i386();
 	void register_state_i386_x87();
 	void register_state_i386_x87_xmm();
@@ -438,19 +491,60 @@ protected:
 	inline uint8_t FETCH();
 	inline uint16_t FETCH16();
 	inline uint32_t FETCH32();
-	inline uint8_t READ8(uint32_t ea) { return READ8PL(ea, m_CPL); }
-	inline uint16_t READ16(uint32_t ea) { return READ16PL(ea, m_CPL); }
-	inline uint32_t READ32(uint32_t ea) { return READ32PL(ea, m_CPL); }
-	inline uint64_t READ64(uint32_t ea) { return READ64PL(ea, m_CPL); }
+
+	// Direct access to memory: for every page of linear addresses the tables hold the distance to the
+	// memory of the host, or 0 if the page has to be accessed the long way (not seen yet, not plain
+	// memory, no permission). They are filled after the page tables have been walked, and flushed
+	// together with the vtlb.
+	template <typename T> bool fast_read(uint32_t ea, T &value) const
+	{
+		if (!m_fast_enabled)
+			return false;
+		uintptr_t const base = m_fast_read[m_CPL == 3][ea >> 12];
+		if (!base || ((ea & 0xfff) > (0x1000 - sizeof(T))))
+			return false;
+		std::memcpy(&value, reinterpret_cast<void const *>(base + ea), sizeof(T));
+		return true;
+	}
+	template <typename T> bool fast_write(uint32_t ea, T value)
+	{
+		if (!m_fast_enabled)
+			return false;
+		uintptr_t const base = m_fast_write[m_CPL == 3][ea >> 12];
+		if (!base || ((ea & 0xfff) > (0x1000 - sizeof(T))))
+			return false;
+#if I386_DRC_VERIFY
+		if (m_journal_on)
+		{
+			m_journal.push_back({ reinterpret_cast<uint8_t *>(base + ea), sizeof(T), { } });
+			std::memcpy(m_journal.back().old, reinterpret_cast<void const *>(base + ea), sizeof(T));
+		}
+#endif
+		std::memcpy(reinterpret_cast<void *>(base + ea), &value, sizeof(T));
+		return true;
+	}
+	void code_check(offs_t physical, unsigned size) { if (m_code_map && m_code_map[physical >> 12]) code_written(physical, size); }
+	void code_written(offs_t physical, unsigned size);
+	void fast_fill(uint32_t ea, bool write);
+	void fast_flush();
+	void fast_remap();
+	void fast_setup();
+	void vtlb_flush_dynamic() { device_vtlb_interface::vtlb_flush_dynamic(); fast_flush(); }
+	void vtlb_flush_address(offs_t address) { device_vtlb_interface::vtlb_flush_address(address); fast_flush(); }
+
+	inline uint8_t READ8(uint32_t ea) { uint8_t v; if (!fast_read(ea, v)) { v = READ8PL(ea, m_CPL); if (m_fast_enabled) fast_fill(ea, false); } return v; }
+	inline uint16_t READ16(uint32_t ea) { uint16_t v; if (!fast_read(ea, v)) { v = READ16PL(ea, m_CPL); if (m_fast_enabled) fast_fill(ea, false); } return v; }
+	inline uint32_t READ32(uint32_t ea) { uint32_t v; if (!fast_read(ea, v)) { v = READ32PL(ea, m_CPL); if (m_fast_enabled) fast_fill(ea, false); } return v; }
+	inline uint64_t READ64(uint32_t ea) { uint64_t v; if (!fast_read(ea, v)) { v = READ64PL(ea, m_CPL); if (m_fast_enabled) fast_fill(ea, false); } return v; }
 	virtual uint8_t READ8PL(uint32_t ea, uint8_t privilege);
 	virtual uint16_t READ16PL(uint32_t ea, uint8_t privilege);
 	virtual uint32_t READ32PL(uint32_t ea, uint8_t privilege);
 	virtual uint64_t READ64PL(uint32_t ea, uint8_t privilege);
 	inline void WRITE_TEST(uint32_t ea);
-	inline void WRITE8(uint32_t ea, uint8_t value) { WRITE8PL(ea, m_CPL, value); }
-	inline void WRITE16(uint32_t ea, uint16_t value) { WRITE16PL(ea, m_CPL, value); }
-	inline void WRITE32(uint32_t ea, uint32_t value) { WRITE32PL(ea, m_CPL, value); }
-	inline void WRITE64(uint32_t ea, uint64_t value) { WRITE64PL(ea, m_CPL, value); }
+	inline void WRITE8(uint32_t ea, uint8_t value) { if (!fast_write(ea, value)) { WRITE8PL(ea, m_CPL, value); if (m_fast_enabled) fast_fill(ea, true); } }
+	inline void WRITE16(uint32_t ea, uint16_t value) { if (!fast_write(ea, value)) { WRITE16PL(ea, m_CPL, value); if (m_fast_enabled) fast_fill(ea, true); } }
+	inline void WRITE32(uint32_t ea, uint32_t value) { if (!fast_write(ea, value)) { WRITE32PL(ea, m_CPL, value); if (m_fast_enabled) fast_fill(ea, true); } }
+	inline void WRITE64(uint32_t ea, uint64_t value) { if (!fast_write(ea, value)) { WRITE64PL(ea, m_CPL, value); if (m_fast_enabled) fast_fill(ea, true); } }
 	virtual void WRITE8PL(uint32_t ea, uint8_t privilege, uint8_t value);
 	virtual void WRITE16PL(uint32_t ea, uint8_t privilege, uint16_t value);
 	virtual void WRITE32PL(uint32_t ea, uint8_t privilege, uint32_t value);
@@ -1389,7 +1483,8 @@ protected:
 	inline void WRITE80(uint32_t ea, extFloat80_t t);
 	inline void x87_set_stack_top(int top);
 	inline void x87_set_tag(int reg, int tag);
-	void x87_write_stack(int i, extFloat80_t value, bool update_tag);
+	int x87_precision() const;
+	void x87_write_stack(int i, extFloat80_t value, bool update_tag, bool exact = false);
 	inline void x87_set_stack_underflow();
 	inline void x87_set_stack_overflow();
 	int x87_inc_stack();
@@ -1399,6 +1494,7 @@ protected:
 	int x87_mf_fault();
 	inline void x87_write_cw(uint16_t cw);
 	void x87_reset();
+	static extFloat80_t x87_round_single(extFloat80_t value);
 	extFloat80_t x87_add(extFloat80_t a, extFloat80_t b);
 	extFloat80_t x87_sub(extFloat80_t a, extFloat80_t b);
 	extFloat80_t x87_mul(extFloat80_t a, extFloat80_t b);

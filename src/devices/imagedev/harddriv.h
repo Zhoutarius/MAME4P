@@ -77,6 +77,7 @@ public:
 	const hard_disk_file::info &get_info() const;
 	bool read(uint32_t lbasector, void *buffer);
 	bool write(uint32_t lbasector, const void *buffer);
+	void prefetch(uint32_t lbasector, uint32_t count); // these sectors will be read soon
 
 	bool set_block_size(uint32_t blocksize);
 

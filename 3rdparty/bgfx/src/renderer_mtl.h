@@ -1036,6 +1036,10 @@ namespace bgfx { namespace mtl
 			, m_backBufferDepth()
 			, m_backBufferStencil()
 			, m_maxAnisotropy(0)
+			, m_drawableQueue(nil)
+			, m_drawableReady(nil)
+			, m_requestedDrawable(nil)
+			, m_drawableRequested(false)
 		{
 		}
 
@@ -1045,6 +1049,8 @@ namespace bgfx { namespace mtl
 		void resize(FrameBufferMtl &_frameBuffer, uint32_t _width, uint32_t _height, uint32_t _flags, uint32_t _maximumDrawableCount);
 
 		id <MTLTexture> 	currentDrawableTexture();
+		id <CAMetalDrawable> acquireDrawable();
+		void cancelDrawableRequest();
 
 		CAMetalLayer* m_metalLayer;
 		id <CAMetalDrawable> m_drawable;
@@ -1054,6 +1060,12 @@ namespace bgfx { namespace mtl
 		Texture m_backBufferStencil;
 		uint32_t m_maxAnisotropy;
 		void* m_nwh;
+
+		// see acquireDrawable
+		dispatch_queue_t m_drawableQueue;
+		dispatch_semaphore_t m_drawableReady;
+		id <CAMetalDrawable> m_requestedDrawable;
+		bool m_drawableRequested;
 	};
 
 	struct FrameBufferMtl

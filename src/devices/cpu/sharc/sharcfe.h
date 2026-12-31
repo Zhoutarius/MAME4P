@@ -257,6 +257,10 @@ public:
 
 	void flush();
 
+	// The end of a loop is known when the instruction that starts it gets described.  This is for the case that a loop
+	// was entered before, with the address on the PC stack.
+	void find_running_loop(uint32_t start_pc);
+
 private:
 	enum UREG_ACCESS
 	{
@@ -301,6 +305,7 @@ private:
 	bool describe_shiftop_imm(opcode_desc &desc, int shiftop, int rn, int rx);
 	void describe_if_condition(opcode_desc &desc, int condition);
 
+	void find_loop(uint32_t pc, uint64_t opcode);
 	void insert_loop(const LOOP_DESCRIPTOR &loopdesc);
 	void add_loop_entry(uint32_t pc, uint8_t type, opcode_desc::extra_flags const &userflags);
 	bool is_loop_evaluation(uint32_t pc);

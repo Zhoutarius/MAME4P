@@ -10,8 +10,6 @@
 
 #include "k053250.h"
 
-#include "input.h" // for video debug keys
-
 
 //#define GX_DEBUG
 #define VERBOSE 0
@@ -102,64 +100,27 @@ K055673_CB_MEMBER(konamigx_state::type2_sprite_callback)
 {
 	int num = code;
 	int c18 = color;
+	const int effect = ((color >> 8) & 0b11) << K055555_MIXSHIFT;
 
 	code = m_k053247_vrcbk[num >> 14] | (num & 0x3fff);
 	c18 = K053247GX_combine_c18(c18);
-	color = K055555GX_decode_objcolor(c18);
+	color = K055555GX_decode_objcolor(c18) | effect;
 	priority_mask = K055555GX_decode_inpri(c18);
 }
 
 K055673_CB_MEMBER(konamigx_state::dragoonj_sprite_callback)
 {
-	int num, op, pri, c18;
+	int num = code;
+	int c18 = color;
 
-	num = code;
 	code = m_k053247_vrcbk[num >> 14] | (num & 0x3fff);
-
-	c18  = pri = color;
-	op   = m_opri;
-	pri  = (pri & 0x200) ? 4 : pri >> 4 & 0xf;
-	op  &= m_oinprion;
-	pri &=~m_oinprion;
-	priority_mask = pri | op;
-
 	c18 = K053247GX_combine_c18(c18);
+
+	// attribute bits 9:8 are not a mix code here: applying them makes the attract logo, clock and effects translucent
+	// Bit meaning is unknown
+	// See https://youtu.be/xt5O4gAnTho?t=106
 	color = K055555GX_decode_objcolor(c18);
-}
-
-K055673_CB_MEMBER(konamigx_state::salmndr2_sprite_callback)
-{
-	int num, op, pri, c18;
-
-	num = code;
-	code = m_k053247_vrcbk[num >> 14] | (num & 0x3fff);
-
-	c18  = pri = color;
-	op   = m_opri;
-	pri  = pri >> 4 & 0x3f;
-	op  &= m_oinprion;
-	pri &=~m_oinprion;
-	priority_mask = pri | op;
-
-	c18 = K053247GX_combine_c18(c18);
-	color = K055555GX_decode_objcolor(c18);
-}
-
-K055673_CB_MEMBER(konamigx_state::le2_sprite_callback)
-{
-	int num, op, pri;
-
-	num = code;
-	code = m_k053247_vrcbk[num >> 14] | (num & 0x3fff);
-
-	pri = color;
-	color &= 0x1f;
-
-	op   = m_opri;
-	pri &= 0xf0;
-	op  &= m_oinprion;
-	pri &=~m_oinprion;
-	priority_mask = pri | op;
+	priority_mask = K055555GX_decode_inpri(c18);
 }
 
 int konamigx_state::K055555GX_decode_vmixcolor(int layer, int &color) // (see p.62 7.2.6 and p.27 3.3)
@@ -236,7 +197,7 @@ void konamigx_state::wipezbuf(int noshadow)
 	int w = visarea.width();
 	int h = visarea.height();
 
-	u8 *zptr = m_gx_objzbuf;
+	u8 *zptr = m_gx_objzbuf.get();
 	int ecx = h;
 
 	do { memset(zptr, -1, w); zptr += GX_ZBUFW; } while (--ecx);
@@ -250,11 +211,29 @@ void konamigx_state::wipezbuf(int noshadow)
 	}
 }
 
+// Modes 0-2 are the three shadows or highlights of the K054338, 3 is a fixed one
+void konamigx_state::set_shadow(int mode)
+{
+	if (mode == 3 || m_gx_rushingheroes_hack)
+	{
+		m_k055673->k053247_set_gx_shadow(-80, -80, -80, false);
+	}
+	else
+	{
+		const bool noclip = m_k054338->register_r(K338_REG_CONTROL) & K338_CTL_CLIPSL;
+		const int *const level = &m_K054338_shdRGB[mode * 3];
+		m_k055673->k053247_set_gx_shadow(level[0], level[1], level[2], noclip);
+	}
+}
+
 void konamigx_state::set_brightness(int layer)
 {
 	const u8 bri_mode = (m_k055555->K055555_read_register(K55_VBRI) >> layer * 2) & 0x03;
-	const u8 new_brightness = bri_mode ? m_brightness[bri_mode - 1] : 0xff;
+	set_brightness_level(bri_mode ? m_brightness[bri_mode - 1] : 0xff);
+}
 
+void konamigx_state::set_brightness_level(u8 new_brightness)
+{
 	if (m_current_brightness != new_brightness)
 	{
 		m_current_brightness = new_brightness;
@@ -302,21 +281,21 @@ void konamigx_state::konamigx_mixer_init(screen_device &screen, int objdma)
 	m_gx_objdma = 0;
 	m_gx_primode = 0;
 
-	m_gx_objzbuf = &screen.priority().pix(0);
+	// the screen priority bitmap is free for gx_draw_deferred_shadows
+	m_gx_objzbuf = std::make_unique<u8[]>(GX_ZPAGESIZE);
 	m_gx_shdzbuf = std::make_unique<u8[]>(GX_ZBUFSIZE);
 
 	m_k054338->export_config(&m_K054338_shdRGB);
 
 	if (objdma)
 	{
-		m_gx_spriteram_alloc = std::make_unique<u16[]>(0x2000/2);
+		m_gx_spriteram_alloc = make_unique_clear<u16[]>(0x1000/2);
 		m_gx_spriteram = m_gx_spriteram_alloc.get();
 		m_gx_objdma = 1;
 	}
 	else
 		m_k055673->k053247_get_ram(&m_gx_spriteram);
 
-	m_palette->set_shadow_dRGB32(3, -80, -80, -80, 0);
 	m_k054338->invert_alpha(1);
 }
 
@@ -325,12 +304,24 @@ void konamigx_state::konamigx_mixer_primode(int mode)
 	m_gx_primode = mode;
 }
 
+// The sprite chip copies the selected half of the sprite RAM when the vertical blanking starts, and
+// draws the next picture from its copy. The games depend on it: Lethal Enforcers II starts to rewrite
+// its list in the same vertical blanking, and all of them keep the last list when they run late.
 void konamigx_state::konamigx_objdma(void)
 {
-	u16* k053247_ram;
-	m_k055673->k053247_get_ram(&k053247_ram);
+	if (m_gx_objdma)
+	{
+		u16 *k053247_ram;
+		m_k055673->k053247_get_ram(&k053247_ram);
+		std::copy_n(k053247_ram + sprite_bank_offset(), 0x1000/2, m_gx_spriteram);
+	}
+}
 
-	if (m_gx_objdma && m_gx_spriteram && k053247_ram) memcpy(m_gx_spriteram, k053247_ram, 0x1000);
+u16 konamigx_state::sprite_bank_offset() const
+{
+	// The sets with the ESC double-buffer the sprite list as well as Type 3
+	const bool alt_bank = m_type3_spriteram_bank || (m_type2_spritebank_enable && BIT(m_gx_wrport1_0, 6));
+	return alt_bank ? 0x800 : 0;
 }
 
 void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect,
@@ -338,8 +329,10 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 					tilemap_t *sub2, int sub2flags,
 					int mixerflags, bitmap_ind16 *extra_bitmap, int rushingheroes_hack)
 {
-	// buffer can move when it's resized, so refresh the pointer
-	m_gx_objzbuf = &screen.priority().pix(0);
+	// V BRI dims single tile layers.  The palette still has the brightness of the last layer drawn, and
+	// the back color and the sprites don't share it
+	if (m_is_system_gx)
+		set_brightness_level(0xff);
 
 	// clear screen with backcolor and update flicker pulse
 	if (m_gx_wrport1_0 & 0x20)
@@ -386,21 +379,30 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 	layerpri[4] = m_k055555->K055555_read_register(K55_PRIINP_9);
 	layerpri[5] = m_k055555->K055555_read_register(K55_PRIINP_10);
 
-	int shdprisel;
+	layerpri[2] = m_k055555->K055555_read_register(K55_PRIINP_6);
+	const int shdprisel = m_k055555->K055555_read_register(K55_SHD_PRI_SEL);
 
-	if (m_gx_primode == -1)
-	{
-		// Lethal Enforcer hack (requires pixel color comparison)
-		layerpri[2] = m_k055555->K055555_read_register(K55_PRIINP_3) + 0x20;
-		shdprisel = 0x3f;
-	}
-	else
-	{
-		layerpri[2] = m_k055555->K055555_read_register(K55_PRIINP_6);
-		shdprisel = m_k055555->K055555_read_register(K55_SHD_PRI_SEL);
-	}
+	// Type 2 boards resolve the shadows per pixel like the hardware, see gx_mark_shadows
+	const bool pixel_shadows = m_is_system_gx && !m_gx_specialrozenable;
+	bool shadows_used = false;
+	std::vector<GX_OBJ> marks; // the sprites as far as they matter for gx_mark_shadows
 
-	// SHDPRISEL filters shadows by different priority comparison methods (UNIMPLEMENTED, see detail on p.66)
+	// COLPRI (see p.62): layer A pens above COLPRI take PRI 1 when COLCHG ON bit 0 is set.
+	// Salamander 2 shows bit 0 is layer A (the manual's table reads bit 3); layer B's bit is untested.
+	int pen_split[4] = { -1, -1, -1, -1 };
+	u8 pen_mask[4] = { 0xff, 0xff, 0xff, 0xff };
+	u8 split_pri = 0;
+	if (BIT(m_k055555->K055555_read_register(K55_COLCHG_ON), 0))
+	{
+		const int depth = 4 + std::min<int>(m_k055555->K055555_read_register(K55_COLSEL_0) & 7, 4);
+		pen_mask[0] = util::make_bitmask<u8>(depth);
+		pen_split[0] = m_k055555->K055555_read_register(K55_PRIINP_2);
+		split_pri = m_k055555->K055555_read_register(K55_PRIINP_1);
+	}
+	const u8 split_layers = m_k056832->set_pen_split(pen_split, pen_mask);
+
+	// SHDPRISEL filters shadows by different priority comparison methods (see detail on p.66)
+	// Without pixel_shadows, conditions 1 and 2 are handled by gx_draw_deferred_shadows, 0 is UNIMPLEMENTED
 	bool shadowon[3];
 	if (!(shdprisel & 0x03)) shadowon[0] = 0;
 	if (!(shdprisel & 0x0c)) shadowon[1] = 0;
@@ -418,20 +420,18 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 	int k = 0;
 	if (!(mixerflags & GXMIX_NOSHADOW))
 	{
-		// only enable shadows beyond a +/-7 RGB threshold
-		for (int j = 0, i = 0; i < 3; j += 3, i++)
+		// update shadows status now so it's valid for drawing the current frame
+		m_k054338->update_shadow_levels();
+
+		// a shadow without an effect needs no drawing
+		for (int i = 0; i < 3; i++)
 		{
-			k = m_K054338_shdRGB[j  ]; if (k < -7 || k > 7) { shadowon[i] = 1; continue; }
-			k = m_K054338_shdRGB[j+1]; if (k < -7 || k > 7) { shadowon[i] = 1; continue; }
-			k = m_K054338_shdRGB[j+2]; if (k < -7 || k > 7) { shadowon[i] = 1; }
+			shadowon[i] = m_gx_rushingheroes_hack || m_K054338_shdRGB[i * 3] || m_K054338_shdRGB[i * 3 + 1] || m_K054338_shdRGB[i * 3 + 2];
 		}
 
 		// SHDON specifies layers on which shadows can be projected (see detail on p.65 7.2.8)
 		int temp = m_k055555->K055555_read_register(K55_SHD_ON);
 		for (int i = 0; i < 4; i++) if (!BIT(temp, i) && spri_min < layerpri[i]) spri_min = layerpri[i]; // HACK
-
-		// update shadows status
-		m_k054338->update_all_shadows(rushingheroes_hack, *m_palette);
 	}
 
 	// pre-sort layers
@@ -449,7 +449,8 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 	}
 
 	// build object database and create indices
-	std::vector<GX_OBJ> objpool; // max size: 6 layers + 256 sprites + 256 shadows
+	std::vector<GX_OBJ> objpool; // layers (including PSAC4 priorities), sprites and shadows
+	std::vector<GX_OBJ> deferred_shadows; // shadows that test the topmost screen, see gx_draw_deferred_shadows
 
 	for (int i = 5; i >= 0; i--)
 	{
@@ -467,6 +468,8 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 			    -3 : K053936 ROZ+ layer 2
 			    -4 : K053250 LVC layer 1
 			    -5 : K053250 LVC layer 2
+			    -6 : PSAC4 pixels at one priority
+			    -7 : a shadow of the sprites, see gx_mark_shadows
 			*/
 			case 4:
 				offs = -128;
@@ -482,13 +485,40 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 
 		if (offs != -128)
 		{
+			if (code == 5 && m_gx_specialrozenable == 1)
+			{
+				// PSAC4 supplies a different priority for each terrain sample.
+				// Insert its used priorities into the same list as objects and
+				// shadows, allowing both to pass behind nearer terrain.
+				u8 const mask = m_k055555->K055555_read_register(21); // S2 INPRI ON
+				type1_find_priorities(cliprect);
+				for (int p = 0; p < 256; p++)
+				{
+					if (m_type1_priority_used[p])
+					{
+						u8 const pri = (p & ~mask) | (layerpri[i] & mask);
+						// OBJ wins a priority tie against SUB2. Draw this
+						// terrain before all objects at the same priority,
+						// irrespective of their sprite Z code or RAM offset.
+						objpool.emplace_back(GX_OBJ{ (u32(pri) << 24) | 0x00ffffff, -6, p, 0 });
+					}
+				}
+				continue;
+			}
 			const u32 order = layerpri[i] << 24;
+			if (offs == -1 && code == 0 && BIT(split_layers, 0))
+			{
+				objpool.emplace_back(GX_OBJ{ order, offs, code, 1 });
+				objpool.emplace_back(GX_OBJ{ u32(split_pri) << 24, offs, code, 0 });
+				continue;
+			}
 			const int color = 0;
 			objpool.emplace_back(GX_OBJ{ order, offs, code, color });
 		}
 	}
 
-	const u32 start_addr = m_type3_spriteram_bank ? 0x800 : 0;
+	// the copy holds only the half that was selected when it was made
+	const u32 start_addr = m_gx_objdma ? 0 : sprite_bank_offset();
 
 	for (int x = 0; x < 256; ++x)
 	{
@@ -496,6 +526,10 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 		int pri = 0;
 
 		if (!(m_gx_spriteram[offs] & 0x8000)) continue;
+
+		// Nothing is drawn with a zoom of 0.  Open Golf spins the emblem of the course like a coin, and writes
+		// 0 when it is seen edge-on; enlarging it as far as possible instead would flash a bar across the screen.
+		if (m_is_system_gx && (!(m_gx_spriteram[offs + 4] & 0x3ff) || !(m_gx_spriteram[offs + ((m_gx_spriteram[offs] & 0x4000) ? 4 : 5)] & 0x3ff))) continue;
 
 		u8 zcode = m_gx_spriteram[offs] & 0xff;
 
@@ -581,7 +615,7 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 
 			// Tokkae shadow masking (INACCURATE)
 			case 5:
-				if (spri < spri_min) spri = spri_min;
+				if (!pixel_shadows && spri < spri_min) spri = spri_min;
 				break;
 		}
 
@@ -601,11 +635,39 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 			objpool.emplace_back(GX_OBJ{ order, offs, code, color });
 		}
 
-		if (add_shadow && !(color & K055555_SKIPSHADOW) && !(mixerflags & GXMIX_NOSHADOW))
+		if (pixel_shadows)
+		{
+			if (add_solid && (m_k053247_opset & 0x20))
+				marks.emplace_back(GX_OBJ{ u32(zcode << 16 | solid_draw_mode << 4), offs, code, color });
+			if (add_shadow)
+				marks.emplace_back(GX_OBJ{ u32(zcode << 16 | shadow_draw_mode << 4 | shadow), offs, code, color });
+			shadows_used |= add_shadow && (disp & K55_INP_OBJ);
+		}
+		else if (add_shadow && !(color & K055555_SKIPSHADOW) && !(mixerflags & GXMIX_NOSHADOW))
 		{
 			// add objects with shadows if enabled
 			u32 order = spri << 24 | zcode << 16 | offs << (8 - 3) | shadow_draw_mode << 4 | shadow;
-			objpool.emplace_back(GX_OBJ{ order, offs, code, color });
+			const u8 condition = (color & K055555_FULLSHADOW) ? 3 : (shdprisel >> (shadow * 2) & 3);
+			if (condition == 1 || condition == 2)
+			{
+				deferred_shadows.emplace_back(GX_OBJ{ order, offs, code, color });
+			}
+			else
+			{
+				objpool.emplace_back(GX_OBJ{ order, offs, code, color });
+			}
+		}
+	}
+
+	if (shadows_used)
+	{
+		gx_mark_shadows(bitmap, cliprect, marks);
+
+		// a shadow that needs a smaller priority code than the screens has a place among them
+		for (int i = 0; i < 3; i++)
+		{
+			if ((shdprisel >> (i * 2) & 3) == 3)
+				objpool.emplace_back(GX_OBJ{ (u32(shdpri[i]) << 24) | 0x00ffffff, -7, i, 0 });
 		}
 	}
 
@@ -617,7 +679,41 @@ void konamigx_state::konamigx_mixer(screen_device &screen, bitmap_rgb32 &bitmap,
 			objpool.end(),
 			[] (const GX_OBJ &a, const GX_OBJ &b) { return a.order > b.order; });
 
+	m_gx_topmost_on = shadows_used || !deferred_shadows.empty();
+	if (m_gx_topmost_on)
+	{
+		// everything drawn from here on records its priority code; the back color is lowest
+		screen.priority().fill(0xff, cliprect);
+		m_k055673->k053247_set_gx_topmost(&screen.priority(), nullptr);
+	}
+
 	konamigx_mixer_draw(screen, bitmap, cliprect, sub1, sub1flags, sub2, sub2flags, mixerflags, extra_bitmap, rushingheroes_hack, objpool);
+
+	if (shadows_used)
+	{
+		// the other conditions need the final topmost screen
+		for (int i = 0; i < 3; i++)
+		{
+			if ((shdprisel >> (i * 2) & 3) != 3)
+				gx_apply_shadow(screen, bitmap, cliprect, i);
+		}
+
+		m_k055673->k053247_set_gx_topmost(nullptr, nullptr);
+		m_gx_topmost_on = false;
+	}
+	else if (m_gx_topmost_on)
+	{
+		std::reverse(deferred_shadows.begin(), deferred_shadows.end());
+		std::stable_sort(
+				deferred_shadows.begin(),
+				deferred_shadows.end(),
+				[] (const GX_OBJ &a, const GX_OBJ &b) { return a.order > b.order; });
+
+		gx_draw_deferred_shadows(screen, bitmap, cliprect, deferred_shadows, shdprisel);
+
+		m_k055673->k053247_set_gx_topmost(nullptr, nullptr);
+		m_gx_topmost_on = false;
+	}
 }
 
 void konamigx_state::konamigx_mixer_draw(
@@ -656,7 +752,14 @@ void konamigx_state::konamigx_mixer_draw(
 			}
 			color &= K055555_COLORMASK;
 
-			if (drawmode >= 4) m_palette->set_shadow_mode(order & 0x03);
+			if (m_is_system_gx)
+			{
+				// TODO: bits that are off in OS INBRI ON come from the sprite, it's not known from where
+				const u8 bri_mode = m_k055555->K055555_read_register(K55_OSBRI) & m_k055555->K055555_read_register(K55_OSBRI_ON) & 3;
+				set_brightness_level(bri_mode ? m_brightness[bri_mode - 1] : 0xff);
+			}
+
+			if (drawmode >= 4) set_shadow(order & 0x03);
 
 			if (!(mixerflags & GXMIX_NOZBUF))
 			{
@@ -664,8 +767,11 @@ void konamigx_state::konamigx_mixer_draw(
 				pri = order >> 24 & 0xff;
 			}
 
+			if (m_is_system_gx && !m_gx_specialrozenable)
+				pri = shadow_test_code(4, pri);
+
 			m_k055673->k053247_draw_single_sprite_gxcore(bitmap, cliprect,
-					m_gx_objzbuf, m_gx_shdzbuf.get(), code, m_gx_spriteram, offs,
+					m_gx_objzbuf.get(), m_gx_shdzbuf.get(), code, m_gx_spriteram, offs,
 					color, alpha, drawmode, zcode, pri,
 					/* non-gx only */
 					0, 0, nullptr, nullptr, 0);
@@ -675,8 +781,17 @@ void konamigx_state::konamigx_mixer_draw(
 		{
 			switch (offs)
 			{
+				case -7:
+					gx_apply_shadow(screen, bitmap, cliprect, code);
+					continue;
+				case -6:
+					if (disp & K55_INP_SUB2)
+					{
+						type1_mix_terrain(bitmap, cliprect, code);
+					}
+					continue;
 				case -1:
-					gx_draw_basic_tilemaps(screen, bitmap, cliprect, mixerflags, code);
+					gx_draw_basic_tilemaps(screen, bitmap, cliprect, mixerflags, code, order >> 24, color);
 					continue;
 				case -2:
 				case -4:
@@ -692,71 +807,186 @@ void konamigx_state::konamigx_mixer_draw(
 	}
 }
 
-void konamigx_state::gx_draw_basic_tilemaps(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int mixerflags, u8 layer)
+// The code of a screen (0-3 = layers, 4 = OBJ) for gx_apply_shadow. 0xff is the back color,
+// 0xfe a screen that SHD ON keeps the shadows off.
+u8 konamigx_state::shadow_test_code(int input, u8 pri)
+{
+	return BIT(m_k055555->K055555_read_register(K55_SHD_ON), input) ? std::min<u8>(pri, 0xfd) : 0xfe;
+}
+
+// The sprite chip puts out one shadow code per pixel, so shadows don't add up.  The shadow pen with
+// the smallest Z-value counts.  OPSET SDSEL (p.51) decides if a solid pen with a smaller Z-value hides
+// it: set in Lethal Enforcers II, where the shadow of the coach must not fall on the riders in front
+// of it, and clear in Sexy Parodius, where shadows behind the stage 1 boss must fall on it.
+void konamigx_state::gx_mark_shadows(bitmap_rgb32 &bitmap, const rectangle &cliprect, const std::vector<GX_OBJ> &sprites)
+{
+	m_k055673->k053247_set_gx_shadow_marks(true);
+
+	// of sprites with the same Z-value, the first one in the list wins
+	for (auto obj = sprites.rbegin(); obj != sprites.rend(); ++obj)
+	{
+		m_k055673->k053247_draw_single_sprite_gxcore(bitmap, cliprect,
+				m_gx_objzbuf.get(), m_gx_shdzbuf.get(), obj->code, m_gx_spriteram, obj->offs,
+				obj->color & K055555_COLORMASK, 255, obj->order >> 4 & 0xf, obj->order >> 16 & 0xff, obj->order & 3,
+				0, 0, nullptr, nullptr, 0);
+	}
+
+	m_k055673->k053247_set_gx_shadow_marks(false);
+}
+
+// The '555 compares the priority of the shadow with the priority code of the topmost screen at the
+// pixel (SHD PRI SEL, see below), and the '338 adds the levels of the shadow or highlight, once.
+// A shadow with condition 3 comes in its place among the screens, so it can't affect what is drawn
+// later, but it shows through a nearer screen that is blended. Not known if the hardware does that.
+void konamigx_state::gx_apply_shadow(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int shadow)
+{
+	const u8 condition = m_k055555->K055555_read_register(K55_SHD_PRI_SEL) >> (shadow * 2) & 3;
+	const u8 spri = m_k055555->K055555_read_register(K55_SHAD1_PRI + shadow);
+	bool enable[256];
+	for (int pri = 0; pri < 256; pri++)
+	{
+		enable[pri] = (condition == 1) ? (spri > pri) : (condition == 2) ? (spri == pri) : (condition == 3);
+	}
+	enable[0xfe] = false;
+
+	const int *const level = &m_K054338_shdRGB[shadow * 3];
+	const bool noclip = m_k054338->register_r(K338_REG_CONTROL) & K338_CTL_CLIPSL;
+	const auto shade = [noclip] (int v, int delta) -> u32 { return noclip ? ((v + delta) & 0xff) : std::clamp(v + delta, 0, 0xff); };
+
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		const u8 *const mark = &m_gx_shdzbuf[(y - cliprect.top()) * (GX_ZBUFW << 1) + 1];
+		const u8 *const pri = &screen.priority().pix(y);
+		u32 *const dst = &bitmap.pix(y);
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
+		{
+			if (mark[(x - cliprect.left()) * 2] == shadow && enable[pri[x]])
+			{
+				const u32 pix = dst[x];
+				dst[x] = (shade((pix >> 16) & 0xff, level[0]) << 16) | (shade((pix >> 8) & 0xff, level[1]) << 8) | shade(pix & 0xff, level[2]);
+			}
+		}
+	}
+}
+
+// SHD PRI SEL (p.66 7.2.8) enables each shadow code by comparing its priority
+// with the priority code of the topmost screen at the pixel:
+// 1 = if the shadow's priority is greater
+// 2 = if the shadow's priority is equal
+// 3 = if the shadow's priority is less
+// 1 and 2 depend on the topmost screen, so those shadows are drawn last,
+// gated by the priority codes that everything else recorded in screen.priority()
+// as it was drawn.
+void konamigx_state::gx_draw_deferred_shadows(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, const std::vector<GX_OBJ> &shadows, u8 shdprisel)
+{
+	bool enable[256];
+
+	for (const GX_OBJ &obj : shadows)
+	{
+		const u8 spri = obj.order >> 24;
+		const u8 shadow = obj.order & 3;
+		const u8 condition = shdprisel >> (shadow * 2) & 3;
+
+		for (int pri = 0; pri < 256; pri++)
+		{
+			enable[pri] = (condition == 2) ? (spri == pri) : (spri > pri);
+		}
+		enable[0xff] = false; // the back color, or a layer SHD ON keeps shadows off
+		m_k055673->k053247_set_gx_topmost(&screen.priority(), enable);
+
+		set_shadow(shadow);
+		m_k055673->k053247_draw_single_sprite_gxcore(bitmap, cliprect,
+				m_gx_objzbuf.get(), m_gx_shdzbuf.get(), obj.code, m_gx_spriteram, obj.offs,
+				obj.color & K055555_COLORMASK, 255, obj.order >> 4 & 0xf, obj.order >> 16 & 0xff, spri,
+				0, 0, nullptr, nullptr, 0);
+	}
+}
+
+void konamigx_state::gx_draw_basic_tilemaps(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int mixerflags, u8 layer, u8 pri, u8 part)
 {
 	const u8 disp = m_k055555->K055555_read_register(K55_INPUT_ENABLES);
 
-	if (disp & (1 << layer))
+	if (!BIT(disp, layer)) return;
+
+	set_brightness(layer);
+
+	const u8 layer2 = layer << 1;
+	const u8 j = mixerflags >> layer2 & 3;
+
+	u32 flags = part ? TILEMAP_DRAW_LAYER1 : TILEMAP_DRAW_LAYER0;
+	if (BIT(mixerflags, layer + 12)) flags |= K056382_DRAW_FLAG_FORCE_XYSCROLL;
+
+	// what the layer records as the topmost screen for gx_draw_deferred_shadows:
+	// its priority code, or 0xff like the back color when SHD ON keeps shadows off it
+	const u8 topmost = (m_is_system_gx && !m_gx_specialrozenable) ? shadow_test_code(layer, pri)
+			: BIT(m_k055555->K055555_read_register(K55_SHD_ON), layer) ? pri : 0xff;
+
+	// A tile's category is assigned via the mix code bits from the tile callback.
+	// V INMIX ON selects, per bit, whether the mix code comes from the tile or
+	// from V INMIX, so each category is drawn with the '338 level of the code
+	// that results. Every tile blends with its own code, and resolving it here
+	// keeps cached tiles right when a game rewrites V INMIX or V INMIX ON.
+	const u8 von = m_vmixon >> layer2 & 3;
+	const u8 internal = m_vinmix >> layer2 & von;
+
+	if (j == GXMIX_BLEND_FORCE || von == 3)
 	{
-		set_brightness(layer);
+		// every tile blends with the same code
+		const int mix = (j == GXMIX_BLEND_FORCE) ? (mixerflags >> (layer2 + 16) & 3) : internal;
+		gx_draw_tilemap_category(screen, bitmap, cliprect, layer, 0, flags | TILEMAP_DRAW_ALL_CATEGORIES, m_k054338->set_alpha_level(mix), topmost);
+		return;
+	}
 
-		const u8 layer2 = layer << 1;
-		const u8 j = mixerflags >> layer2 & 3;
+	for (u8 cat = 0; cat < 4; cat++)
+	{
+		const int mix = (cat & ~von) | internal;
+		gx_draw_tilemap_category(screen, bitmap, cliprect, layer, cat, flags, m_k054338->set_alpha_level(mix), topmost);
+	}
+}
 
-		// keep internal and external mix codes separated, so the external mix code can be applied to category 1 tiles
-		u8 mix_mode_internal = 0;
-		u8 mix_mode_external = 0;
+// One category of a layer at one K054338 level: set_alpha_level's 10 bits,
+// { MIXPRI, additive, alpha }. MIXPRI is still not implemented.
+void konamigx_state::gx_draw_tilemap_category(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, u8 layer, u8 category, u32 flags, int level, u8 topmost)
+{
+	flags |= TILEMAP_DRAW_CATEGORY(category);
+	const u8 alpha = level & 0xff;
 
-		if (j == GXMIX_BLEND_FORCE)
-			mix_mode_internal = mixerflags >> (layer2 + 16) & 3; // hack
-		else
-		{
-			const u8 v_inmix_on_layer = m_vmixon >> layer2 & 3;
-			const u8 v_inmix_layer = m_vinmix >> layer2 & 3;
-			const u8 tile_mix_code = u32(mixerflags) >> 30;
+	// record the layer as the topmost screen, see gx_draw_deferred_shadows
+	const u8 top_pri = m_gx_topmost_on ? topmost : 0;
+	const u8 top_mask = m_gx_topmost_on ? 0 : 0xff;
 
-			mix_mode_internal = v_inmix_layer & v_inmix_on_layer;
-			mix_mode_external = tile_mix_code & ~v_inmix_on_layer;
-		}
-
-		int flags = TILEMAP_DRAW_CATEGORY(0);
-		int flags2 = TILEMAP_DRAW_CATEGORY(1);
-
-		if (mixerflags & 1 << (layer + 12))
-		{
-			flags |= K056382_DRAW_FLAG_FORCE_XYSCROLL;
-			flags2 |= K056382_DRAW_FLAG_FORCE_XYSCROLL;
-		}
-
-		// FIXME: implement mixpri and additive
-		// hack: mask out mixpri bit. if additive bit set, mask it out and invert alpha.
-		// this makes additive alpha effects look OK until they are properly handled.
-		int alpha = m_k054338->set_alpha_level(mix_mode_internal) & 0x1ff;
-		if (alpha & 0x100)
-		{
-			alpha &= 0xff;
-			if (alpha) alpha = ~alpha & 0xff;
-		}
-
-		int alpha2 = m_k054338->set_alpha_level(mix_mode_external) & 0x1ff;
-		if (alpha2 & 0x100) alpha2 = ~alpha2 & 0xff;
-
+	if (!(level & 0x100))
+	{
+		if (alpha == 0) return;
 		if (alpha < 255) flags |= TILEMAP_DRAW_ALPHA(alpha);
+		m_k056832->tilemap_draw(screen, bitmap, cliprect, layer, flags, top_pri, top_mask);
+		return;
+	}
 
-		if (alpha2 < 255)
+	// Additive (mix set bit 5): the layer's colour at this level is added to
+	// what is under it, per channel and clamped, so black adds nothing and
+	// stays transparent. tilemap.cpp has no additive draw, so the
+	// category goes through an indexed scratch bitmap first.
+	if (m_gx_tile_scratch.width() < bitmap.width() || m_gx_tile_scratch.height() < bitmap.height())
+		m_gx_tile_scratch.resize(bitmap.width(), bitmap.height());
+	m_gx_tile_scratch.fill(0xffff, cliprect);
+	m_k056832->tilemap_draw(screen, m_gx_tile_scratch, cliprect, layer, flags, top_pri, top_mask);
+
+	pen_t const *const pens = m_palette->pens();
+	const u32 mul = u32(alpha) + 1;   // 255 is a full add
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		u16 const *const src = &m_gx_tile_scratch.pix(y);
+		u32 *const dst = &bitmap.pix(y);
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
 		{
-			// tiles with mix codes are put into category 1.
-			// draw them in a separate pass for per-tile blending if necessary.
-			flags2 |= TILEMAP_DRAW_ALPHA(alpha2);
-			m_k056832->tilemap_draw(screen, bitmap, cliprect, layer, flags2, 0);
+			if (src[x] == 0xffff) continue;
+			const u32 s = pens[src[x]];
+			const u32 scaled = ((((s >> 16) & 0xff) * mul >> 8) << 16)
+							 | ((((s >> 8) & 0xff) * mul >> 8) << 8)
+							 | ((s & 0xff) * mul >> 8);
+			dst[x] = add_blend_r32(dst[x], scaled);
 		}
-		else
-		{
-			// if no alpha is being applied to category 1 (tile mix code) tiles,
-			// draw all tiles with one tilemap_draw call
-			flags |= TILEMAP_DRAW_ALL_CATEGORIES;
-		}
-		m_k056832->tilemap_draw(screen, bitmap, cliprect, layer, flags, 0);
 	}
 }
 
@@ -986,51 +1216,22 @@ TILE_GET_INFO_MEMBER(konamigx_state::get_gx_psac3_alt_tile_info)
  * (c)KONAMI 1993
  *
  */
-/* these tilemaps are weird in both format and content, one of them
-   doesn't really look like it should be displayed? - it's height data */
+// The two VRAM entries select HROM and CROM independently. The second entry
+// supplies both pairs of tile flips and the two extra color bits (PL0/PL1).
+// HROM/CROM have 15 tile address bits; Racin' Force only populates half of each.
 TILE_GET_INFO_MEMBER(konamigx_state::get_gx_psac1a_tile_info)
 {
-	int tileno, colour, flipx, flipy;
-	int flip = 0;
-	colour = 0;
-
-	tileno = (m_psacram[tile_index*2] & 0x00003fff) >> 0;
-
-	// scanrows
-	//flipx  = (m_psacram[tile_index*2+1] & 0x00800000) >> 23;
-	//flipy  = (m_psacram[tile_index*2+1] & 0x00400000) >> 22;
-	// scancols
-	flipy  = (m_psacram[tile_index*2+1] & 0x00800000) >> 23;
-	flipx  = (m_psacram[tile_index*2+1] & 0x00400000) >> 22;
-
-	if (flipx) flip |= TILE_FLIPX;
-	if (flipy) flip |= TILE_FLIPY;
-
-	tileinfo.set(1, tileno, colour, flip);
+	u32 const attr = m_psacram[tile_index * 2 + 1];
+	int const flip = (BIT(attr, 23) ? TILE_FLIPX : 0) | (BIT(attr, 22) ? TILE_FLIPY : 0);
+	u32 const height = m_psacram[tile_index * 2];
+	tileinfo.set(1, height & 0x7fff, (height >> 16) & 0xff, flip);
 }
 
 TILE_GET_INFO_MEMBER(konamigx_state::get_gx_psac1b_tile_info)
 {
-	int tileno, colour, flipx,flipy;
-	int flip = 0;
-
-	// FIXME: has at least 32 entries of valid colors
-	// (from z-value as color depth effect?)
-	colour = (m_psacram[tile_index*2 + 1] & 0x000c'0000) >> 18;
-	// TODO: 0x7fff mask for opengolf
-	tileno = (m_psacram[tile_index*2 + 1] & 0x0000'3fff) >> 0;
-
-	// scanrows
-	//flipx  = (m_psacram[tile_index*2 + 1] & 0x0080'0000) >> 23;
-	//flipy  = (m_psacram[tile_index*2 + 1] & 0x0040'0000) >> 22;
-	// scancols
-	flipy  = (m_psacram[tile_index*2 + 1] & 0x0020'0000) >> 21;
-	flipx  = (m_psacram[tile_index*2 + 1] & 0x0010'0000) >> 20;
-
-	if (flipx) flip |= TILE_FLIPX;
-	if (flipy) flip |= TILE_FLIPY;
-
-	tileinfo.set(0, tileno, colour, flip);
+	u32 const attr = m_psacram[tile_index * 2 + 1];
+	int const flip = (BIT(attr, 21) ? TILE_FLIPX : 0) | (BIT(attr, 20) ? TILE_FLIPY : 0);
+	tileinfo.set(0, attr & 0x7fff, (attr >> 18) & 3, flip);
 }
 
 K056832_CB_MEMBER(konamigx_state::type2_tile_callback)
@@ -1038,36 +1239,25 @@ K056832_CB_MEMBER(konamigx_state::type2_tile_callback)
 	int d = code;
 
 	code = (m_gx_tilebanks[(d & 0xe000) >> 13] << 13) + (d & 0x1fff);
+
+	// The tile's mix code bits are its colour bits 5:4 (K055555 p.62 7.2.6).
+	// They become the tile's category, and gx_draw_basic_tilemaps resolves
+	// them against V INMIX ON when it draws.
+	priority = color >> 4 & 3;
 	K055555GX_decode_vmixcolor(layer, color);
 }
 
+// The mix code was read from attr bits 5:4 (salmndr2) and 7:6 (alpha) here
+// before: those are colour bits 5:4 after get_tile_info's FBIT normalisation
+// (k056832_shiftmasks for fbits 0 and 1), so both are what the decode reads.
 K056832_CB_MEMBER(konamigx_state::salmndr2_tile_callback)
 {
-	const u8 mix_code = attr >> 4 & 3;
-	if (mix_code)
-	{
-		priority = 1;
-		m_last_alpha_tile_mix_code = mix_code;
-	}
-
-	int d = code;
-
-	code = (m_gx_tilebanks[(d & 0xe000) >> 13] << 13) + (d & 0x1fff);
-	K055555GX_decode_vmixcolor(layer, color);
+	type2_tile_callback(layer, code, color, flags, priority, attr);
 }
 
 K056832_CB_MEMBER(konamigx_state::alpha_tile_callback)
 {
-	const u8 mix_code = attr >> 6 & 3;
-	if (mix_code)
-	{
-		priority = 1;
-		m_last_alpha_tile_mix_code = mix_code;
-	}
-	int d = code;
-
-	code = (m_gx_tilebanks[(d & 0xe000) >> 13] << 13) + (d & 0x1fff);
-	K055555GX_decode_vmixcolor(layer, color);
+	type2_tile_callback(layer, code, color, flags, priority, attr);
 }
 
 /*
@@ -1100,9 +1290,10 @@ K056832_CB_MEMBER(konamigx_state::alpha_tile_callback)
 > so, well, the top bits of the code are suspicious
 */
 
-void konamigx_state::common_init()
+void konamigx_state::common_init(bool objdma)
 {
-	konamigx_mixer_init(*m_screen, 0);
+	konamigx_mixer_init(*m_screen, objdma);
+	m_is_system_gx = true;
 
 	for (int i = 0; i < 8; i++)
 	{
@@ -1125,7 +1316,6 @@ void konamigx_state::common_init()
 	save_item(NAME(m_osmixon));
 	save_item(NAME(m_current_brightness));
 	save_item(NAME(m_brightness));
-	save_item(NAME(m_last_alpha_tile_mix_code));
 
 	m_gx_tilemode = 0;
 
@@ -1170,13 +1360,6 @@ VIDEO_START_MEMBER(konamigx_state, dragoonj)
 	m_k056832->set_layer_offs(3,  3+1, 0);
 }
 
-VIDEO_START_MEMBER(konamigx_state, le2)
-{
-	common_init();
-
-	konamigx_mixer_primode(-1); // swapped layer B and C priorities?
-}
-
 VIDEO_START_MEMBER(konamigx_state, konamigx_6bpp)
 {
 	common_init();
@@ -1190,8 +1373,10 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type3)
 
 	m_dualscreen_left_tempbitmap = std::make_unique<bitmap_rgb32>(width, height);
 	m_dualscreen_right_tempbitmap = std::make_unique<bitmap_rgb32>(width, height);
+	save_item(NAME(*m_dualscreen_left_tempbitmap));
+	save_item(NAME(*m_dualscreen_right_tempbitmap));
 
-	common_init();
+	common_init(false);
 
 	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac3_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 256, 256);
 	m_gx_psac_tilemap_alt = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac3_alt_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 256, 256);
@@ -1224,8 +1409,10 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type4)
 
 	m_dualscreen_left_tempbitmap = std::make_unique<bitmap_rgb32>(width, height);
 	m_dualscreen_right_tempbitmap = std::make_unique<bitmap_rgb32>(width, height);
+	save_item(NAME(*m_dualscreen_left_tempbitmap));
+	save_item(NAME(*m_dualscreen_right_tempbitmap));
 
-	common_init();
+	common_init(false);
 
 	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
 	m_gx_rozenable = 0;
@@ -1236,13 +1423,12 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type4)
 	m_k056832->set_layer_offs(2, -24, 0);
 	m_k056832->set_layer_offs(3, -22, 0);
 
-	K053936_wraparound_enable(0, 0);
+	K053936_wraparound_enable(0, 1);
 	K053936GP_set_offset(0, -36, 1);
 
 	m_gx_rushingheroes_hack = 1;
 	m_konamigx_has_dual_screen = 1;
 	m_konamigx_palformat = 0;
-
 }
 
 VIDEO_START_MEMBER(konamigx_state, konamigx_type4_vsn)
@@ -1252,8 +1438,10 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type4_vsn)
 
 	m_dualscreen_left_tempbitmap = std::make_unique<bitmap_rgb32>( width, height);
 	m_dualscreen_right_tempbitmap = std::make_unique<bitmap_rgb32>( width, height);
+	save_item(NAME(*m_dualscreen_left_tempbitmap));
+	save_item(NAME(*m_dualscreen_right_tempbitmap));
 
-	common_init();
+	common_init(false);
 
 	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
 	m_gx_rozenable = 0;
@@ -1264,7 +1452,7 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type4_vsn)
 	m_k056832->set_layer_offs(2, -48, 0);
 	m_k056832->set_layer_offs(3, -48, 0);
 
-	K053936_wraparound_enable(0, 1); // wraparound doesn't work properly with the custom drawing function anyway, see the crowd in vsnet and rushhero
+	K053936_wraparound_enable(0, 1);
 	K053936GP_set_offset(0, -30, 0);
 
 	m_gx_rushingheroes_hack = 1;
@@ -1279,8 +1467,10 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type4_sd2)
 
 	m_dualscreen_left_tempbitmap = std::make_unique<bitmap_rgb32>( width, height);
 	m_dualscreen_right_tempbitmap = std::make_unique<bitmap_rgb32>( width, height);
+	save_item(NAME(*m_dualscreen_left_tempbitmap));
+	save_item(NAME(*m_dualscreen_right_tempbitmap));
 
-	common_init();
+	common_init(false);
 
 	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
 	m_gx_rozenable = 0;
@@ -1302,6 +1492,27 @@ VIDEO_START_MEMBER(konamigx_state, konamigx_type4_sd2)
 
 VIDEO_START_MEMBER(konamigx_state, opengolf)
 {
+	m_type1_terrain = std::make_unique<bitmap_ind16>(512, 512);
+	m_type1_terrain_priority = std::make_unique<bitmap_ind8>(512, 512);
+	save_item(NAME(m_type1_bank));
+	save_item(NAME(m_type1_lookup));
+	save_item(NAME(m_type1_yorigin));
+	save_item(NAME(m_type1_yorigin_valid));
+	m_type1_terrain->fill(0xffff);
+	m_type1_terrain_back = std::make_unique<bitmap_ind16>(512, 512);
+	m_type1_terrain_priority_back = std::make_unique<bitmap_ind8>(512, 512);
+	m_type1_terrain_back->fill(0xffff);
+	m_type1_limit.fill(m_screen->visible_area().max_y + 1);
+	save_item(NAME(*m_type1_terrain));
+	save_item(NAME(*m_type1_terrain_priority));
+	save_item(NAME(m_type1_priority_used));
+	save_item(NAME(*m_type1_terrain_back));
+	save_item(NAME(*m_type1_terrain_priority_back));
+	save_item(NAME(m_type1_priority_used_back));
+	save_item(NAME(m_type1_limit));
+	save_item(NAME(m_type1_phase));
+	save_item(NAME(m_type1_map_changed));
+	save_item(NAME(m_type1_back_stale));
 	common_init();
 
 	m_k056832->set_layer_offs(0, -2+1, 0);
@@ -1309,32 +1520,27 @@ VIDEO_START_MEMBER(konamigx_state, opengolf)
 	m_k056832->set_layer_offs(2,  2+1, 0);
 	m_k056832->set_layer_offs(3,  3+1, 0);
 
-	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1a_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
-	m_gx_psac_tilemap2 = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1b_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
-
-	// transparency will be handled manually in post-processing
-	//m_gx_psac_tilemap->set_transparent_pen(0);
-	//m_gx_psac_tilemap2->set_transparent_pen(0);
+	// only for the tilemap viewer, see type1_fetch_line
+	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1a_tile_info)), TILEMAP_SCAN_ROWS, 16, 16, 128, 128);
+	m_gx_psac_tilemap2 = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1b_tile_info)), TILEMAP_SCAN_ROWS, 16, 16, 128, 128);
+	type1_decode_tiles();
 
 	m_gx_rozenable = 0;
 	m_gx_specialrozenable = 1;
-
-	m_gxtype1_roz_dstbitmap =  std::make_unique<bitmap_ind16>(512, 512); // BITMAP_FORMAT_IND16 because we NEED the raw pen data for post-processing
-	m_gxtype1_roz_dstbitmap2 = std::make_unique<bitmap_ind16>(512, 512); // BITMAP_FORMAT_IND16 because we NEED the raw pen data for post-processing
-
-	m_gxtype1_roz_dstbitmapclip.set(0, 512-1, 0, 512-1);
-
-	K053936_wraparound_enable(0, 1);
-	K053936GP_set_offset(0, 0, 0);
-
-	// urgh.. the priority bitmap is global, and because our temp bitmaps are bigger than the screen, this causes issues.. so just allocate something huge
-	// until there is a better solution, or priority bitmap can be specified manually.
-	m_screen->priority().allocate(2048, 2048);
-
 }
 
 VIDEO_START_MEMBER(konamigx_state, racinfrc)
 {
+	m_type1_terrain = std::make_unique<bitmap_ind16>(512, 512);
+	m_type1_terrain_priority = std::make_unique<bitmap_ind8>(512, 512);
+	m_type1_terrain->fill(0xffff);
+	save_item(NAME(m_type1_bank));
+	save_item(NAME(m_type1_lookup));
+	save_item(NAME(m_type1_yorigin));
+	save_item(NAME(m_type1_yorigin_valid));
+	save_item(NAME(*m_type1_terrain));
+	save_item(NAME(*m_type1_terrain_priority));
+	save_item(NAME(m_type1_priority_used));
 	common_init();
 
 	m_k056832->set_layer_offs(0, -2+1, -16);
@@ -1342,29 +1548,282 @@ VIDEO_START_MEMBER(konamigx_state, racinfrc)
 	m_k056832->set_layer_offs(2,  2+1, -16);
 	m_k056832->set_layer_offs(3,  3+1, -16);
 
-	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1a_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
-	m_gx_psac_tilemap2 = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1b_tile_info)), TILEMAP_SCAN_COLS, 16, 16, 128, 128);
-
-	// transparency will be handled manually in post-processing
-	//m_gx_psac_tilemap->set_transparent_pen(0);
-	//m_gx_psac_tilemap2->set_transparent_pen(0);
+	// only for the tilemap viewer, see type1_fetch_line
+	m_gx_psac_tilemap = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1a_tile_info)), TILEMAP_SCAN_ROWS, 16, 16, 128, 128);
+	m_gx_psac_tilemap2 = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(konamigx_state::get_gx_psac1b_tile_info)), TILEMAP_SCAN_ROWS, 16, 16, 128, 128);
+	type1_decode_tiles();
 
 	m_gx_rozenable = 0;
 	m_gx_specialrozenable = 1;
+}
 
-	m_gxtype1_roz_dstbitmap =  std::make_unique<bitmap_ind16>(512, 512); // BITMAP_FORMAT_IND16 because we NEED the raw pen data for post-processing
-	m_gxtype1_roz_dstbitmap2 = std::make_unique<bitmap_ind16>(512, 512); // BITMAP_FORMAT_IND16 because we NEED the raw pen data for post-processing
+void konamigx_state::type1_vblank_w(int state)
+{
+	bool const golf = m_gfxdecode->gfx(0)->granularity() == 256;
 
-	m_gxtype1_roz_dstbitmapclip.set(0, 512-1, 0, 512-1);
+	if (state)
+	{
+		// PSAC4 has just worked through the line tables (half of them in Open Golf).
+		// This is before the game changes anything for the next field.
+		if (golf)
+		{
+			m_type1_back_stale |= m_type1_map_changed;
+			if (m_type1_phase)
+				type1_draw_terrain_lines(*m_screen, 225, 480, *m_type1_terrain_back, *m_type1_terrain_priority_back, m_type1_priority_used_back, m_type1_limit);
+			else
+				type1_draw_terrain_lines(*m_screen, 1, 224, *m_type1_terrain_back, *m_type1_terrain_priority_back, m_type1_priority_used_back, m_type1_limit);
+		}
+		else
+			type1_draw_terrain();
+		return;
+	}
 
-	K053936_wraparound_enable(0, 1);
-	K053936GP_set_offset(0, 0, 0);
+	// The game sets everything up in vblank, and the picture is drawn at its end (VIDEO_UPDATE_AFTER_VBLANK)
+	m_type1_phase = golf ? BIT(m_type1_roz->ctrl_r(0x0e), 7) : 0;
+	m_type1_yorigin[m_type1_phase] = (m_type1_psac4_ctrl[0] >> 8) & 0xffff;
+	m_type1_yorigin_valid |= 1 << m_type1_phase;
 
-	// urgh.. the priority bitmap is global, and because our temp bitmaps are bigger than the screen, this causes issues.. so just allocate something huge
-	// until there is a better solution, or priority bitmap can be specified manually.
-	m_screen->priority().allocate(2048, 2048);
+	// Open Golf starts a picture with the near half, by setting the first line of PSAC2 to 0, and does
+	// the far half in the next field (first line 224).  The finished picture is displayed while the next
+	// one is made.  Sprites and scroll values for it are written in time for that, so displaying it right
+	// away moves the ground ahead of everything on it.
+	if (golf && !m_type1_phase)
+	{
+		// When a new course is loaded, pictures are still made from the old line tables and the new map for a
+		// moment.  They make no sense, so the last good one stays.
+		if (!m_type1_back_stale)
+		{
+			rectangle const &visarea = m_screen->visible_area();
+			for (int y = visarea.min_y; y <= visarea.max_y; y++)
+			{
+				std::copy_n(&m_type1_terrain_back->pix(y), m_type1_terrain->width(), &m_type1_terrain->pix(y));
+				std::copy_n(&m_type1_terrain_priority_back->pix(y), m_type1_terrain_priority->width(), &m_type1_terrain_priority->pix(y));
+			}
+			m_type1_priority_used = m_type1_priority_used_back;
+		}
+		m_type1_back_stale = false;
 
+		m_type1_terrain_back->fill(0xffff);
+		m_type1_priority_used_back.fill(false);
+		m_type1_limit.fill(m_screen->visible_area().max_y + 1);
+	}
+}
 
+// Racin' Force finishes its terrain in a single field, and displays it in the next one.  The game writes
+// the line tables and the sprites that belong to them in the same vblank, and the sprite chip also takes
+// a field to display its list (konamigx_objdma), so the cars and trees stay in their places on the ground.
+void konamigx_state::type1_draw_terrain()
+{
+	std::array<int, 512> limit;
+	limit.fill(m_screen->visible_area().max_y + 1);
+	m_type1_terrain->fill(0xffff);
+	m_type1_priority_used.fill(false);
+	type1_draw_terrain_lines(*m_screen, 1, 255, *m_type1_terrain, *m_type1_terrain_priority, m_type1_priority_used, limit);
+}
+
+// Decodes all tiles of the map in advance. Doing it when a tile is first needed takes too long when a new
+// part of the map is shown.
+void konamigx_state::type1_decode_tiles()
+{
+	for (int i = 0; i < 2; i++)
+	{
+		gfx_element &gfx = *m_gfxdecode->gfx(i);
+		for (u32 code = 0; code < gfx.elements(); code++)
+			gfx.get_data(code);
+	}
+}
+
+// Gets the heights and colors along a line of PSAC2, straight from the map.  The tilemaps are not used for
+// this, because all of their pixels are drawn again when the map changes.  Open Golf writes a new map in one
+// or two fields when the view changes, and that took so long that the sound was interrupted.
+void konamigx_state::type1_fetch_line(int line, int first, int last, u16 *height, u16 *color)
+{
+	u32 cx, cy;
+	s32 stepx, stepy;
+	m_type1_roz->line_position(line, cx, cy, stepx, stepy);
+	cx += first * stepx;
+	cy += first * stepy;
+
+	gfx_element &crom = *m_gfxdecode->gfx(0);
+	gfx_element &hrom = *m_gfxdecode->gfx(1);
+	u8 const *cdata = nullptr, *hdata = nullptr;
+	u16 cbase = 0, hbase = 0;
+	u8 cflip = 0, hflip = 0;
+	int tile = -1;
+	for (int x = first; x <= last; x++, cx += stepx, cy += stepy)
+	{
+		// 128x128 tiles with 16x16 pixels, see get_gx_psac1a_tile_info and get_gx_psac1b_tile_info
+		int const index = BIT(cy, 20, 7) << 7 | BIT(cx, 20, 7);
+		if (index != tile)
+		{
+			tile = index;
+			u32 const attr = m_psacram[index * 2 + 1];
+			cdata = crom.get_data((attr & 0x7fff) % crom.elements());
+			cbase = BIT(attr, 18, 2) * crom.granularity();
+			cflip = (BIT(attr, 21) ? 0x0f : 0) | (BIT(attr, 20) ? 0xf0 : 0);
+			u32 const code = m_psacram[index * 2];
+			hdata = hrom.get_data((code & 0x7fff) % hrom.elements());
+			hbase = BIT(code, 16, 8) * hrom.granularity();
+			hflip = (BIT(attr, 23) ? 0x0f : 0) | (BIT(attr, 22) ? 0xf0 : 0);
+		}
+		u8 const pixel = BIT(cy, 16, 4) << 4 | BIT(cx, 16, 4);
+		color[x] = cbase + cdata[pixel ^ cflip];
+		height[x] = hbase + hdata[pixel ^ hflip];
+	}
+}
+
+// Approximate PSAC4 height-field renderer. The two games upload matching
+// eight-byte PSAC2 and four-byte PSAC4 records, separated by 14 raster lines.
+// PSAC4 consumes color, ROM height and a tile-wide height byte.
+void konamigx_state::type1_draw_terrain_lines(screen_device &screen, int first, int last, bitmap_ind16 &terrain, bitmap_ind8 &priority, std::array<bool, 256> &priority_used, std::array<int, 512> &limit)
+{
+	bool const golf = m_gfxdecode->gfx(0)->granularity() == 256;
+
+	if (!(m_type1_roz->ctrl_r(7) & 0x20))
+		return;
+
+	rectangle const &visarea = screen.visible_area();
+	std::array<u16, 512> height, color;
+
+	// Traverse near to far and fill newly exposed portions of each column.
+	// This approximates the vertical faces and occlusion without drawing behind
+	// nearer terrain. A transparent sample must not hide more distant scenery.
+	for (int line = first; line <= last; line++)
+	{
+		u32 const entry = m_type1_psac4_lram[line];
+		u8 const parameter = entry >> 8;
+		if (parameter == 0xff)
+		{
+			continue;
+		}
+
+		int const bank = golf && line > 224;
+		if (!BIT(m_type1_yorigin_valid, bank))
+			continue;
+		// Line 1 is the last row of the picture: 239 in Open Golf, 255 in Racin' Force.  This puts the middle
+		// of the view in Open Golf's line tables 96 rows below the top.  For its sprites, it is at row 97.
+		int const origin = (golf ? 240 : 256) + m_type1_yorigin[bank];
+		// The displacement wraps past 0x7f during elevated camera views.
+		int const ground = origin - line - s8(entry);
+		int const scale = entry >> 16;
+		// SRAM 22N maps PR to COL8-10 and MIX. PR0 selects a nibble,
+		// PR1-7 address the byte, and BRK0-3 select one of sixteen banks.
+		u8 const lookup = type1_lookup_r(parameter >> 1) >> (BIT(parameter, 0) ? 0 : 4);
+		type1_fetch_line(line + 14, visarea.min_x, visarea.max_x, &height[0], &color[0]);
+		for (int x = visarea.min_x; x <= visarea.max_x; x++)
+		{
+			u16 const c = color[x];
+			// Transparency comes from CROM. A combined height of 0xff is
+			// valid, including on the flat Racin' Force Konami logo.
+			bool const transparent = !(c & (golf ? 0xff : 0x3f));
+			if (transparent && !golf)
+				continue;
+			u16 const h = height[x];
+			int const level = ((h & 0x3f) + (h >> 6)) & 0xff;
+
+			// Racin' Force's LRAM projection uses 6 fractional bits: the
+			// terrain height must use the same units as the camera height.
+			int const top = std::max(ground - level * scale / (golf ? 256 : 64), 0);
+			u16 const pen = (c & 0xff) | ((lookup & 0xf) << 8);
+			if (transparent)
+			{
+				// Open Golf's water: the background shows through, but farther samples can't cover it.
+				// The far half of the line tables starts with copies of one map position, which would
+				// smear its bank down to the bottom of the screen.
+				if (scale)
+					limit[x] = std::min(limit[x], top);
+				continue;
+			}
+			if (!scale)
+			{
+				// Flat ROZ artwork (e.g. the Racin' Force title) has no height
+				// extrusion; transparency must remain intact between its rows.
+				if (ground >= 0 && ground <= screen.visible_area().max_y)
+				{
+					terrain.pix(ground, x) = pen;
+					priority.pix(ground, x) = parameter;
+					priority_used[parameter] = true;
+				}
+				continue;
+			}
+			int const bottom = std::min(limit[x], ground + 1);
+			for (int y = top; y < bottom; y++)
+			{
+				terrain.pix(y, x) = pen;
+				priority.pix(y, x) = parameter;
+				priority_used[parameter] = true;
+			}
+			limit[x] = std::min(limit[x], top);
+		}
+	}
+}
+
+// There are up to 100 priorities in a picture, but each one is only in a few rows.  Knowing them saves
+// type1_mix_terrain from searching the whole picture for every one.
+void konamigx_state::type1_find_priorities(const rectangle &cliprect)
+{
+	m_type1_priority_rows.fill({});
+	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+	{
+		u16 const *const pen = &m_type1_terrain->pix(y);
+		u8 const *const priority = &m_type1_terrain_priority->pix(y);
+		int last = -1;
+		for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
+		{
+			if (pen[x] != 0xffff && priority[x] != last)
+			{
+				last = priority[x];
+				m_type1_priority_rows[last].set(y);
+			}
+		}
+	}
+}
+
+void konamigx_state::type1_mix_terrain(bitmap_rgb32 &bitmap, const rectangle &cliprect, u8 priority)
+{
+	// The Type-1 board provides one external mix bit and no brightness bits.
+	u8 const bri_mask = m_k055555->K055555_read_register(K55_OSBRI_ON) >> 4 & 3;
+	u8 const bri_mode = (m_k055555->K055555_read_register(K55_OSBRI) >> 4) & bri_mask;
+	u8 const brightness = bri_mode ? m_brightness[bri_mode - 1] : 0xff;
+	if (m_current_brightness != brightness)
+	{
+		m_current_brightness = brightness;
+		for (int p = 0; p < m_palette->entries(); p++)
+			m_palette->set_pen_contrast(p, brightness / 255.0);
+	}
+
+	u8 const mix_mask = m_osmixon >> 4 & 3;
+	u8 const mix_internal = (m_osinmix >> 4) & mix_mask;
+	int alpha[2];
+	for (int m = 0; m < 2; m++)
+	{
+		// Match the GX mixer's existing approximation for additive modes.
+		int const level = m_k054338->set_alpha_level((m & ~mix_mask) | mix_internal);
+		alpha[m] = level & 0xff;
+	}
+	pen_t const *const paldata = m_palette->pens();
+	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+	{
+		if (!m_type1_priority_rows[priority].test(y))
+			continue;
+
+		u16 const *const src = &m_type1_terrain->pix(y);
+		u8 const *const pri = &m_type1_terrain_priority->pix(y);
+		u32 *const dst = &bitmap.pix(y);
+		for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
+		{
+			u16 const pen = src[x];
+			if (pri[x] == priority && pen != 0xffff)
+			{
+				int const a = alpha[BIT(pen, 11)];
+				u32 const rgb = paldata[pen & 0x7ff];
+				if (a == 255)
+					dst[x] = rgb;
+				else if (a)
+					dst[x] = alpha_blend_r32(dst[x], rgb, a);
+			}
+		}
+	}
 }
 
 u32 konamigx_state::screen_update_konamigx(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
@@ -1419,14 +1878,11 @@ u32 konamigx_state::screen_update_konamigx(screen_device &screen, bitmap_rgb32 &
 
 	if (dirty) m_k056832->mark_all_tilemaps_dirty();
 
-	// Type-1
 	if (m_gx_specialrozenable == 1)
 	{
-		//K053936_0_zoom_draw(screen, *m_gxtype1_roz_dstbitmap, m_gxtype1_roz_dstbitmapclip,m_gx_psac_tilemap, 0, 0, 0); // height data
-		K053936_0_zoom_draw(screen, *m_gxtype1_roz_dstbitmap2,m_gxtype1_roz_dstbitmapclip,m_gx_psac_tilemap2, 0, 0, 0); // colour data (+ some voxel height data?)
+		konamigx_mixer(screen, bitmap, cliprect, nullptr, 0, nullptr, 0, 0, m_type1_terrain.get(), m_gx_rushingheroes_hack);
 	}
-
-	if (m_gx_specialrozenable == 3)
+	else if (m_gx_specialrozenable == 3)
 	{
 		konamigx_mixer(screen, bitmap, cliprect, m_gx_psac_tilemap, GXSUB_8BPP,nullptr,0,  0, nullptr, m_gx_rushingheroes_hack);
 	}
@@ -1441,46 +1897,11 @@ u32 konamigx_state::screen_update_konamigx(screen_device &screen, bitmap_rgb32 &
 		if (m_type3_psac2_bank == 1) K053936_0_zoom_draw(screen, *m_type3_roz_temp_bitmap, temprect,m_gx_psac_tilemap_alt, 0, 0, 0); // soccerss playfield
 		else K053936_0_zoom_draw(screen, *m_type3_roz_temp_bitmap, temprect,m_gx_psac_tilemap, 0, 0, 0); // soccerss playfield
 
-
 		konamigx_mixer(screen, bitmap, cliprect, nullptr, 0, nullptr, 0, 0, m_type3_roz_temp_bitmap.get(), m_gx_rushingheroes_hack);
 	}
 	else
 	{
-		int mixerflags = m_last_alpha_tile_mix_code << 30;
-		konamigx_mixer(screen, bitmap, cliprect, nullptr, 0, nullptr, 0, mixerflags, nullptr, m_gx_rushingheroes_hack);
-	}
-
-	// HACK: draw type-1 roz layer here for testing purposes only
-	if (m_gx_specialrozenable == 1)
-	{
-		pen_t const *const paldata = m_palette->pens();
-
-		// draw the roz tilemap if W is held
-		if ( machine().input().code_pressed(KEYCODE_W) )
-		{
-			// make it flicker, to compare positioning
-			//if (screen.frame_number() & 1)
-			{
-				for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
-				{
-					//u32 *const dst = &bitmap.pix(y);
-					// ths K053936 rendering should probably just be flipped
-					// this is just kludged to align the racing force 2d logo
-					u16 const *const src = &m_gxtype1_roz_dstbitmap2->pix(y);
-					//u16 const *const src = &m_gxtype1_roz_dstbitmap->pix(y);
-
-					u32 *const dst = &bitmap.pix((256 + 16) - y);
-
-					for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
-					{
-						u16 const dat = src[x];
-						dst[x] = paldata[dat];
-					}
-				}
-			}
-
-		}
-
+		konamigx_mixer(screen, bitmap, cliprect, nullptr, 0, nullptr, 0, 0, nullptr, m_gx_rushingheroes_hack);
 	}
 
 	return 0;
@@ -1493,7 +1914,7 @@ u32 konamigx_state::screen_update_konamigx_left(screen_device &screen, bitmap_rg
 
 	if (m_konamigx_current_frame == 1)
 	{
-		int offset=0;
+		int offset = 0;
 
 		if (m_konamigx_palformat == 1)
 		{
@@ -1536,7 +1957,7 @@ u32 konamigx_state::screen_update_konamigx_right(screen_device &screen, bitmap_r
 	}
 	else
 	{
-		int offset=0;
+		int offset = 0;
 
 		if (m_konamigx_palformat == 1)
 		{
@@ -1570,6 +1991,19 @@ u32 konamigx_state::screen_update_konamigx_right(screen_device &screen, bitmap_r
 static inline void set_color_555(palette_device &palette, pen_t color, int rshift, int gshift, int bshift, u16 data)
 {
 	palette.set_pen_color(color, pal5bit(data >> rshift), pal5bit(data >> gshift), pal5bit(data >> bshift));
+}
+
+// The CLTC RAM stores only RGB. Its dummy byte ignores writes and always
+// reads zero (GX manual, section 8.4.1). Racin' Force relies on this when
+// reusing a register from palette fading to calculate the sky's Y scroll.
+u32 konamigx_state::konamigx_palette_r(offs_t offset)
+{
+	return m_palette->read32(offset) & 0x00ffffff;
+}
+
+void konamigx_state::konamigx_palette_w(offs_t offset, u32 data, u32 mem_mask)
+{
+	m_palette->write32(offset, data, mem_mask & 0x00ffffff);
 }
 
 // main monitor for type 3
@@ -1615,6 +2049,14 @@ void konamigx_state::konamigx_t1_psacmap_w(offs_t offset, u32 data, u32 mem_mask
 	COMBINE_DATA(&m_psacram[offset]);
 	m_gx_psac_tilemap->mark_tile_dirty(offset/2);
 	m_gx_psac_tilemap2->mark_tile_dirty(offset/2);
+	m_type1_map_changed = true;
+}
+
+// type 1 PSAC4 line parameters
+void konamigx_state::type1_psac4_lram_w(offs_t offset, u32 data, u32 mem_mask)
+{
+	COMBINE_DATA(&m_type1_psac4_lram[offset]);
+	m_type1_map_changed = false;
 }
 
 // type 4 RAM-based PSAC tilemap

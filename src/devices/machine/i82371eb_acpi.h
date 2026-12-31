@@ -18,6 +18,9 @@ public:
 
 	auto apmc_en() { return m_apmc_en_w.bind(); }
 
+	// a write to the APM control port in the ISA bridge, see i82371eb_isa_device::apmc
+	void apmc_w(u8 data);
+
 protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
@@ -71,12 +74,25 @@ public:
 
 	void map(address_map &map);
 
+	// SMI# pin, high = active. So far only for the APM control port.
+	auto smi() { return m_smi_callback.bind(); }
+
+	// general purpose input pins, GPI0 = bit 0
+	auto gpi() { return m_gpi_callback.bind(); }
+
+	void apm_request();
+
 protected:
 	virtual void device_start() override;
 	virtual void device_reset() override;
 	virtual void device_validity_check(validity_checker &valid) const override;
 
 private:
+	devcb_write_line m_smi_callback;
+	devcb_read32 m_gpi_callback;
+
+	void update_smi();
+
 	u16 m_pmsts;
 	u16 m_pmen;
 	u16 m_pmcntrl;

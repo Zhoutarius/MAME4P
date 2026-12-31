@@ -13,6 +13,19 @@ Konami 037122
     ---------------- xxxxx----------- Blue
     ---------------- -----xxxxx------ Red
     ---------------- ----------xxxxxx Green
+    --------x------- ---------------- Blending with the picture behind (the Voodoo's)
+    ---------x------ ---------------- Weight of the picture behind (0: 2^-n, 1: 1 - 2^-n)
+    ----------x----- ---------------- Set along with blending, except for black panels in NBA Play By Play, meaning unknown
+    -----------xx--- ---------------- n
+    -------------x-- ---------------- Weight of the tilemap (0: 2^-n, 1: 1 - 2^-n)
+    --------------x- ---------------- Set by both Silent Scopes for every color, meaning unknown
+
+    The weights are those of both Silent Scopes: their programs turn an opacity of 0 to 255 into one of nine codes with
+    a table, and scale the color by opacity / (weight * 256 - 1), so that both together give the opacity they want.
+    0: 0 (code 01001), 1-31: 1/8 (11110), 32-63: 1/4 (11100), 64-127: 1/2 (01011), 128-191: 3/4 (01101),
+    192-223: 7/8 (01111), 224-255: 1 (11000). They use it for the edges and backgrounds of letters and for text boxes, NBA
+    Play By Play for its score panels. Checked against a direct recording of a Silent Scope 2 board. Without the blending
+    bit colors are solid, and pen 0 is always transparent.
 
     Tilemap can be rotated, zoomed, similar to K053936 "simple mode"
     Tilemap can be configured either as 256x64 tiles (2048x512 pixels) or 128x128 tiles (1024x1024 pixels), Each tile is 8bpp 8x8.
@@ -29,6 +42,7 @@ Konami 037122
 
     Register map
     00-0f Display timing
+    10-17 Interrupts, line counter
     20-2f Scroll/ROZ register
     30-3f Control, etc
 
@@ -42,8 +56,14 @@ Konami 037122
            ---------------- xxxxxxxxxxxxxxxx Vertical sync width - 1
     0c     xxxxxxxxxxxxxxxx ---------------- Vertical front porch + 1
            ---------------- xxxxxxxxxxxxxxxx Vertical back porch - 2
+    10     xxxxxxxxxxxxxxxx ---------------- Raster interrupt every n + 1 lines (Silent Scope: 7)
+           ---------------- xxxxxxxxxxxxxxxx Write: acknowledge the vblank interrupt
+    14     xxxxxxxxxxxxxxxx ---------------- Write: acknowledge the raster interrupt
+           ---------------- ------xxxxxxxxxx Read: line counter. It counts up from minus the total number of lines, from the start of
+                                             the vertical sync, so the lines of the front porch come last (up to 0x3ff)
     20     sxxxxxxxxxxxxxxx ---------------- X counter starting value (12.4 fixed point)
            ---------------- sxxxxxxxxxxxxxxx Y counter starting value (12.4 fixed point)
+           The X counter starts one pixel after the end of sync: the games write 1 less than the back porch
     24     sxxxxxxxxxxxxxxx ---------------- amount to add to the X counter after each line (4.12 fixed point)
            ---------------- sxxxxxxxxxxxxxxx amount to add to the Y counter after each line (4.12 fixed point)
     28     sxxxxxxxxxxxxxxx ---------------- amount to add to the X counter after each horizontal pixel (4.12 fixed point)
@@ -51,6 +71,7 @@ Konami 037122
     30     ---------------x ---------------- Tilemap size
            ---------------0 ---------------- 128x128
            ---------------1 ---------------- 256x64
+           -----x---------- ---------------- Raster interrupt enable
            ---------------- -------------xxx Character RAM bank
     34     ---------------- -------------x-- CLUT location
            ---------------- -------------0-- CLUT at 0x00000-0x08000
@@ -74,6 +95,8 @@ TODO:
 //#define VERBOSE 1
 #include "logmacro.h"
 
+#include <algorithm>
+
 
 #define K037122_NUM_TILES       16384
 
@@ -84,6 +107,8 @@ k037122_device::k037122_device(const machine_config &mconfig, const char *tag, d
 	device_video_interface(mconfig, *this),
 	device_gfx_interface(mconfig, *this, nullptr, DEVICE_SELF),
 	device_palette_interface(mconfig, *this),
+	m_vblank_irq_cb(*this),
+	m_raster_irq_cb(*this),
 	m_tile_ram(nullptr),
 	m_char_ram(nullptr),
 	m_reg(nullptr)
@@ -117,11 +142,15 @@ void k037122_device::device_start()
 
 	set_gfx(0, std::make_unique<gfx_element>(this, k037122_char_layout, (uint8_t *)m_char_ram.get(), 0, entries() / 256, 0));
 
+	m_raster_timer = timer_alloc(FUNC(k037122_device::raster_tick), this);
+
 	save_pointer(NAME(m_reg), 0x400 / 4);
 	save_pointer(NAME(m_char_ram), 0x200000 / 4);
 	save_pointer(NAME(m_tile_ram), 0x20000 / 4);
 	save_item(NAME(m_tilemap_base));
 	save_item(NAME(m_palette_base));
+	save_item(NAME(m_vblank_irq));
+	save_item(NAME(m_raster_irq));
 }
 
 //-------------------------------------------------
@@ -136,6 +165,61 @@ void k037122_device::device_reset()
 
 	m_tilemap_base = 0;
 	m_palette_base = 0;
+
+	m_raster_timer->enable(false);
+	set_vblank_irq(false);
+	set_raster_irq(false);
+}
+
+/*****************************************************************************
+    INTERRUPTS
+*****************************************************************************/
+
+void k037122_device::set_vblank_irq(bool state)
+{
+	m_vblank_irq = state;
+	m_vblank_irq_cb(state ? ASSERT_LINE : CLEAR_LINE);
+}
+
+void k037122_device::set_raster_irq(bool state)
+{
+	m_raster_irq = state;
+	m_raster_irq_cb(state ? ASSERT_LINE : CLEAR_LINE);
+}
+
+// start of the vertical sync; the interrupt stays until the program acknowledges it
+void k037122_device::vsync_w(int state)
+{
+	if (state)
+		set_vblank_irq(true);
+}
+
+void k037122_device::restart_raster_timer()
+{
+	int const lines = (m_reg[0x10/4] >> 16) + 1;
+	int const height = screen().height();
+
+	// whole frames can only be waited for in one go, the time until a line is never more than one
+	m_raster_timer->adjust(screen().time_until_pos((screen().vpos() + lines) % height, 0) + screen().frame_period() * ((lines - 1) / height));
+}
+
+TIMER_CALLBACK_MEMBER(k037122_device::raster_tick)
+{
+	// the divider only runs while someone wants to hear from it
+	if (BIT(m_reg[0x30/4], 16 + 10))
+	{
+		set_raster_irq(true);
+		restart_raster_timer();
+	}
+}
+
+uint32_t k037122_device::line_counter()
+{
+	int const height = screen().height();
+	int const sync = (m_reg[0x08/4] & 0xffff) + 1;
+
+	// line 0 of the screen is the first one after the sync
+	return ((screen().vpos() + sync) % height - height) & 0x3ff;
 }
 
 /*****************************************************************************
@@ -170,6 +254,13 @@ void k037122_device::tile_draw( screen_device &screen, bitmap_rgb32 &bitmap, con
 	int16_t const incyx = m_reg[0x9] >> 16;
 	int16_t const incyy = m_reg[0x9] & 0xffff;
 
+	// the counters are a pixel behind
+	int32_t const startx = ((int32_t)(scrollx) << 12) - ((int32_t)(incxx) << 4);
+
+	if (!m_tile_bitmap.valid() || m_tile_bitmap.width() < bitmap.width() || m_tile_bitmap.height() < bitmap.height())
+		m_tile_bitmap.allocate(bitmap.width(), bitmap.height());
+	m_tile_bitmap.fill(NO_PIXEL, cliprect);
+
 	if (m_reg[0xc] & 0x10000)
 	{
 		if ((m_reg[0xd] & 0x10000) == 0)
@@ -178,8 +269,8 @@ void k037122_device::tile_draw( screen_device &screen, bitmap_rgb32 &bitmap, con
 		m_tilemap_128->set_scrolldx(visarea.min_x, visarea.min_x);
 		m_tilemap_128->set_scrolldy(visarea.min_y, visarea.min_y);
 
-		m_tilemap_128->draw_roz(screen, bitmap, cliprect, (int32_t)(scrollx) << 12, (int32_t)(scrolly) << 12,
-			(int32_t)(incxx) << 4, (int32_t)(incxy) << 4, (int32_t)(incyx), (int32_t)(incyy) << 4,
+		m_tilemap_128->draw_roz(screen, m_tile_bitmap, cliprect, startx, ((int32_t)(scrolly) << 12) - ((int32_t)(incxy) << 4),
+			(int32_t)(incxx) << 4, (int32_t)(incxy) << 4, (int32_t)(incyx) << 4, (int32_t)(incyy) << 4,
 			false, 0, 0);
 	}
 	else
@@ -190,11 +281,42 @@ void k037122_device::tile_draw( screen_device &screen, bitmap_rgb32 &bitmap, con
 		m_tilemap_256->set_scrolldx(visarea.min_x, visarea.min_x);
 		m_tilemap_256->set_scrolldy(visarea.min_y, visarea.min_y);
 
-		m_tilemap_256->draw_roz(screen, bitmap, cliprect, (int32_t)(scrollx) << 12, (int32_t)(scrolly) << 12,
+		m_tilemap_256->draw_roz(screen, m_tile_bitmap, cliprect, startx, ((int32_t)(scrolly) << 12) - ((int32_t)(incxy) << 4),
 			(int32_t)(incxx) << 4, (int32_t)(incxy) << 4, (int32_t)(incyx) << 4, (int32_t)(incyy) << 4,
 			false, 0, 0);
 	}
 
+	// every color says how it mixes with the picture behind
+	uint32_t const *const clut = &m_tile_ram[m_palette_base / 4];
+	pen_t const *const pens = this->pens();
+	for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
+	{
+		uint16_t const *const src = &m_tile_bitmap.pix(y);
+		uint32_t *const dst = &bitmap.pix(y);
+		for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
+		{
+			if (src[x] == NO_PIXEL)
+				continue;
+
+			rgb_t const color = pens[src[x]];
+			uint32_t const attr = clut[src[x]] >> 16;
+			if (!BIT(attr, 7))
+			{
+				dst[x] = color;
+				continue;
+			}
+
+			// in eighths
+			int const small = 8 >> BIT(attr, 3, 2);
+			int const front = BIT(attr, 2) ? (8 - small) : small;
+			int const back = BIT(attr, 6) ? (8 - small) : small;
+			rgb_t const behind = dst[x];
+			dst[x] = rgb_t(
+					std::min((color.r() * front + behind.r() * back) >> 3, 255),
+					std::min((color.g() * front + behind.g() * back) >> 3, 255),
+					std::min((color.b() * front + behind.b() * back) >> 3, 255));
+		}
+	}
 }
 
 uint32_t k037122_device::sram_r(offs_t offset)
@@ -243,9 +365,7 @@ uint32_t k037122_device::reg_r(offs_t offset)
 	switch (offset)
 	{
 		case 0x14/4:
-		{
-			return 0x000003fa;
-		}
+			return (m_reg[offset] & 0xffff0000) | line_counter();
 	}
 	return m_reg[offset];
 }
@@ -280,4 +400,30 @@ void k037122_device::reg_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 	}
 
 	COMBINE_DATA(m_reg.get() + offset);
+
+	switch (offset)
+	{
+		case 0x10/4:
+			if (ACCESSING_BITS_0_15 && m_vblank_irq)
+				set_vblank_irq(false);
+			break;
+
+		case 0x14/4:
+			if (ACCESSING_BITS_16_31 && m_raster_irq)
+				set_raster_irq(false);
+			break;
+
+		case 0x30/4:
+			if (ACCESSING_BITS_16_31)
+			{
+				if (!BIT(data, 16 + 10))
+				{
+					if (m_raster_irq)
+						set_raster_irq(false);
+				}
+				else if (!m_raster_timer->enabled())
+					restart_raster_timer();
+			}
+			break;
+	}
 }

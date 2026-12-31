@@ -129,6 +129,9 @@ public:
 		return *this;
 	}
 
+	// after a transfer to memory. Offset: address, data: number of bytes
+	auto memory_written() { return m_memory_written_cb.bind(); }
+
 	uint32_t bmdma_r(offs_t offset, uint32_t mem_mask = ~0);
 	void bmdma_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 
@@ -140,6 +143,9 @@ protected:
 
 private:
 	void execute_dma();
+	uint8_t *dma_memory(uint32_t &bytes);
+
+	devcb_write32 m_memory_written_cb;
 
 	required_address_space m_dma_space;
 	uint8_t m_dma_address_xor;

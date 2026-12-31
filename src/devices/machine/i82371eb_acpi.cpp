@@ -159,6 +159,12 @@ void i82371eb_acpi_device::devactb_w(offs_t offset, u32 data, u32 mem_mask)
 //  remap_cb();
 }
 
+void i82371eb_acpi_device::apmc_w(u8 data)
+{
+	// APMC_EN
+	if (BIT(m_devactb, 25))
+		m_acpi->apm_request();
+}
 
 u32 i82371eb_acpi_device::devresa_r()
 {
@@ -217,6 +223,8 @@ void i82371eb_acpi_device::unmap_log_w(offs_t offset, u8 data)
 
 acpi_piix4_device::acpi_piix4_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: device_t(mconfig, ACPI_PIIX4, tag, owner, clock)
+	, m_smi_callback(*this)
+	, m_gpi_callback(*this, 0)
 {
 }
 
@@ -253,6 +261,31 @@ void acpi_piix4_device::device_reset()
 
 	m_gporeg[0] = 0x7fff;
 	m_gporeg[1] = 0xbfff;
+
+	m_smi_callback(CLEAR_LINE);
+}
+
+/*
+ * SMI# generation
+ *
+ * A request sets its status bit. If SMI_EN and EOS are set, the pin becomes active, and the chip clears EOS. In its
+ * handler, the BIOS clears the status bits and then sets EOS, which releases the pin and lets the next request through.
+ */
+void acpi_piix4_device::apm_request()
+{
+	// APM_STS
+	m_glbsts |= 1 << 5;
+	update_smi();
+}
+
+void acpi_piix4_device::update_smi()
+{
+	if (BIT(m_glbsts, 5) && BIT(m_glbctl[0], 0) && BIT(m_glbctl[1], 0))
+	{
+		LOGACPI("SMI#\n");
+		m_glbctl[1] &= ~1;
+		m_smi_callback(ASSERT_LINE);
+	}
 }
 
 void acpi_piix4_device::device_validity_check(validity_checker &valid) const
@@ -377,14 +410,14 @@ void acpi_piix4_device::map(address_map &map)
 	map(0x18, 0x19).lrw16(
 		NAME([this] () { return m_glbsts; }),
 		NAME([this] (offs_t offset, u16 data, u16 mem_mask) {
-			// ---- x--- ---- ---- IRQ Resume Status
+			// ---- x--- ---- ---- IRQ Resume Status (wc)
 			// ---- -x-- ---- ---- External SMI Status (wc) EXTSMI# asserted
 			// ---- ---x ---- ---- Global Standby Status (wc)
 			if (ACCESSING_BITS_8_15)
 			{
-				// IRQ_RMS_STS
-				m_glbsts &= ~(0x0800);
-				m_glbsts |= (BIT(data, 11) << 11);
+				// IRQ_RSM_STS
+				if (BIT(data, 11))
+					m_glbsts &= ~(1 << 11);
 				// EXTSMI_STS
 				if (BIT(data, 10))
 					m_glbsts &= ~(1 << 10);
@@ -421,7 +454,7 @@ void acpi_piix4_device::map(address_map &map)
 		NAME([this] () { return m_glben; }),
 		NAME([this] (offs_t offset, u16 data, u16 mem_mask) {
 			COMBINE_DATA(&m_glben);
-			LOGACPI("GLBEN %04x & %04x\n");
+			LOGACPI("GLBEN %04x & %04x\n", data, mem_mask);
 			LOGACPIEX("\tBATLOW_EN %d IRQ_RSM_EN %d EXTSMI_EN %d GSTBY_EN %d P4MA_EN %d BM_TRP_EN %d BIOS_EN %d LEGACY_USB_EN %d\n"
 				, BIT(data, 15)
 				, BIT(data, 11)
@@ -442,7 +475,8 @@ void acpi_piix4_device::map(address_map &map)
 			LOGACPI("GLBCTL%d %04x & %04x\n", offset, data, mem_mask);
 			if (offset)
 			{
-				// NOTE: EOS gets automatically cleared on SMI#
+				if (ACCESSING_BITS_0_7 && BIT(data, 0))
+					m_smi_callback(CLEAR_LINE);
 				LOGACPIEX("\tGSTBY_SELB %d LID_POL %d SM_FREEZE %d EOS %d\n"
 					, BIT(data, 10)
 					, BIT(data, 9)
@@ -460,6 +494,7 @@ void acpi_piix4_device::map(address_map &map)
 					, BIT(data, 0)
 				);
 			}
+			update_smi();
 			// GSTBY
 			// BA
 			// 11 4 seconds
@@ -487,7 +522,7 @@ void acpi_piix4_device::map(address_map &map)
 				if (mem_mask == 0xffff)
 					LOG("\tInvalid word access!\n");
 			}
-			return 0;
+			return u16(m_gpi_callback() >> (offset * 16));
 		})
 	);
 	map(0x34, 0x37).lrw16(

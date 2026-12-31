@@ -39,6 +39,8 @@
 #include "emu.h"
 #include "windy2.h"
 
+#include <algorithm>
+
 DEFINE_DEVICE_TYPE(KONAMI_WINDY2_JVS_IO_2L6B_PANEL,  windy2_2l6b_device,  "windy2_2l6b", "Konami Windy2 I/O (2L6B Panel, Standard)")
 DEFINE_DEVICE_TYPE(KONAMI_WINDY2_JVS_IO_QUIZ_PANEL,  windy2_quiz_device,  "windy2_quiz", "Konami Windy2 I/O (Quiz Panel, GU707-JB)")
 DEFINE_DEVICE_TYPE(KONAMI_WINDY2_JVS_IO_2L8B_PANEL,  windy2_2l8b_device,  "windy2_2l8b", "Konami Windy2 I/O (2L8B Panel, GU707-JC)")
@@ -130,6 +132,17 @@ bool windy2_device::coin_counters(uint8_t*& buf, uint8_t count)
 		*buf++ = (m_coin_counter[i] >> 8) & 0x3f; // top 2 bits are for coin condition, 0 = normal
 		*buf++ = m_coin_counter[i];
 	}
+
+	return true;
+}
+
+bool windy2_device::coin_add(uint8_t slot, int32_t count)
+{
+	// the game takes the coins off that it has used for a credit
+	if (slot < 1 || slot > std::size(m_coin_counter))
+		return false;
+
+	m_coin_counter[slot - 1] = std::clamp<int32_t>(m_coin_counter[slot - 1] + count, 0, 0x3fff);
 
 	return true;
 }

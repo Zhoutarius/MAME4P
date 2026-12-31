@@ -47,16 +47,15 @@ void adsp21062_device::schedule_chained_dma_op(int channel, uint32_t dma_chain_p
 
 	m_core->dma_op[channel].pmode = 0;
 	m_core->dma_op[channel].chain_ptr = chain_ptr;
+	if (m_enable_drc && m_dma_at_start)
+		m_core->dma[channel].chain_ptr = chain_ptr; // the register is loaded with the rest
 	m_core->dma_op[channel].chained_direction = chained_direction;
 
 	m_core->dma_op[channel].chained = true;
 	m_core->dma_op[channel].active = true;
 
 	if (m_enable_drc)
-	{
-		int cycles = m_core->dma_op[channel].src_count / 4;
-		m_core->dma_op[channel].timer->adjust(cycles_to_attotime(cycles), channel);
-	}
+		start_dma_timer(channel);
 
 	// enable busy flag
 	m_core->dma_status |= (1 << channel);
@@ -82,13 +81,30 @@ void adsp21062_device::schedule_dma_op(int channel, uint32_t src, uint32_t dst, 
 	m_core->dma_op[channel].active = true;
 
 	if (m_enable_drc)
-	{
-		int cycles = src_count / 4;
-		m_core->dma_op[channel].timer->adjust(cycles_to_attotime(cycles), channel);
-	}
+		start_dma_timer(channel);
 
 	// enable busy flag
 	m_core->dma_status |= (1 << channel);
+}
+
+void adsp21062_device::start_dma_timer(int channel)
+{
+	int cycles = m_core->dma_op[channel].src_count;
+	if (m_dma_at_start)
+	{
+		// one transfer per cycle, like dma_run_cycle
+		dma_copy(channel);
+		switch (m_core->dma_op[channel].pmode)
+		{
+			case DMA_PMODE_16_32: cycles /= 2; break;
+			case DMA_PMODE_8_48: cycles /= 6; break;
+		}
+	}
+	else
+	{
+		cycles /= 4;
+	}
+	m_core->dma_op[channel].timer->adjust(cycles_to_attotime(cycles), channel);
 }
 
 void adsp21062_device::dma_run_cycle(int channel)
@@ -179,7 +195,7 @@ void adsp21062_device::dma_run_cycle(int channel)
 	}
 }
 
-void adsp21062_device::dma_op(int channel)
+void adsp21062_device::dma_copy(int channel)
 {
 	int i;
 	uint32_t src          = m_core->dma_op[channel].src;
@@ -241,8 +257,14 @@ void adsp21062_device::dma_op(int channel)
 			fatalerror("SHARC: dma_op: unimplemented packing mode %d\n", pmode);
 		}
 	}
+}
 
-	if (channel == 6)
+void adsp21062_device::dma_op(int channel)
+{
+	if (!m_dma_at_start)
+		dma_copy(channel);
+
+	if (channel == 6 && !m_dma_at_start)
 	{
 		m_core->irptl |= (1 << (channel+10));
 
@@ -287,6 +309,10 @@ void adsp21062_device::sharc_dma_exec(int channel)
 	{
 		uint32_t dma_chain_ptr = m_core->dma[channel].chain_ptr & 0x1ffff;
 
+		// an address of 0 means that there is no chain (yet)
+		if (m_enable_drc && m_dma_at_start && (!dma_chain_ptr || m_core->dma_op[channel].active))
+			return;
+
 		schedule_chained_dma_op(channel, dma_chain_ptr, tran);
 	}
 	else
@@ -326,12 +352,16 @@ TIMER_CALLBACK_MEMBER(adsp21062_device::sharc_dma_callback)
 
 	m_core->dma_op[channel].timer->adjust(attotime::never, 0);
 
-	m_core->irptl |= (1 << (channel+10));
-
-	// DMA interrupt
-	if (m_core->imask & (1 << (channel+10)))
+	// a link of a chain only raises an interrupt if PCI is set in the next chain pointer, like in dma_run_cycle
+	if (!m_dma_at_start || !m_core->dma_op[channel].chained || (m_core->dma_op[channel].chain_ptr & 0x20000))
 	{
-		m_core->irq_pending |= 1 << (channel+10);
+		m_core->irptl |= (1 << (channel+10));
+
+		// DMA interrupt
+		if (m_core->imask & (1 << (channel+10)))
+		{
+			m_core->irq_pending |= 1 << (channel+10);
+		}
 	}
 
 	dma_op(channel);

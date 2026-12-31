@@ -12,8 +12,14 @@
 #include "3dom2.h"
 
 #include "endianness.h"
+#include "multibyte.h"
+#include "emuopts.h"
+#include "osdepend.h"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <iterator>
 #include <sstream>
 
 //#define VERBOSE 1
@@ -26,14 +32,18 @@
     VTX_FLAGS do not get passed to the TMAPPER: Should use master control
     bits to disable shading and texturing.
 
-    - Evil Night attract mode sky is missing. Why?
     - What is 1/w when 0?
     - What do we do about RL flat-topped triangles?
     - Heat of 11 color check has dodgy pixels <- HAS IT?
-    - Polystar blending is incorrect (intro)
 */
 
-#define TEST_TIMING     1
+// TEST_TIMING models Triangle Engine busy time: it counts triangles and
+// memory accesses and holds back the end-of-command interrupt for the
+// estimated cycle count. The estimate is uncalibrated and charges each
+// access in turn, far slower than the chip's quoted fill rates, so games
+// wait on it and drop frames (Polystars falls to 30-50 fps in stage 1).
+// With it off, the interrupt is raised as soon as the list finishes.
+#define TEST_TIMING     0
 
 #if TEST_TIMING
 enum
@@ -534,27 +544,40 @@ static inline uint8_t extract_exp(float x)
 }
 
 // Convert a regular float to sign-magnitude fixed point
-static int32_t ieee754_to_tefix(float f, int32_t bits)
+//
+// The value is |f| in units of 2^(bits - 23), rounded to nearest (ties to even)
+// and reduced to 24 bits.  Every triangle converts nearly fifty numbers, so this
+// works on the bits of the float instead of going through powf() and fmodf()
+static inline int32_t ieee754_to_tefix(float f, int32_t bits)
 {
-	float format = powf(2.0f, bits);
-	float tmp1 = format * 2.0f;
+	const uint32_t raw = std::bit_cast<uint32_t>(f);
+	const uint32_t exponent = (raw >> 23) & 0xff;
+	uint32_t res;
 
-	// Check to see if number is within range
-	float tmp2 = fmodf(fabsf(f), tmp1);
-	float tmp3 = (tmp2 >= format) ? tmp2 : tmp2 + format;
+	if (exponent == 0xff)
+	{
+		// NaN keeps its payload and has no sign
+		if (raw & 0x007fffff)
+			return (raw & 0x007fffff) | 0x00400000;
 
-	// Extract the result
-	uint32_t res = *reinterpret_cast<uint32_t *>(&tmp3) & 0x007fffff;
+		// Infinity
+		res = 0x00400000;
+	}
+	else
+	{
+		const uint32_t mantissa = (raw & 0x007fffff) | (exponent ? 0x00800000 : 0);
+		const int32_t shift = int32_t(exponent ? exponent : 1) - 127 - bits;
 
-	// What is this?
-	if (tmp2 >= format || tmp3 == tmp1)
-		res |= 0x00800000;
+		if (shift >= 0)
+			res = (shift < 24) ? ((mantissa << shift) & 0x00ffffff) : 0;
+		else if (shift >= -24)
+			res = (mantissa + (1U << (-shift - 1)) - 1 + ((mantissa >> -shift) & 1)) >> -shift;
+		else
+			res = 0;
+	}
 
 	// Negate
-	if (f < 0.0f)
-		res = -res;
-
-	return res;
+	return (raw & 0x80000000) ? -res : res;
 }
 
 static void write_te_reg(uint32_t &reg, uint32_t data, m2_te_device::te_reg_wmode mode)
@@ -734,8 +757,50 @@ void m2_te_device::device_start()
 	save_item(NAME(m_tm.m_regs));
 	save_item(NAME(m_db.m_regs));
 
+	// Supersampling scale from the front end's supersampling setting, limited to 2x
+	m_ss_shift = (machine().options().supersample() >= 2) ? 1 : 0;
+
 	// Allocate timers
 	m_done_timer = timer_alloc(FUNC(m2_te_device::command_done), this);
+
+	// Multi-threaded drawing - see queue_span_job()
+	m_triangles = std::make_unique_for_overwrite<span_triangle []>(MAX_TRIANGLES);
+	m_snapshots = std::make_unique<render_snapshot []>(MAX_SNAPSHOTS);
+	m_bands = std::make_unique<render_band []>(NUM_RENDER_BANDS);
+	for (uint32_t i = 0; i < NUM_RENDER_BANDS; i++)
+		m_bands[i].jobs = std::make_unique_for_overwrite<span_job []>(BAND_JOBS);
+	m_render_sync = std::make_unique<render_sync>();
+	m_emulation_thread = std::this_thread::get_id();
+	m_render_queue = osd_work_queue_alloc(WORK_QUEUE_FLAG_MULTI | WORK_QUEUE_FLAG_HIGH_FREQ);
+	m_render_workers = 3;
+}
+
+
+//-------------------------------------------------
+//  device_stop - device-specific stop
+//-------------------------------------------------
+
+void m2_te_device::device_stop()
+{
+	if (m_render_queue)
+	{
+		m_render_sync->list_open = false;
+		osd_work_queue_free(m_render_queue);
+		m_render_queue = nullptr;
+	}
+}
+
+
+//-------------------------------------------------
+//  device_post_load - restored state invalidates
+//  the render and texture snapshots
+//-------------------------------------------------
+
+void m2_te_device::device_post_load()
+{
+	m_ss_surfaces.clear();
+	m_snapshot_dirty = true;
+	m_tex_dirty = true;
 }
 
 
@@ -813,6 +878,14 @@ uint32_t m2_te_device::read(offs_t offset)
 
 void m2_te_device::write(offs_t offset, uint32_t data)
 {
+	// Any register write may touch state the render path reads live
+	// (m_gc/m_es/m_tm/m_db, or m_pipram directly below) - mark the current
+	// snapshot stale so the next begin_triangle() takes a fresh one instead
+	// of reusing one that no longer reflects this write. Unconditional and
+	// cheap (just a bool) regardless of which register this actually is -
+	// see render_snapshot/m_snapshot_dirty.
+	m_snapshot_dirty = true;
+
 	uint32_t unit = (offset >> 11) & 7;
 	uint32_t reg = offset & 0x1ff;
 	te_reg_wmode wmode = static_cast<te_reg_wmode>((offset >> 9) & 3);
@@ -880,6 +953,7 @@ void m2_te_device::write(offs_t offset, uint32_t data)
 			if (reg < 0x400 / 4)
 			{
 				m_pipram[reg] = data;
+				m_tex_dirty = true;
 				return;
 			}
 			else if ((reg - 0x400 / 4) < sizeof(m_tm) / 4)
@@ -1165,13 +1239,16 @@ void m2_te_device::setup_triangle(uint32_t flags)
 	se_vtx vc = m_se.vertices[2];
 
 	// Truncate XY coordinates to integers
-	va.x = int_trunc(va.x);
-	vb.x = int_trunc(vb.x);
-	vc.x = int_trunc(vc.x);
+	// Native pixel positions first, so every edge of a native pixel lands on
+	// the first sample of its block of samples
+	const float ssf = float(1U << m_ss_shift);
+	va.x = int_trunc(va.x) * ssf;
+	vb.x = int_trunc(vb.x) * ssf;
+	vc.x = int_trunc(vc.x) * ssf;
 
-	va.y = int_trunc(va.y);
-	vb.y = int_trunc(vb.y);
-	vc.y = int_trunc(vc.y);
+	va.y = int_trunc(va.y) * ssf;
+	vb.y = int_trunc(vb.y) * ssf;
+	vc.y = int_trunc(vc.y) * ssf;
 
 
 	// Scale and truncate colors
@@ -1330,7 +1407,8 @@ void m2_te_device::setup_triangle(uint32_t flags)
 		calculate_slope(sparams, v1->w, v2->w, v3->w, w_slope, w_ddx);
 	}
 
-	const uint32_t textbits = text_bits[wrange];
+	// Without perspective correction the coordinates are not divided by W, so they always use the whole range
+	const uint32_t textbits = text_bits[(m_es.es_cntl & ESCNTL_PERSPECTIVEOFF) ? 0 : wrange];
 	const uint32_t depthbits = depth_bits[wrange];
 
 	// Convert everything to fixed point and pass to the edge walker
@@ -1406,6 +1484,12 @@ void m2_te_device::setup_triangle(uint32_t flags)
 	m_es.slope_vw = ieee754_to_tefix(vw_slope, textbits);
 	m_es.slope_w = ieee754_to_tefix(w_slope, depthbits);
 
+	// Plane gradients per sample row, from the same plane equation as the
+	// slopes (the slope is the change down the long edge)
+	m_ss_ddy_uw = ieee754_to_tefix(-(v1->uw * x23 + v2->uw * x31 + v3->uw * x12) * iaria, textbits);
+	m_ss_ddy_vw = ieee754_to_tefix(-(v1->vw * x23 + v2->vw * x31 + v3->vw * x12) * iaria, textbits);
+	m_ss_ddy_w = ieee754_to_tefix(-(v1->w * x23 + v2->w * x31 + v3->w * x12) * iaria, depthbits);
+
 	m_es.r2l = !scan_lr;
 
 #if TEST_TIMING
@@ -1457,7 +1541,7 @@ static const uint8_t m_nr_rom[128] =
 //  nr_invert - Newton Rhapson reciprocal
 //-------------------------------------------------
 
-uint32_t nr_invert(uint32_t num, uint32_t & shift_amount)
+static inline uint32_t nr_invert(uint32_t num, uint32_t & shift_amount)
 {
 	uint32_t original;
 	uint32_t first_guess;
@@ -1471,8 +1555,9 @@ uint32_t nr_invert(uint32_t num, uint32_t & shift_amount)
 		return 0;
 	}
 
-	shift_amount = -1;
-	while ((num << ++shift_amount) < 0x800000);
+	// Shift the leading one up to bit 23 (or leave the number alone if it
+	// is there or above already)
+	shift_amount = std::max(std::countl_zero(num) - 8, 0);
 
 	shfnum = num << shift_amount;
 	original = shfnum >> 8;
@@ -1496,6 +1581,8 @@ void m2_te_device::walk_edges(uint32_t wrange)
 {
 	bool dsp_off = m_es.es_cntl & ESCNTL_DSPOFF;
 	bool du_scan = m_es.es_cntl & ESCNTL_DUSCAN;
+	const uint32_t ss_rows = 1U << m_ss_shift;
+	uint32_t omit_rows = ss_rows;
 	bool omit_right = true;
 	bool scan_lr = m_es.r2l == false;
 
@@ -1568,13 +1655,18 @@ void m2_te_device::walk_edges(uint32_t wrange)
 		xe = xs;
 	}
 
+	const span_triangle &tri = begin_triangle(wrange);
+
 	do
 	{
-		// Render the pixels from this span
-		walk_span(wrange, omit_right, y, xs, xe, r, g, b, a, uw, vw, w);
+		// Queue the pixels from this span for (possibly deferred,
+		// multi-threaded) drawing - see queue_span_job().
+		queue_span_job(tri, omit_right, y, xs, xe, r, g, b, a, uw, vw, w);
 
 		// Now update the values
-		omit_right = false;
+		if (omit_rows)
+			omit_rows--;
+		omit_right = omit_rows != 0;
 		cf_short += xystep;
 		cf_long += m_es.xystep_long;
 
@@ -1683,7 +1775,10 @@ void m2_te_device::walk_edges(uint32_t wrange)
 			xe = m_es.x2;
 
 			if (scan_lr)
+			{
+				omit_rows = ss_rows;
 				omit_right = true;
+			}
 		}
 
 		y = next_y;
@@ -1697,9 +1792,10 @@ void m2_te_device::walk_edges(uint32_t wrange)
 //  texcoord_gen -
 //-------------------------------------------------
 
-void m2_te_device::texcoord_gen(uint32_t wrange, uint32_t uw, uint32_t vw, uint32_t w,
-								uint32_t & uo, uint32_t & vo, uint32_t & wo)
+inline ATTR_FORCE_INLINE void m2_te_device::texcoord_gen(pixel_scratch &ps, const span_regs &rg, uint32_t uw, uint32_t vw, uint32_t w,
+								uint32_t & uo, uint32_t & vo)
 {
+	const auto &m_es = rg.es;
 
 	// Perspective correction
 	if (!(m_es.es_cntl & ESCNTL_PERSPECTIVEOFF))
@@ -1711,25 +1807,13 @@ void m2_te_device::texcoord_gen(uint32_t wrange, uint32_t uw, uint32_t vw, uint3
 
 		// 10.13 normalize then reduce to 10.6
 		// Normalization occurs by detecting leading zeroes and
-		// left-shifting until 1 in MSB
+		// left-shifting until 1 in MSB (bit 22), by up to 7 places
 
-		uint32_t uwshift = 0;
-		uint32_t vwshift = 0;
+		const uint32_t uwshift = std::clamp(std::countl_zero(uw) - 9, 0, 7);
+		const uint32_t vwshift = std::clamp(std::countl_zero(vw) - 9, 0, 7);
 
-		while ((uw < 0x00400000) && uwshift < 7)
-		{
-			uw <<= 1;
-			++uwshift;
-		}
-
-		while ((vw < 0x00400000) && vwshift < 7)
-		{
-			vw <<= 1;
-			++vwshift;
-		}
-
-		uint32_t normalized_uw = uw >> 7;
-		uint32_t normalized_vw = vw >> 7;
+		uint32_t normalized_uw = (uw << uwshift) >> 7;
+		uint32_t normalized_vw = (vw << vwshift) >> 7;
 
 		// 10.6 * 0.20 = 10.26
 		uint64_t ur = (uint64_t)normalized_uw * winv;
@@ -1753,9 +1837,8 @@ void m2_te_device::texcoord_gen(uint32_t wrange, uint32_t uw, uint32_t vw, uint3
 	else
 	{
 		// Reduce from 10.13 to 10.6
-		// TODO: Is this actually correct?
-		uo = uw >> (7 + (10 - text_bits[wrange]));
-		vo = vw >> (7 + (10 - text_bits[wrange]));
+		uo = uw >> 7;
+		vo = vw >> 7;
 	}
 
 	// Output to texture mapper is 10.4
@@ -1768,7 +1851,7 @@ void m2_te_device::texcoord_gen(uint32_t wrange, uint32_t uw, uint32_t vw, uint3
 //  lod_calc -
 //-------------------------------------------------
 
-uint32_t m2_te_device::lod_calc(uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1)
+inline ATTR_FORCE_INLINE uint32_t m2_te_device::lod_calc(uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1)
 {
 	return 0;
 }
@@ -1778,15 +1861,18 @@ uint32_t m2_te_device::lod_calc(uint32_t u0, uint32_t v0, uint32_t u1, uint32_t 
 //  get_tram_bitdepth
 //-------------------------------------------------
 
-uint32_t m2_te_device::get_tram_bitdepth()
+inline ATTR_FORCE_INLINE uint32_t m2_te_device::get_tram_bitdepth(pixel_scratch &ps, const span_regs &rg)
 {
+	const auto &m_tm = rg.tm;
+
 	// TODO: Could cache this
 	const uint32_t tex_type = m_tm.tex_exptype;
 
 	uint32_t bitdepth = 0;
 
+	// Literal texels have three color components
 	if (tex_type & TXTEXPFORM_COLORON)
-		bitdepth += (tex_type & TXTEXPFORM_CDEPTH_MASK) >> TXTEXPFORM_CDEPTH_SHIFT;
+		bitdepth += ((tex_type & TXTEXPFORM_CDEPTH_MASK) >> TXTEXPFORM_CDEPTH_SHIFT) * ((tex_type & TXTEXPFORM_LITERAL) ? 3 : 1);
 	if (tex_type & TXTEXPFORM_ALPHAON)
 		bitdepth += (tex_type & TXTEXPFORM_ADEPTH_MASK) >> TXTEXPFORM_ADEPTH_SHIFT;
 	if (tex_type & TXTEXPFORM_SSBON)
@@ -1799,12 +1885,14 @@ uint32_t m2_te_device::get_tram_bitdepth()
 //-------------------------------------------------
 //  get_texture_color -
 //-------------------------------------------------
-void m2_te_device::get_texture_color(uint32_t u, uint32_t v, uint32_t lod,
+inline ATTR_FORCE_INLINE void m2_te_device::get_texture_color(pixel_scratch &ps, const span_regs &rg, uint32_t u, uint32_t v, uint32_t lod,
 									uint32_t & r, uint32_t & g, uint32_t & b, uint32_t & a, uint32_t & s)
 {
+	const auto &m_tm = rg.tm;
+
 	uint32_t texaddr;
 	uint32_t texbit;
-	uint32_t texdepth = get_tram_bitdepth();
+	uint32_t texdepth = get_tram_bitdepth(ps, rg);
 
 	// TODO: Multiple LODs
 	uint32_t filter = (m_tm.tex_addr_cntl >> TXTADDRCNTL_R12FILTERSEL_SHIFT) & TXTADDRCNTL_FILTERSEL_MASK;
@@ -1814,8 +1902,8 @@ void m2_te_device::get_texture_color(uint32_t u, uint32_t v, uint32_t lod,
 		case TXTADDRCNTL_FILTERSEL_POINT:
 		case TXTADDRCNTL_FILTERSEL_LINEAR: // TODO
 		{
-			addr_calc(u, v, lod, texaddr, texbit, texdepth);
-			get_texel(texaddr, texbit, texdepth, r, g, b, a, s);
+			addr_calc(ps, rg, u, v, lod, texaddr, texbit, texdepth);
+			get_texel(ps, rg, texaddr, texbit, texdepth, r, g, b, a, s);
 			break;
 		}
 
@@ -1823,19 +1911,31 @@ void m2_te_device::get_texture_color(uint32_t u, uint32_t v, uint32_t lod,
 		case TXTADDRCNTL_FILTERSEL_QUASITRI: // TODO
 		{
 			// See p170 for implemenation
+
+			// With perspective correction, texel centres are at half coordinates: all games map pieces of a
+			// texture from the centre of their first texel to the centre of their last one.  Without it (2D),
+			// they use whole coordinates.  Wraps around, unless the whole range is in use.
+			if (!(rg.es.es_cntl & ESCNTL_PERSPECTIVEOFF))
+			{
+				const uint32_t u_mask = (m_tm.uv_mask & TXTUVMASK_UMASK_MASK) >> TXTUVMASK_UMASK_SHIFT;
+				const uint32_t v_mask = (m_tm.uv_mask & TXTUVMASK_VMASK_MASK) >> TXTUVMASK_VMASK_SHIFT;
+				u = (u >= 8 || u_mask != (TXTUVMASK_UMASK_MASK >> TXTUVMASK_UMASK_SHIFT)) ? (u - 8) : 0;
+				v = (v >= 8 || v_mask != (TXTUVMASK_VMASK_MASK >> TXTUVMASK_VMASK_SHIFT)) ? (v - 8) : 0;
+			}
+
 			uint32_t r0, g0, b0, a0, s0;
 			uint32_t r1, g1, b1, a1, s1;
 			uint32_t r2, g2, b2, a2, s2;
 			uint32_t r3, g3, b3, a3, s3;
 
-			addr_calc(u, v, lod, texaddr, texbit, texdepth);
-			get_texel(texaddr, texbit, texdepth, r0, g0, b0, a0, s0);
-			addr_calc(u + 0x10, v, lod, texaddr, texbit, texdepth);
-			get_texel(texaddr, texbit, texdepth, r1, g1, b1, a1, s1);
-			addr_calc(u, v + 0x10, lod, texaddr, texbit, texdepth);
-			get_texel(texaddr, texbit, texdepth, r2, g2, b2, a2, s2);
-			addr_calc(u + 0x10, v + 0x10, lod, texaddr, texbit, texdepth);
-			get_texel(texaddr, texbit, texdepth, r3, g3, b3, a3, s3);
+			addr_calc(ps, rg, u, v, lod, texaddr, texbit, texdepth);
+			get_texel(ps, rg, texaddr, texbit, texdepth, r0, g0, b0, a0, s0);
+			addr_calc(ps, rg, u + 0x10, v, lod, texaddr, texbit, texdepth);
+			get_texel(ps, rg, texaddr, texbit, texdepth, r1, g1, b1, a1, s1);
+			addr_calc(ps, rg, u, v + 0x10, lod, texaddr, texbit, texdepth);
+			get_texel(ps, rg, texaddr, texbit, texdepth, r2, g2, b2, a2, s2);
+			addr_calc(ps, rg, u + 0x10, v + 0x10, lod, texaddr, texbit, texdepth);
+			get_texel(ps, rg, texaddr, texbit, texdepth, r3, g3, b3, a3, s3);
 
 			// LERP
 			uint32_t ufrac = u & 0xf;
@@ -1843,7 +1943,6 @@ void m2_te_device::get_texture_color(uint32_t u, uint32_t v, uint32_t lod,
 			uint32_t om_ufrac = 0x10 - ufrac;
 			uint32_t om_vfrac = 0x10 - vfrac;
 
-			// This is probably wrong
 			s0 = s0 * 0xff;
 			s1 = s1 * 0xff;
 			s2 = s2 * 0xff;
@@ -1868,7 +1967,9 @@ void m2_te_device::get_texture_color(uint32_t u, uint32_t v, uint32_t lod,
 			b = (bl * om_vfrac + bu * vfrac) >> 8;
 			a = (al * om_vfrac + au * vfrac) >> 8;
 
-			s = ((sl * om_vfrac + su * vfrac) >> 10) ? 1 : 0;
+			// Set if at least half of the weight is.  With less, see-through textures get outlines, such as
+			// the square around the saw blades in Evil Night.  Judged by looks, not confirmed on hardware.
+			s = (sl * om_vfrac + su * vfrac) >> 15;
 			break;
 		}
 	}
@@ -1878,9 +1979,11 @@ void m2_te_device::get_texture_color(uint32_t u, uint32_t v, uint32_t lod,
 //-------------------------------------------------
 //  addr_calc -
 //-------------------------------------------------
-void m2_te_device::addr_calc(uint32_t u, uint32_t v, uint32_t lod,
+inline ATTR_FORCE_INLINE void m2_te_device::addr_calc(pixel_scratch &ps, const span_regs &rg, uint32_t u, uint32_t v, uint32_t lod,
 							uint32_t & texaddr, uint32_t & texbit, uint32_t & tdepth)
 {
+	const auto &m_tm = rg.tm;
+
 	uint32_t u_mask = (m_tm.uv_mask & TXTUVMASK_UMASK_MASK) >> TXTUVMASK_UMASK_SHIFT;
 	uint32_t v_mask = (m_tm.uv_mask & TXTUVMASK_VMASK_MASK) >> TXTUVMASK_VMASK_SHIFT;
 	uint32_t u_max = (m_tm.uv_max & TXTUVMAX_UMAX_MASK) >> TXTUVMAX_UMAX_SHIFT;
@@ -1926,9 +2029,13 @@ void m2_te_device::addr_calc(uint32_t u, uint32_t v, uint32_t lod,
 }
 
 
-void m2_te_device::get_texel(uint32_t tex_addr, uint32_t tex_bit, uint32_t tdepth,
+inline ATTR_FORCE_INLINE void m2_te_device::get_texel(pixel_scratch &ps, const span_regs &rg, uint32_t tex_addr, uint32_t tex_bit, uint32_t tdepth,
 							uint32_t & r, uint32_t & g, uint32_t & b, uint32_t & a, uint32_t & ssb)
 {
+	const auto &m_tm = rg.tm;
+	const uint32_t *m_tram = rg.tram;
+	const uint32_t *m_pipram = rg.pipram;
+
 	const uint32_t tex_type = m_tm.tex_exptype;
 
 	uint8_t rtex, gtex, btex, atex;
@@ -1940,18 +2047,24 @@ void m2_te_device::get_texel(uint32_t tex_addr, uint32_t tex_bit, uint32_t tdept
 	// Page 127
 	// See M2_2_7_part3_clt_ocrc.pdf page 95 for better expl.
 
-	uint32_t tram_data = m_tram[tex_addr];
+	// TRAM holds bytes in address order and texels are packed from the most significant bit.  Texels of
+	// 3, 5, 6 or 7 bits can cross a word boundary.
+	uint32_t texel = get_u32be(reinterpret_cast<const uint8_t *>(&m_tram[tex_addr & (TEXTURE_RAM_WORDS - 1)]));
+	const int32_t texel_shift = 32 - int32_t(tex_bit + tdepth);
+	if (texel_shift >= 0)
+	{
+		texel >>= texel_shift;
+	}
+	else
+	{
+		const uint32_t next = get_u32be(reinterpret_cast<const uint8_t *>(&m_tram[(tex_addr + 1) & (TEXTURE_RAM_WORDS - 1)]));
+		texel = (texel << -texel_shift) | (next >> (32 + texel_shift));
+	}
 
 #if TEST_TIMING
-	g_statistics[STAT_TEXEL_READS]++;
+	ps.stats[STAT_TEXEL_READS]++;
 #endif
 
-
-	// Align the texel
-	uint32_t texel = tram_data >> (tex_bit & ~7);
-
-	// Align within byte (TODO: Fix for 32-bits!)
-	texel >>= (tex_bit ^ (8 - tdepth)) & 7;
 
 	uint32_t c_depth = (tex_type & TXTEXPFORM_CDEPTH_MASK) >> TXTEXPFORM_CDEPTH_SHIFT;
 	uint32_t a_depth = (tex_type & TXTEXPFORM_ADEPTH_MASK) >> TXTEXPFORM_ADEPTH_SHIFT;
@@ -1982,7 +2095,8 @@ void m2_te_device::get_texel(uint32_t tex_addr, uint32_t tex_bit, uint32_t tdept
 		rtex = gtex = btex = 0;
 	}
 
-	if (tex_type & TXTEXPFORM_INDEXON)
+	// The index takes the place of a literal color
+	if ((tex_type & TXTEXPFORM_INDEXON) && !(tex_type & TXTEXPFORM_LITERAL))
 	{
 		uint32_t pipidx = texel & ((1 << i_depth) - 1);
 		uint32_t pipaddr = (m_tm.tex_pip_cntl & TXTPIPCNTL_INDEX_OFFSET) + pipidx;
@@ -2136,29 +2250,42 @@ static inline uint8_t multiply(uint8_t a, uint8_t b)
 //  texture_blend -
 //-------------------------------------------------
 
-void m2_te_device::texture_blend(
+inline ATTR_FORCE_INLINE void m2_te_device::texture_blend(pixel_scratch &ps, const span_regs &rg,
 	uint32_t ri, uint32_t gi, uint32_t bi, uint32_t ai,
 	uint32_t rt, uint32_t gt, uint32_t bt, uint32_t at, uint32_t ssbt,
 	uint32_t &ro, uint32_t &go, uint32_t &bo, uint32_t &ao, uint32_t &ssbo)
 {
+	const auto &m_tm = rg.tm;
+
 	uint32_t rbl = 0, gbl = 0, bbl = 0, abl = 0;
 
+	// rbl/gbl/bbl/abl (computed below) are only ever read by the two output
+	// switches' *_SEL_BLEND cases further down - skip the three select_lerp()
+	// calls (and the lerp/multiply/select_mul() calls they feed) entirely
+	// when neither output selector actually needs a blended result. This is
+	// the common case for flat/untextured or simple-textured draws and was
+	// previously computed unconditionally on every pixel regardless of
+	// whether the result was ever used.
+	const bool need_blend = (((m_tm.tex_tab_cntl & TXTTABCNTL_C_OSEL_MASK) >> TXTTABCNTL_C_OSEL_SHIFT) == TXTTABCNTL_CO_SEL_BLEND)
+		|| (((m_tm.tex_tab_cntl & TXTTABCNTL_A_OSEL_MASK) >> TXTTABCNTL_A_OSEL_SHIFT) == TXTTABCNTL_AO_SEL_BLEND);
+
+	if (need_blend)
 	{
 		uint32_t ar, ab, ag, aa;
 		uint32_t br, bb, bg, ba;
 		uint32_t tr, tb, tg;
 
-		select_lerp( (m_tm.tex_tab_cntl & TXTTABCNTL_C_ASEL_MASK) >> TXTTABCNTL_C_ASEL_SHIFT,
+		select_lerp(ps, rg, (m_tm.tex_tab_cntl & TXTTABCNTL_C_ASEL_MASK) >> TXTTABCNTL_C_ASEL_SHIFT,
 					ri, gi, bi, ai,
 					rt, gt, bt, at, ssbt,
 					ar, ag, ab );
 
-		select_lerp( (m_tm.tex_tab_cntl & TXTTABCNTL_C_BSEL_MASK) >> TXTTABCNTL_C_BSEL_SHIFT,
+		select_lerp(ps, rg, (m_tm.tex_tab_cntl & TXTTABCNTL_C_BSEL_MASK) >> TXTTABCNTL_C_BSEL_SHIFT,
 					ri, gi, bi, ai,
 					rt, gt, bt, at, ssbt,
 					br, bg, bb );
 
-		select_lerp( (m_tm.tex_tab_cntl & TXTTABCNTL_C_TSEL_MASK) >> TXTTABCNTL_C_TSEL_SHIFT,
+		select_lerp(ps, rg, (m_tm.tex_tab_cntl & TXTTABCNTL_C_TSEL_MASK) >> TXTTABCNTL_C_TSEL_SHIFT,
 					ri, gi, bi, ai,
 					rt, gt, bt, at, ssbt,
 					tr, tg, tb );
@@ -2173,11 +2300,11 @@ void m2_te_device::texture_blend(
 		{
 			// TODO: CHECK ME
 			// Alpha is multiply only
-			select_mul( (m_tm.tex_tab_cntl & TXTTABCNTL_A_ASEL_MASK) >> TXTTABCNTL_A_ASEL_SHIFT,
+			select_mul(ps, rg, (m_tm.tex_tab_cntl & TXTTABCNTL_A_ASEL_MASK) >> TXTTABCNTL_A_ASEL_SHIFT,
 						ai, at, ssbt,
 						aa);
 
-			select_mul( (m_tm.tex_tab_cntl & TXTTABCNTL_A_BSEL_MASK) >> TXTTABCNTL_A_BSEL_SHIFT,
+			select_mul(ps, rg, (m_tm.tex_tab_cntl & TXTTABCNTL_A_BSEL_MASK) >> TXTTABCNTL_A_BSEL_SHIFT,
 						ai, at, ssbt,
 						ba);
 
@@ -2245,11 +2372,13 @@ void m2_te_device::texture_blend(
 	}
 }
 
-void m2_te_device::select_lerp( uint32_t sel,
+inline ATTR_FORCE_INLINE void m2_te_device::select_lerp(pixel_scratch &ps, const span_regs &rg, uint32_t sel,
 								uint32_t ri, uint32_t gi, uint32_t bi, uint32_t ai,
 								uint32_t rt, uint32_t gt, uint32_t bt, uint32_t at, uint32_t ssbt,
 								uint32_t & ar, uint32_t & ag, uint32_t & ab )
 {
+	const auto &m_tm = rg.tm;
+
 	switch (sel)
 	{
 		case TXTTABCNTL_C_ABTSEL_AITER:
@@ -2313,9 +2442,11 @@ void m2_te_device::select_lerp( uint32_t sel,
 }
 
 
-void m2_te_device::select_mul(uint32_t sel, uint32_t ai, uint32_t at, uint32_t ssbt,
+inline ATTR_FORCE_INLINE void m2_te_device::select_mul(pixel_scratch &ps, const span_regs &rg, uint32_t sel, uint32_t ai, uint32_t at, uint32_t ssbt,
 							   uint32_t & a )
 {
+	const auto &m_tm = rg.tm;
+
 	switch (sel)
 	{
 		case TXTTABCNTL_A_ABSEL_AITER:
@@ -2347,18 +2478,49 @@ void m2_te_device::select_mul(uint32_t sel, uint32_t ai, uint32_t at, uint32_t s
 
 
 //-------------------------------------------------
+//  Emulated RAM access for the pixel functions, as
+//  in m2_bda_device but with the pointer and the
+//  mask in the span's private registers
+//-------------------------------------------------
+
+static inline uint16_t ram_read16(const uint8_t *ram, uint32_t mask, uint32_t addr)
+{
+	return *reinterpret_cast<const uint16_t *>(ram + WORD2_XOR_BE(addr & mask));
+}
+
+static inline uint32_t ram_read32(const uint8_t *ram, uint32_t mask, uint32_t addr)
+{
+	return *reinterpret_cast<const uint32_t *>(ram + DWORD_XOR_BE(addr & mask));
+}
+
+static inline void ram_write16(uint8_t *ram, uint32_t mask, uint32_t addr, uint16_t data)
+{
+	*reinterpret_cast<uint16_t *>(ram + WORD2_XOR_BE(addr & mask)) = data;
+}
+
+static inline void ram_write32(uint8_t *ram, uint32_t mask, uint32_t addr, uint32_t data)
+{
+	*reinterpret_cast<uint32_t *>(ram + DWORD_XOR_BE(addr & mask)) = data;
+}
+
+
+//-------------------------------------------------
 //  write_dst_pixel - Write pixel to framebuffer
 //-------------------------------------------------
 
-void m2_te_device::write_dst_pixel()
+inline ATTR_FORCE_INLINE void m2_te_device::write_dst_pixel(pixel_scratch &ps, const span_regs &rg)
 {
+	const auto &m_db = rg.db;
+
 	uint32_t mask = m_db.usergen_ctrl & DBUSERGENCTL_DESTOUT_MASK;
+	const uint32_t nx = ps.x >> rg.ss_shift;
+	const uint32_t ny = ps.y >> rg.ss_shift;
 
 	if (m_db.dst_ctrl & DBDESTCNTL_32BPP)
 	{
-		uint32_t dstaddr = m_db.dst_baseaddr + (m_dbstate.y * m_db.dst_xstride + m_dbstate.x) * sizeof(uint32_t);
+		uint32_t dstaddr = m_db.dst_baseaddr + (ny * m_db.dst_xstride + nx) * sizeof(uint32_t);
 
-		uint32_t old = m_bda->read_bus32(dstaddr);
+		uint32_t old = rg.dst_surf ? ss_read(*rg.dst_surf, ps.x, ps.y) : ram_read32(rg.ram, rg.ram_mask, dstaddr);
 		uint32_t out = 0;
 
 		uint8_t sdsb_a = (old >> 24) & 0xff;
@@ -2366,18 +2528,21 @@ void m2_te_device::write_dst_pixel()
 		uint8_t sg = (old >> 8) & 0xff;
 		uint8_t sb = old & 0xff;
 
-		out |= (mask & 8 ? (m_dbstate.dsb << 7) | (m_dbstate.dst.a >> 1) : sdsb_a) << 24;
-		out |= (mask & 4 ? m_dbstate.dst.r : sr) << 16;
-		out |= (mask & 2 ? m_dbstate.dst.g : sg) << 8;
-		out |= mask & 1 ? m_dbstate.dst.b : sb;
+		out |= (mask & 8 ? (ps.dst_dsb << 7) | (ps.dst.a >> 1) : sdsb_a) << 24;
+		out |= (mask & 4 ? ps.dst.r : sr) << 16;
+		out |= (mask & 2 ? ps.dst.g : sg) << 8;
+		out |= mask & 1 ? ps.dst.b : sb;
 
-		m_bda->write_bus32(dstaddr, out);
+		if (rg.dst_surf)
+			ss_write(*rg.dst_surf, ps.x, ps.y, out);
+		else
+			ram_write32(rg.ram, rg.ram_mask, dstaddr, out);
 	}
 	else
 	{
-		uint32_t dstaddr = m_db.dst_baseaddr + (m_dbstate.y * m_db.dst_xstride + m_dbstate.x) * sizeof(uint16_t);
+		uint32_t dstaddr = m_db.dst_baseaddr + (ny * m_db.dst_xstride + nx) * sizeof(uint16_t);
 
-		uint16_t old = m_bda->read_bus16(dstaddr);
+		uint16_t old = rg.dst_surf ? ss_read(*rg.dst_surf, ps.x, ps.y) : ram_read16(rg.ram, rg.ram_mask, dstaddr);
 		uint16_t out = 0;
 
 		uint8_t sdsb_a = (old >> 15) & 0x1;
@@ -2385,78 +2550,80 @@ void m2_te_device::write_dst_pixel()
 		uint8_t sg = (old >> 5) & 0x1f;
 		uint8_t sb = old & 0x1f;
 
-		out |= (mask & 8 ? m_dbstate.dsb : sdsb_a) << 15;
-		out |= (mask & 4 ? m_dbstate.dst.r >> 3 : sr) << 10;
-		out |= (mask & 2 ? m_dbstate.dst.g >> 3 : sg) << 5;
-		out |= mask & 1 ? m_dbstate.dst.b >> 3 : sb;
+		out |= (mask & 8 ? ps.dst_dsb : sdsb_a) << 15;
+		out |= (mask & 4 ? ps.dst.r >> 3 : sr) << 10;
+		out |= (mask & 2 ? ps.dst.g >> 3 : sg) << 5;
+		out |= mask & 1 ? ps.dst.b >> 3 : sb;
 
-		m_bda->write_bus16(dstaddr, out);
+		if (rg.dst_surf)
+			ss_write(*rg.dst_surf, ps.x, ps.y, out);
+		else
+			ram_write16(rg.ram, rg.ram_mask, dstaddr, out);
 	}
 
 #if TEST_TIMING
-	g_statistics[STAT_PIXEL_STORES]++;
+	ps.stats[STAT_PIXEL_STORES]++;
 #endif
 }
 
 
 //-------------------------------------------------
-//  destination_blend -
+//  clip_status - status bits of the clip tests that
+//  reject a pixel (zero if it passes both)
 //-------------------------------------------------
 
-void m2_te_device::destination_blend(uint32_t x, uint32_t y, uint32_t w, const rgba & ti_color, uint8_t ssb)
+static uint32_t clip_status(uint32_t nx, uint32_t ny, uint32_t usergen_ctrl, uint32_t fbclip, uint32_t x_winclip, uint32_t y_winclip)
 {
-	m_dbstate.x = x;
-	m_dbstate.y = y;
-	m_dbstate.w = w;
-	m_dbstate.ti = ti_color;
-	m_dbstate.ssb = ssb;
-
-	bool dis = false;
-	bool zpixout = true;
-	bool zbufout = true;
-	bool zclip = false;
-	bool zclipdis = false;
-	bool fbclipdis = false;
-	bool winclipdis = false;
-
-	// Z Status
-	[[maybe_unused]] uint32_t zgel = 0;
-
-	uint32_t zaddr;
+	uint32_t status = 0;
 
 	// FBCLIP
 	{
-		uint32_t xclip = (m_db.fbclip & DBFBCLIP_XFBCLIP_MASK) >> DBFBCLIP_XFBCLIP_SHIFT;
-		uint32_t yclip = (m_db.fbclip & DBFBCLIP_YFBCLIP_MASK) >> DBFBCLIP_YFBCLIP_SHIFT;
+		uint32_t xclip = (fbclip & DBFBCLIP_XFBCLIP_MASK) >> DBFBCLIP_XFBCLIP_SHIFT;
+		uint32_t yclip = (fbclip & DBFBCLIP_YFBCLIP_MASK) >> DBFBCLIP_YFBCLIP_SHIFT;
 
-		fbclipdis = (x >= xclip) || (y >= yclip);
-
-		if (fbclipdis)
-			m_db.status |= DBSTATUS_FBCLIP;
+		if ((nx >= xclip) || (ny >= yclip))
+			status |= DBSTATUS_FBCLIP;
 	}
 
 	// WINCLIP
 	{
-		uint32_t xmin = (m_db.x_winclip & DBFBXWINCLIP_XMIN_MASK) >> DBFBXWINCLIP_XMIN_SHIFT;
-		uint32_t xmax = (m_db.x_winclip & DBFBXWINCLIP_XMAX_MASK) >> DBFBXWINCLIP_XMAX_SHIFT;
-		uint32_t ymin = (m_db.y_winclip & DBFBYWINCLIP_YMIN_MASK) >> DBFBYWINCLIP_YMIN_SHIFT;
-		uint32_t ymax = (m_db.y_winclip & DBFBYWINCLIP_YMAX_MASK) >> DBFBYWINCLIP_YMAX_SHIFT;
+		uint32_t xmin = (x_winclip & DBFBXWINCLIP_XMIN_MASK) >> DBFBXWINCLIP_XMIN_SHIFT;
+		uint32_t xmax = (x_winclip & DBFBXWINCLIP_XMAX_MASK) >> DBFBXWINCLIP_XMAX_SHIFT;
+		uint32_t ymin = (y_winclip & DBFBYWINCLIP_YMIN_MASK) >> DBFBYWINCLIP_YMIN_SHIFT;
+		uint32_t ymax = (y_winclip & DBFBYWINCLIP_YMAX_MASK) >> DBFBYWINCLIP_YMAX_SHIFT;
 
-		bool inside = (x >= xmin) && (x < xmax) && (y >= ymin) && (y < ymax);
+		bool inside = (nx >= xmin) && (nx < xmax) && (ny >= ymin) && (ny < ymax);
 
-		winclipdis = ((m_db.usergen_ctrl & DBUSERGENCTL_WCLIPINEN) && inside) ||
-					((m_db.usergen_ctrl & DBUSERGENCTL_WCLIPOUTEN) && !inside);
-
-		if (winclipdis)
-			m_db.status |= DBSTATUS_WINCLIP;
+		if (((usergen_ctrl & DBUSERGENCTL_WCLIPINEN) && inside) ||
+			((usergen_ctrl & DBUSERGENCTL_WCLIPOUTEN) && !inside))
+			status |= DBSTATUS_WINCLIP;
 	}
 
-	select_src_pixel();
+	return status;
+}
 
-	select_tex_pixel();
 
-	select_alpha_dsb();
+//-------------------------------------------------
+//  destination_blend - work out the pixel to write
+//  from the texture unit's output and the source
+//  pixel
+//-------------------------------------------------
 
+inline ATTR_FORCE_INLINE void m2_te_device::destination_blend(pixel_scratch &ps, const span_regs &rg, uint32_t x, uint32_t y, const rgba & ti_color, uint8_t ssb)
+{
+	const auto &m_gc = rg.gc;
+	const auto &m_db = rg.db;
+
+	ps.x = x;
+	ps.y = y;
+	ps.ti = ti_color;
+	ps.ssb = ssb;
+
+	select_src_pixel(ps, rg);
+
+	select_tex_pixel(ps, rg);
+
+	select_alpha_dsb(ps, rg);
 
 	{
 		uint8_t dm10, dm11, dm20, dm21;
@@ -2472,7 +2639,7 @@ void m2_te_device::destination_blend(uint32_t x, uint32_t y, uint32_t w, const r
 			dm11 = txtcnst1 & 0xff; txtcnst1 >>= 8;
 			dm20 = srccnst0 & 0xff; srccnst0 >>= 8;
 			dm21 = srccnst1 & 0xff; srccnst1 >>= 8;
-			m_dbstate.blend.b = color_blend(m_dbstate.texpath.b, m_dbstate.ti.b, m_dbstate.srcpath.b, m_dbstate.src.b, dm10, dm11, dm20, dm21);
+			ps.blend.b = color_blend(ps, rg, ps.texpath.b, ps.ti.b, ps.srcpath.b, ps.src.b, dm10, dm11, dm20, dm21);
 
 			// TODO: ALURGEL for each
 
@@ -2481,238 +2648,118 @@ void m2_te_device::destination_blend(uint32_t x, uint32_t y, uint32_t w, const r
 			dm11 = txtcnst1 & 0xff; txtcnst1 >>= 8;
 			dm20 = srccnst0 & 0xff; srccnst0 >>= 8;
 			dm21 = srccnst1 & 0xff; srccnst1 >>= 8;
-			m_dbstate.blend.g = color_blend(m_dbstate.texpath.g, m_dbstate.ti.g, m_dbstate.srcpath.g, m_dbstate.src.g, dm10, dm11, dm20, dm21);
+			ps.blend.g = color_blend(ps, rg, ps.texpath.g, ps.ti.g, ps.srcpath.g, ps.src.g, dm10, dm11, dm20, dm21);
 
 			// Red
 			dm10 = txtcnst0 & 0xff;
 			dm11 = txtcnst1 & 0xff;
 			dm20 = srccnst0 & 0xff;
 			dm21 = srccnst1 & 0xff;
-			m_dbstate.blend.r = color_blend(m_dbstate.texpath.r, m_dbstate.ti.r, m_dbstate.srcpath.r, m_dbstate.src.r, dm10, dm11, dm20, dm21);
+			ps.blend.r = color_blend(ps, rg, ps.texpath.r, ps.ti.r, ps.srcpath.r, ps.src.r, dm10, dm11, dm20, dm21);
+
+			// Alpha can come from the red blender
+			if (((m_db.dst_alpha_ctrl & DBDSTACNTL_ADESTSEL_MASK) >> DBDSTACNTL_ADESTSEL_SHIFT) == 3)
+				ps.dst.a = ps.blend.r;
 		}
 		else
 		{
-			m_dbstate.blend.r = m_dbstate.ti.r;
-			m_dbstate.blend.g = m_dbstate.ti.g;
-			m_dbstate.blend.b = m_dbstate.ti.b;
+			ps.blend.r = ps.ti.r;
+			ps.blend.g = ps.ti.g;
+			ps.blend.b = ps.ti.b;
 		}
 
 		// Dithering
 		if (m_db.usergen_ctrl & DBUSERGENCTL_DITHEREN)
 		{
-			uint32_t dith_x = x & 3;
-			uint32_t dith_y = y & 3;
+			// The matrix works in native pixels (x and y address samples)
+			uint32_t dith_x = (x >> rg.ss_shift) & 3;
+			uint32_t dith_y = (y >> rg.ss_shift) & 3;
 
 			uint32_t dith_mtx = dith_y & 2 ? m_db.dither_mat_b : m_db.dither_mat_a;
 			uint32_t idx = 7 ^ (((dith_y & 1) << 2) | dith_x);
 			uint8_t val = (dith_mtx >> (idx * 4)) & 0xf;
 
-			m_dbstate.dst.r = dither(m_dbstate.blend.r, val);
-			m_dbstate.dst.g = dither(m_dbstate.blend.g, val);
-			m_dbstate.dst.b = dither(m_dbstate.blend.b, val);
+			ps.dst.r = dither(ps.blend.r, val);
+			ps.dst.g = dither(ps.blend.g, val);
+			ps.dst.b = dither(ps.blend.b, val);
 		}
 		else
 		{
-			m_dbstate.dst.r = m_dbstate.blend.r;
-			m_dbstate.dst.g = m_dbstate.blend.g;
-			m_dbstate.dst.b = m_dbstate.blend.b;
+			ps.dst.r = ps.blend.r;
+			ps.dst.g = ps.blend.g;
+			ps.dst.b = ps.blend.b;
 		}
 	}
-
-
-	if (!(m_gc.te_master_mode & TEMASTER_MODE_DZBUF) &&
-		(m_db.usergen_ctrl & DBUSERGENCTL_ZBUFEN))
-	{
-		int32_t x_offs = util::sext((m_db.z_offset & DBZOFFS_XOFFS_MASK) >> DBZOFFS_XOFFS_SHIFT, 12);
-		int32_t y_offs = util::sext((m_db.z_offset & DBZOFFS_YOFFS_MASK) >> DBZOFFS_YOFFS_SHIFT, 12);
-
-		x_offs += m_dbstate.x;
-		y_offs += m_dbstate.y;
-
-		uint32_t x_clip = (m_db.z_clip & DBZCLIP_XCLIP_MASK) >> DBZCLIP_XCLIP_SHIFT;
-		uint32_t y_clip = (m_db.z_clip & DBZCLIP_YCLIP_MASK) >> DBZCLIP_YCLIP_SHIFT;
-
-		zclip = (x_offs < 0) || (y_offs < 0) || (x_offs >= x_clip) || (y_offs >= y_clip);
-
-		zaddr = m_db.z_baseaddr + (x_offs + y_offs * m_db.dst_xstride) * 2;
-	}
-	else
-	{
-		zaddr = 0;
-		zclip = false;
-	}
-
-	zclipdis = zclip && (m_db.discard_ctrl & DBDISCARDCTL_ZCLIPDISEN);
-
-	if (zclipdis)
-		m_db.status |= DBSTATUS_ZCLIP;
-
-	// Z-path
-	if (!(m_gc.te_master_mode & TEMASTER_MODE_DZBUF) &&
-		(m_db.usergen_ctrl & DBUSERGENCTL_ZBUFEN) &&
-		!zclip)
-	{
-#if TEST_TIMING
-		g_statistics[STAT_ZBUFFER_LOADS]++;
-#endif
-
-#if 1 // TODO: Why are we using this?
-		int32_t zdiff = w - m_bda->read_bus16(zaddr);
-#else
-		// Shift W back to 0.23
-		uint16_t oldw = m_bda->read_bus16(zaddr);
-		uint32_t exp = (oldw & 0xc000) >> 14;
-		uint32_t man = (oldw & 0x3fff) << 17;
-
-		uint32_t oldz = man >> (exp * 3);
-
-		exp = (w & 0xc000) >> 14;
-		man = (w & 0x3fff) << 17;
-		uint32_t curz = man >> (exp * 3);
-
-		int32_t zdiff = curz - oldz;
-#endif
-
-		// TODO: Why isn't this working?
-		// W vs Z?
-		if (zdiff > 0)
-		{
-			zpixout = m_db.z_ctrl & 1;//DBZCNTL_ZPIXOUT_GT;
-			zbufout = m_db.z_ctrl & 2;//DBZCNTL_ZBUFOUT_GT;
-			zgel |= 4;
-			m_db.status |= DBSTATUS_ZFUNC_GT;
-		}
-		else if (zdiff == 0)
-		{
-			zpixout = m_db.z_ctrl & DBZCNTL_ZPIXOUT_EQ;
-			zbufout = m_db.z_ctrl & DBZCNTL_ZBUFOUT_EQ;
-			zgel |= 2;
-			m_db.status |= DBSTATUS_ZFUNC_EQ;
-		}
-		else
-		{
-			zpixout = m_db.z_ctrl & 0x10;//DBZCNTL_ZPIXOUT_LT;
-			zbufout = m_db.z_ctrl & 0x20;//DBZCNTL_ZBUFOUT_LT;
-			zgel |= 1;
-			m_db.status |= DBSTATUS_ZFUNC_LT;
-		}
-	}
-	else
-	{
-		zpixout = true;
-		zbufout = false;
-	}
-
-	// Discard logic
-	{
-		bool ssbdis = (m_db.discard_ctrl & DBDISCARDCTL_SSBDISEN) && (m_dbstate.ssb == 0);
-
-		bool adis = (m_db.discard_ctrl & DBDISCARDCTL_ADISEN) && (m_dbstate.dst.a == 0);
-
-		bool rgbdis = (m_db.discard_ctrl & DBDISCARDCTL_RGBDISEN) &&
-					(m_dbstate.dst.r == 0) && (m_dbstate.dst.g == 0) && (m_dbstate.dst.b == 0);
-
-		dis = fbclipdis || winclipdis || zclipdis || ssbdis || adis || rgbdis;
-	}
-
-	// Write output depth and color
-	if (!dis)
-	{
-		// Z-buffer
-		if (zbufout && (m_db.usergen_ctrl & DBUSERGENCTL_ZOUTEN))
-		{
-#if TEST_TIMING
-			g_statistics[STAT_ZBUFFER_STORES]++;
-#endif
-			m_bda->write_bus16(zaddr, w & 0xffff);
-		}
-
-		// Color
-		if (zpixout && (m_db.supergen_ctrl & DBSUPERGENCTL_DESTOUTEN))
-		{
-			write_dst_pixel();
-		}
-	}
-
-	// TODO: Status
-/*
-    {
-        fbClipStat = fbClipDis
-        winClipStat = winClipDis
-        zClipStat = zClipDis
-        alurstat
-        alugstat
-        alubstat
-        zFuncStat
-        anyRender
-        set_interrupt
-    }
-*/
 }
 
 // Select between texture unit and source pixel
-void m2_te_device::select_tex_pixel()
+inline ATTR_FORCE_INLINE void m2_te_device::select_tex_pixel(pixel_scratch &ps, const span_regs &rg)
 {
+	const auto &m_db = rg.db;
+
 	uint32_t cntl;
 
 	// TODO: REGBITS
-	if (m_dbstate.ti.a == 0)
+	if (ps.ti.a == 0)
 		cntl = (m_db.src_alpha_ctrl >> 4) & 3;
-	else if (m_dbstate.ti.a == 255)
+	else if (ps.ti.a == 255)
 		cntl = m_db.src_alpha_ctrl & 3;
 	else
 		cntl = (m_db.src_alpha_ctrl >> 2) & 3;
 
 	switch (cntl)
 	{
-		case 0: m_dbstate.texpath.a = m_dbstate.ti.a;   break;
-		case 1: m_dbstate.texpath.a = 255;              break;
-		case 2: m_dbstate.texpath.a = 0;                break;
+		case 0: ps.texpath.a = ps.ti.a;   break;
+		case 1: ps.texpath.a = 255;              break;
+		case 2: ps.texpath.a = 0;                break;
 	}
 
 	switch ((m_db.txt_mult_cntl & DBTXTMULTCNTL_INSEL_MASK) >> DBTXTMULTCNTL_INSEL_SHIFT)
 	{
 		case DBTXTMULTCNTL_INSEL_CTI:
 		{
-			m_dbstate.texpath.r = m_dbstate.ti.r;
-			m_dbstate.texpath.g = m_dbstate.ti.g;
-			m_dbstate.texpath.b = m_dbstate.ti.b;
+			ps.texpath.r = ps.ti.r;
+			ps.texpath.g = ps.ti.g;
+			ps.texpath.b = ps.ti.b;
 			break;
 		}
 		case DBTXTMULTCNTL_INSEL_CONSTANT:
 		{
 			uint32_t cnst = m_db.const_in;
-			m_dbstate.texpath.r = (cnst >> 16) & 0xff;
-			m_dbstate.texpath.g = (cnst >> 8) & 0xff;
-			m_dbstate.texpath.b = cnst & 0xff;
+			ps.texpath.r = (cnst >> 16) & 0xff;
+			ps.texpath.g = (cnst >> 8) & 0xff;
+			ps.texpath.b = cnst & 0xff;
 			break;
 		}
 		case DBTXTMULTCNTL_INSEL_COMPSRC:
 		{
-			m_dbstate.texpath.r = ~m_dbstate.src.r;
-			m_dbstate.texpath.g = ~m_dbstate.src.g;
-			m_dbstate.texpath.b = ~m_dbstate.src.b;
+			ps.texpath.r = ~ps.src.r;
+			ps.texpath.g = ~ps.src.g;
+			ps.texpath.b = ~ps.src.b;
 			break;
 		}
 		case DBTXTMULTCNTL_INSEL_ATI:
 		{
-			m_dbstate.texpath.r = m_dbstate.ti.a;
-			m_dbstate.texpath.g = m_dbstate.ti.a;
-			m_dbstate.texpath.b = m_dbstate.ti.a;
+			ps.texpath.r = ps.ti.a;
+			ps.texpath.g = ps.ti.a;
+			ps.texpath.b = ps.ti.a;
 			break;
 		}
 	}
 
 	if (m_db.txt_mult_cntl & DBTXTMULTCNTL_TXTRJUST)
 	{
-		m_dbstate.texpath.r >>= 3;
-		m_dbstate.texpath.g >>= 3;
-		m_dbstate.texpath.b >>= 3;
+		ps.texpath.r >>= 3;
+		ps.texpath.g >>= 3;
+		ps.texpath.b >>= 3;
 	}
 }
 
-void m2_te_device::select_src_pixel()
+inline ATTR_FORCE_INLINE void m2_te_device::select_src_pixel(pixel_scratch &ps, const span_regs &rg)
 {
+	const auto &m_gc = rg.gc;
+	const auto &m_db = rg.db;
+
 	if ((m_db.usergen_ctrl & DBUSERGENCTL_SRCINEN)
 		&& (m_db.usergen_ctrl & DBUSERGENCTL_BLENDEN)
 		&& !(m_gc.te_master_mode & TEMASTER_MODE_DBLEND))
@@ -2720,60 +2767,63 @@ void m2_te_device::select_src_pixel()
 		int32_t x_offs = util::sext((m_db.src_offset & DBSRCOFFS_XOFFS_MASK) >> DBSRCOFFS_XOFFS_SHIFT, 12);
 		int32_t y_offs = util::sext((m_db.src_offset & DBSRCOFFS_YOFFS_MASK) >> DBSRCOFFS_YOFFS_SHIFT, 12);
 
-		x_offs += m_dbstate.x;
-		y_offs += m_dbstate.y;
+		const uint32_t sxs = uint32_t(int32_t(ps.x) + (x_offs << rg.ss_shift));
+		const uint32_t sys = uint32_t(int32_t(ps.y) + (y_offs << rg.ss_shift));
+
+		x_offs += ps.x >> rg.ss_shift;
+		y_offs += ps.y >> rg.ss_shift;
 
 		uint32_t addr = y_offs * m_db.src_xstride + x_offs;
 
 		if (m_db.src_ctrl & DBSRCCNTL_32BPP)
 		{
 			uint32_t srcaddr = m_db.src_baseaddr + addr * sizeof(uint32_t);
-			uint32_t srcval = m_bda->read_bus32(srcaddr);
+			uint32_t srcval = rg.src_surf ? ss_read(*rg.src_surf, sxs, sys) : ram_read32(rg.ram, rg.ram_mask, srcaddr);
 
-			m_dbstate.src.a = ((srcval >> 24) & 0x7f) << 1;
-			m_dbstate.src.r = (srcval >> 16) & 0xff;
-			m_dbstate.src.g = (srcval >>  8) & 0xff;
-			m_dbstate.src.b = (srcval >>  0) & 0xff;
+			ps.src.a = ((srcval >> 24) & 0x7f) << 1;
+			ps.src.r = (srcval >> 16) & 0xff;
+			ps.src.g = (srcval >>  8) & 0xff;
+			ps.src.b = (srcval >>  0) & 0xff;
 
 			if (m_db.src_ctrl & DBSRCCNTL_MSBREP)
-				m_dbstate.src.a |= (m_dbstate.src.a >> 6) & 1;
+				ps.src.a |= (ps.src.a >> 6) & 1;
 
-			m_dbstate.dsb = (srcval >> 31) & 1;
+			ps.dsb = (srcval >> 31) & 1;
 		}
 		else
 		{
 			uint32_t srcaddr = m_db.src_baseaddr + addr * sizeof(uint16_t);
-			uint32_t srcval = m_bda->read_bus16(srcaddr);
+			uint32_t srcval = rg.src_surf ? ss_read(*rg.src_surf, sxs, sys) : ram_read16(rg.ram, rg.ram_mask, srcaddr);
 
-			m_dbstate.src.r = (srcval >> 10) & 0x1f;
-			m_dbstate.src.g = (srcval >> 5) & 0x1f;
-			m_dbstate.src.b = srcval & 0x1f;
-			m_dbstate.src.a = 0;
+			ps.src.r = (srcval >> 10) & 0x1f;
+			ps.src.g = (srcval >> 5) & 0x1f;
+			ps.src.b = srcval & 0x1f;
+			ps.src.a = 0;
 
-			m_dbstate.dsb = srcval & 0x8000;
-			m_dbstate.src.r <<= 3;
-			m_dbstate.src.g <<= 3;
-			m_dbstate.src.b <<= 3;
+			ps.dsb = (srcval >> 15) & 1;
+			ps.src.r <<= 3;
+			ps.src.g <<= 3;
+			ps.src.b <<= 3;
 
 			if (m_db.src_ctrl & DBSRCCNTL_MSBREP)
 			{
-				m_dbstate.src.r |= (m_dbstate.src.r >> 5);
-				m_dbstate.src.g |= (m_dbstate.src.g >> 5);
-				m_dbstate.src.b |= (m_dbstate.src.b >> 5);
+				ps.src.r |= (ps.src.r >> 5);
+				ps.src.g |= (ps.src.g >> 5);
+				ps.src.b |= (ps.src.b >> 5);
 			}
 		}
 #if TEST_TIMING
-		g_statistics[STAT_PIXEL_LOADS]++;
+		ps.stats[STAT_PIXEL_LOADS]++;
 #endif
 	}
 	else
 	{
 		// Source input disabled
-		m_dbstate.dsb = 0;
-		m_dbstate.src.r = 0;
-		m_dbstate.src.g = 0;
-		m_dbstate.src.b = 0;
-		m_dbstate.src.a = 0;
+		ps.dsb = 0;
+		ps.src.r = 0;
+		ps.src.g = 0;
+		ps.src.b = 0;
+		ps.src.a = 0;
 	}
 
 	// Now
@@ -2781,46 +2831,46 @@ void m2_te_device::select_src_pixel()
 	{
 		case DBSRCMULTCNTL_INSEL_SRC:
 		{
-			m_dbstate.srcpath.r = m_dbstate.src.r;
-			m_dbstate.srcpath.g = m_dbstate.src.g;
-			m_dbstate.srcpath.b = m_dbstate.src.b;
+			ps.srcpath.r = ps.src.r;
+			ps.srcpath.g = ps.src.g;
+			ps.srcpath.b = ps.src.b;
 			break;
 		}
 		case DBSRCMULTCNTL_INSEL_CONSTANT:
 		{
 			uint32_t cnst = m_db.const_in;
-			m_dbstate.srcpath.r = (cnst >> 16) & 0xff;
-			m_dbstate.srcpath.g = (cnst >> 8) & 0xff;
-			m_dbstate.srcpath.b = (cnst >> 0) & 0xff;
+			ps.srcpath.r = (cnst >> 16) & 0xff;
+			ps.srcpath.g = (cnst >> 8) & 0xff;
+			ps.srcpath.b = (cnst >> 0) & 0xff;
 			break;
 		}
 		case DBSRCMULTCNTL_INSEL_COMPCTI:
 		{
-			m_dbstate.srcpath.r = ~m_dbstate.ti.r;
-			m_dbstate.srcpath.g = ~m_dbstate.ti.g;
-			m_dbstate.srcpath.b = ~m_dbstate.ti.b;
+			ps.srcpath.r = ~ps.ti.r;
+			ps.srcpath.g = ~ps.ti.g;
+			ps.srcpath.b = ~ps.ti.b;
 			break;
 		}
 		case DBSRCMULTCNTL_INSEL_TEXALPHA:
 		{
-			m_dbstate.srcpath.r = m_dbstate.src.a;
-			m_dbstate.srcpath.g = m_dbstate.src.a;
-			m_dbstate.srcpath.b = m_dbstate.src.a;
+			ps.srcpath.r = ps.src.a;
+			ps.srcpath.g = ps.src.a;
+			ps.srcpath.b = ps.src.a;
 			break;
 		}
 	}
 
 	if (m_db.src_mult_cntl & DBSRCMULTCNTL_SRCRJUST)
 	{
-		m_dbstate.srcpath.r >>= 3;
-		m_dbstate.srcpath.g >>= 3;
-		m_dbstate.srcpath.b >>= 3;
+		ps.srcpath.r >>= 3;
+		ps.srcpath.g >>= 3;
+		ps.srcpath.b >>= 3;
 	}
 
-	m_dbstate.srcpath.a = m_dbstate.src.a;
+	ps.srcpath.a = ps.src.a;
 }
 
-uint8_t m2_te_device::dither(uint8_t in, uint8_t dithval)
+inline ATTR_FORCE_INLINE uint8_t m2_te_device::dither(uint8_t in, uint8_t dithval)
 {
 	int32_t res;
 	int32_t sgn_val;
@@ -2840,23 +2890,25 @@ uint8_t m2_te_device::dither(uint8_t in, uint8_t dithval)
 	return (uint8_t)res;
 }
 
-uint8_t m2_te_device::get_src_coef(uint8_t cti, uint8_t dm2const0, uint8_t dm2const1)
+inline ATTR_FORCE_INLINE uint8_t m2_te_device::get_src_coef(pixel_scratch &ps, const span_regs &rg, uint8_t cti, uint8_t dm2const0, uint8_t dm2const1)
 {
+	const auto &m_db = rg.db;
+
 	uint32_t sel=0;
 	uint8_t cnst, coef=0;
 
 	switch ((m_db.src_mult_cntl & DBSRCMULTCNTL_SRCCONSTCNTL_MASK) >> DBSRCMULTCNTL_SRCCONSTCNTL_SHIFT)
 	{
-		case DBSRCMULTCNTL_SRCCONSTCNTL_TEXSSB: sel = m_dbstate.ssb;    break;
-		case DBSRCMULTCNTL_SRCCONSTCNTL_SRCDSB: sel = m_dbstate.dsb;    break;
+		case DBSRCMULTCNTL_SRCCONSTCNTL_TEXSSB: sel = ps.ssb;    break;
+		case DBSRCMULTCNTL_SRCCONSTCNTL_SRCDSB: sel = ps.dsb;    break;
 	}
 
 	cnst = sel ? dm2const1 : dm2const0;
 
 	switch ((m_db.src_mult_cntl & DBSRCMULTCNTL_COEFSEL_MASK) >> DBSRCMULTCNTL_COEFSEL_SHIFT)
 	{
-		case DBSRCMULTCNTL_COEFSEL_ATI:         coef = m_dbstate.texpath.a;     break;
-		case DBSRCMULTCNTL_COEFSEL_ASRC:        coef = m_dbstate.srcpath.a;     break;
+		case DBSRCMULTCNTL_COEFSEL_ATI:         coef = ps.texpath.a;     break;
+		case DBSRCMULTCNTL_COEFSEL_ASRC:        coef = ps.srcpath.a;     break;
 		case DBSRCMULTCNTL_COEFSEL_CONSTANT:    coef = cnst;                    break;
 		case DBSRCMULTCNTL_COEFSEL_CTI:         coef = cti;                     break;
 	}
@@ -2867,8 +2919,10 @@ uint8_t m2_te_device::get_src_coef(uint8_t cti, uint8_t dm2const0, uint8_t dm2co
 		return coef;
 }
 
-uint8_t m2_te_device::get_tex_coef(uint8_t cs, uint8_t dm1const0, uint8_t dm1const1)
+inline ATTR_FORCE_INLINE uint8_t m2_te_device::get_tex_coef(pixel_scratch &ps, const span_regs &rg, uint8_t cs, uint8_t dm1const0, uint8_t dm1const1)
 {
+	const auto &m_db = rg.db;
+
 	uint32_t sel=0;
 	uint8_t cnst, coef=0;
 
@@ -2876,16 +2930,16 @@ uint8_t m2_te_device::get_tex_coef(uint8_t cs, uint8_t dm1const0, uint8_t dm1con
 	uint32_t cntl = ((m_db.txt_mult_cntl & DBTXTMULTCNTL_TXTCONSTCNTL_MASK) >> DBTXTMULTCNTL_TXTCONSTCNTL_SHIFT);
 
 	if (cntl == DBTXTMULTCNTL_TXTCONSTCNTL_TEXSSB)
-		sel = m_dbstate.ssb;
+		sel = ps.ssb;
 	else if (cntl == DBTXTMULTCNTL_TXTCONSTCNTL_SRCDSB)
-		sel = m_dbstate.dsb;
+		sel = ps.dsb;
 
 	cnst = sel ? dm1const1 : dm1const0;
 
 	switch ((m_db.txt_mult_cntl & DBTXTMULTCNTL_COEFSEL_MASK) >> DBTXTMULTCNTL_COEFSEL_SHIFT)
 	{
-		case DBTXTMULTCNTL_COEFSEL_ATI:         coef = m_dbstate.texpath.a;     break;
-		case DBTXTMULTCNTL_COEFSEL_ASRC:        coef = m_dbstate.srcpath.a;     break;
+		case DBTXTMULTCNTL_COEFSEL_ATI:         coef = ps.texpath.a;     break;
+		case DBTXTMULTCNTL_COEFSEL_ASRC:        coef = ps.srcpath.a;     break;
 		case DBTXTMULTCNTL_COEFSEL_CONSTANT:    coef = cnst;                    break;
 		case DBTXTMULTCNTL_COEFSEL_CSRC:        coef = cs;                      break;
 	}
@@ -2896,8 +2950,11 @@ uint8_t m2_te_device::get_tex_coef(uint8_t cs, uint8_t dm1const0, uint8_t dm1con
 		return coef;
 }
 
-void m2_te_device::select_alpha_dsb()
+inline ATTR_FORCE_INLINE void m2_te_device::select_alpha_dsb(pixel_scratch &ps, const span_regs &rg)
 {
+	const auto &m_gc = rg.gc;
+	const auto &m_db = rg.db;
+
 	if ((m_db.usergen_ctrl & DBUSERGENCTL_BLENDEN) && !(m_gc.te_master_mode & TEMASTER_MODE_DBLEND))
 	{
 		uint32_t sel = 0;
@@ -2905,8 +2962,8 @@ void m2_te_device::select_alpha_dsb()
 
 		switch ((m_db.dst_alpha_ctrl & DBDSTACNTL_ADESTCONSTCNTL_MASK) >> DBDSTACNTL_ADESTCONSTCNTL_SHIFT)
 		{
-			case 0: sel = m_dbstate.ssb;    break;
-			case 1: sel = m_dbstate.dsb;    break;
+			case 0: sel = ps.ssb;    break;
+			case 1: sel = ps.dsb;    break;
 		}
 
 		if (sel)
@@ -2916,47 +2973,50 @@ void m2_te_device::select_alpha_dsb()
 
 		switch ((m_db.dst_alpha_ctrl & DBDSTACNTL_ADESTSEL_MASK) >> DBDSTACNTL_ADESTSEL_SHIFT)
 		{
-			case 0: m_dbstate.dst.a = m_dbstate.texpath.a;  break;
-			case 1: m_dbstate.dst.a = aconst;               break;
-			case 2: m_dbstate.dst.a = m_dbstate.srcpath.a;  break;
-			case 3: m_dbstate.dst.a = m_dbstate.blend.r;    break;
+			case 0: ps.dst.a = ps.texpath.a;  break;
+			case 1: ps.dst.a = aconst;               break;
+			case 2: ps.dst.a = ps.srcpath.a;  break;
+			case 3: break; // needs the blended colour - see destination_blend()
 		}
 
 		switch ((m_db.ssbdsb_ctrl & DBSSBDSBCNTL_DSBSEL_MASK) >> DBSSBDSBCNTL_DSBSEL_SHIFT)
 		{
-			case 0: m_dbstate.dsb = m_dbstate.ssb;      break;
-			case 1: m_dbstate.dsb = (m_db.ssbdsb_ctrl & DBSSBDSBCNTL_DSBCONST_MASK) >> DBSSBDSBCNTL_DSBCONST_SHIFT; break;
-			case 2: m_dbstate.dsb = m_dbstate.dsb;      break;
+			// The source's DSB is still needed to select the blend coefficients
+			case 0: ps.dst_dsb = ps.ssb;      break;
+			case 1: ps.dst_dsb = (m_db.ssbdsb_ctrl & DBSSBDSBCNTL_DSBCONST_MASK) >> DBSSBDSBCNTL_DSBCONST_SHIFT; break;
+			case 2: ps.dst_dsb = ps.dsb;      break;
 		}
 	}
 	else
 	{
-		m_dbstate.dst.a = m_dbstate.texpath.a;
-		m_dbstate.dsb = m_dbstate.ssb;
+		ps.dst.a = ps.texpath.a;
+		ps.dst_dsb = ps.ssb;
 	}
 }
 
 
-uint8_t m2_te_device::color_blend(uint8_t ct, uint8_t cti, uint8_t cs, uint8_t csrc,
+inline ATTR_FORCE_INLINE uint8_t m2_te_device::color_blend(pixel_scratch &ps, const span_regs &rg, uint8_t ct, uint8_t cti, uint8_t cs, uint8_t csrc,
 								uint8_t dm10, uint8_t dm11,
 								uint8_t dm20, uint8_t dm21)
 {
 	uint8_t tcoef, scoef;
 	uint16_t tm, sm;
 
-	tcoef = get_tex_coef(csrc, dm10, dm11);
-	scoef = get_src_coef(cti, dm20, dm21);
+	tcoef = get_tex_coef(ps, rg, csrc, dm10, dm11);
+	scoef = get_src_coef(ps, rg, cti, dm20, dm21);
 
 	tm = (tcoef == 255) ? ct : ((ct == 255) ? tcoef : ((tcoef * ct) >> 8));
 	sm = (scoef == 255) ? cs : ((cs == 255) ? scoef : ((scoef * cs) >> 8));
 
-	return alu_calc(tm, sm);
+	return alu_calc(ps, rg, tm, sm);
 }
 
 #if 1
 
-uint8_t m2_te_device::alu_calc(uint16_t a, uint16_t b)
+inline ATTR_FORCE_INLINE uint8_t m2_te_device::alu_calc(pixel_scratch &ps, const span_regs &rg, uint16_t a, uint16_t b)
 {
+	const auto &m_db = rg.db;
+
 	int32_t result = 0;
 	uint32_t blendout;
 	uint32_t carry = 0;
@@ -3054,20 +3114,290 @@ uint8_t m2_te_device::alu_calc(uint16_t a, uint16_t b)
 
 #endif
 
+/***************************************************************************
+    SPAN DRAWING
+***************************************************************************/
+
 //-------------------------------------------------
-//  walk_span -
+//  Span setups - the part of the register state
+//  that selects what the pixel functions do, packed
+//  into one number so that walk_span() can be
+//  compiled for it.  Whatever does not matter for
+//  the rest of the setup is left at zero.
 //-------------------------------------------------
 
-void m2_te_device::walk_span(uint32_t wrange, bool omit_right,
-							 uint32_t y, uint32_t xs, uint32_t xe,
-							 int32_t r, int32_t g, int32_t b, int32_t a,
-							 uint32_t uw, uint32_t vw,
-							 uint32_t w)
+static constexpr uint64_t SPAN_TEXTURE          = 0x01; // texture lookup, texels are indices into the PIP
+static constexpr uint64_t SPAN_BILINEAR         = 0x02;
+static constexpr uint64_t SPAN_NO_PERSPECTIVE   = 0x04;
+static constexpr uint64_t SPAN_ZBUFFER          = 0x08;
+static constexpr uint64_t SPAN_DITHER           = 0x10;
+static constexpr uint64_t SPAN_BLEND            = 0x20;
+static constexpr uint64_t SPAN_SOURCE           = 0x40; // blend with a source pixel
+static constexpr uint64_t SPAN_32BPP            = 0x80;
+static constexpr int SPAN_TAB_SHIFT             = 8;    // tex_tab_cntl, 18 bits
+static constexpr int SPAN_TXT_MULT_SHIFT        = 26;   // txt_mult_cntl, 8 bits
+static constexpr int SPAN_SRC_MULT_SHIFT        = 34;   // src_mult_cntl, 8 bits
+static constexpr int SPAN_ALU_SHIFT             = 42;   // alu_ctrl, 8 bits
+static constexpr uint64_t SPAN_GENERAL          = ~uint64_t(0);
+
+// The only texel format and PIP control the specialised versions know:
+// texels of any depth that hold nothing but an index, with colour, alpha and
+// SSB from the PIP
+static constexpr uint32_t SPAN_TEXEL_FORMAT = TXTEXPFORM_INDEXON;
+static constexpr uint32_t SPAN_TEXEL_FORMAT_MASK = TXTEXPFORM_LITERAL | TXTEXPFORM_ALPHAON | TXTEXPFORM_INDEXON | TXTEXPFORM_SSBON;
+static constexpr uint32_t SPAN_PIP_CNTL =
+		(TXTPIPCNTL_SEL_PIP << TXTPIPCNTL_COLORSEL_SHIFT) |
+		(TXTPIPCNTL_SEL_PIP << TXTPIPCNTL_ALPHASEL_SHIFT) |
+		(TXTPIPCNTL_SEL_PIP << TXTPIPCNTL_SSBSEL_SHIFT);
+static constexpr uint32_t SPAN_PIP_CNTL_MASK = TXTPIPCNTL_COLORSEL_MASK | TXTPIPCNTL_ALPHASEL_MASK | TXTPIPCNTL_SSBSEL_MASK;
+
+static constexpr uint32_t SPAN_TAB_MASK = 0x3ffff;
+static constexpr uint32_t SPAN_ALU_MASK = DBALUCNTL_FINALDIVIDE_MASK | ((DBALUCNTL_ALUOP_MASK >> DBALUCNTL_ALUOP_SHIFT) << DBALUCNTL_ALUOP_SHIFT);
+
+static constexpr uint64_t span_setup(uint64_t flags, uint32_t tab, uint32_t txt_mult = 0, uint32_t src_mult = 0, uint32_t alu = 0)
 {
-	bool scan_lr = !m_es.r2l;
+	return flags |
+			(uint64_t(tab) << SPAN_TAB_SHIFT) |
+			(uint64_t(txt_mult) << SPAN_TXT_MULT_SHIFT) |
+			(uint64_t(src_mult) << SPAN_SRC_MULT_SHIFT) |
+			(uint64_t(alu) << SPAN_ALU_SHIFT);
+}
+
+// The setups that Polystars, Battle Tryst, Heat of Eleven '98, Total Vice and
+// Evil Night draw nearly all of their pixels with, in play and in attract mode
+using span_setups = std::integer_sequence<uint64_t,
+		span_setup(0, 0x00000),
+		span_setup(SPAN_ZBUFFER, 0x00000),
+		span_setup(SPAN_DITHER, 0x00000),
+		span_setup(SPAN_ZBUFFER | SPAN_BLEND, 0x00000, 0x00, 0x42, 0x00),
+		span_setup(SPAN_BLEND | SPAN_SOURCE, 0x00000, 0x00, 0x02, 0x00),
+		span_setup(SPAN_BLEND | SPAN_SOURCE, 0x00000, 0x20, 0x20, 0xc0),
+		span_setup(SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x00000, 0x00, 0x02, 0x00),
+		span_setup(SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x00000, 0x00, 0x20, 0x00),
+		span_setup(SPAN_32BPP, 0x00000),
+		span_setup(SPAN_ZBUFFER | SPAN_32BPP, 0x00000),
+		span_setup(SPAN_BLEND | SPAN_SOURCE | SPAN_32BPP, 0x00000, 0x00, 0x02, 0x00),
+		span_setup(0, 0x20401),
+		span_setup(SPAN_BLEND | SPAN_SOURCE, 0x20419, 0x64, 0x24, 0xc0),
+		span_setup(SPAN_TEXTURE | SPAN_BLEND, 0x00200, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_BLEND, 0x00200, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_BLEND | SPAN_SOURCE | SPAN_32BPP, 0x00200, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_32BPP, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_32BPP, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_ZBUFFER | SPAN_32BPP, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_DITHER | SPAN_BLEND, 0x20419, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE | SPAN_32BPP, 0x20419, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE | SPAN_32BPP, 0x20419, 0x00, 0x20, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER, 0x28419),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x28419, 0x00, 0x20, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x30a00, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_DITHER, 0x30c0b),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_BLEND | SPAN_SOURCE, 0x30c0b, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_ZBUFFER | SPAN_BLEND, 0x30c19, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x32419, 0x20, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_NO_PERSPECTIVE | SPAN_DITHER, 0x33c0b),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_BLEND, 0x00200, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND, 0x00200, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_BLEND | SPAN_SOURCE, 0x00200, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_NO_PERSPECTIVE, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_NO_PERSPECTIVE | SPAN_BLEND | SPAN_SOURCE, 0x08200, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_NO_PERSPECTIVE | SPAN_32BPP, 0x08200),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_DITHER | SPAN_BLEND, 0x20419, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_32BPP, 0x20419, 0x00, 0x42, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE | SPAN_32BPP, 0x20419, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE | SPAN_32BPP, 0x20419, 0x00, 0x20, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER, 0x28419),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x28419, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x28419, 0x00, 0x20, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x30a00, 0x00, 0x02, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND | SPAN_SOURCE, 0x30a00, 0x00, 0x20, 0x00),
+		span_setup(SPAN_TEXTURE | SPAN_BILINEAR | SPAN_ZBUFFER | SPAN_BLEND, 0x30c19, 0x00, 0x42, 0x00)>;
+
+
+//-------------------------------------------------
+//  get_span_setup - reduce a register snapshot to
+//  its setup, or to SPAN_GENERAL if it uses
+//  something the specialised versions leave out
+//-------------------------------------------------
+
+uint64_t m2_te_device::get_span_setup(const render_snapshot &snap)
+{
+	const uint32_t master = snap.gc.te_master_mode;
+	const auto &tm = snap.tm;
+	const auto &db = snap.db;
+
+	if ((master & TEMASTER_MODE_DSHADE) ||
+		(db.usergen_ctrl & DBUSERGENCTL_DESTOUT_MASK) != DBUSERGENCTL_DESTOUT_MASK ||
+		(db.discard_ctrl & DBDISCARDCTL_RGBDISEN) ||
+		(db.src_alpha_ctrl & 0x3f))
+		return SPAN_GENERAL;
+
+	uint64_t flags = 0;
+
+	// Texture lookup
+	if (!(master & TEMASTER_MODE_DTEXT) && (tm.tex_addr_cntl & TXTADDRCNTL_LOOKUP_EN))
+	{
+		if ((tm.tex_exptype & SPAN_TEXEL_FORMAT_MASK) != SPAN_TEXEL_FORMAT ||
+			(tm.tex_pip_cntl & SPAN_PIP_CNTL_MASK) != SPAN_PIP_CNTL)
+			return SPAN_GENERAL;
+
+		flags |= SPAN_TEXTURE;
+		if (((tm.tex_addr_cntl >> TXTADDRCNTL_R12FILTERSEL_SHIFT) & TXTADDRCNTL_FILTERSEL_MASK) >= TXTADDRCNTL_FILTERSEL_BILINEAR)
+			flags |= SPAN_BILINEAR;
+		if (snap.es.es_cntl & ESCNTL_PERSPECTIVEOFF)
+			flags |= SPAN_NO_PERSPECTIVE;
+	}
+
+	// Texture application: drop the selectors that do not reach the output
+	uint32_t tab = tm.tex_tab_cntl & SPAN_TAB_MASK;
+	const bool color_blend = ((tab & TXTTABCNTL_C_OSEL_MASK) >> TXTTABCNTL_C_OSEL_SHIFT) == TXTTABCNTL_CO_SEL_BLEND;
+	const bool alpha_blend = ((tab & TXTTABCNTL_A_OSEL_MASK) >> TXTTABCNTL_A_OSEL_SHIFT) == TXTTABCNTL_AO_SEL_BLEND;
+	const bool lerp = ((tab & TXTTABCNTL_BLENDOP_MASK) >> TXTTABCNTL_BLENDOP_SHIFT) == TXTTABCNTL_BLENDOP_LERP;
+	if (!color_blend)
+		tab &= ~(TXTTABCNTL_C_ASEL_MASK | TXTTABCNTL_C_BSEL_MASK);
+	if (!color_blend || !lerp)
+		tab &= ~TXTTABCNTL_C_TSEL_MASK;
+	if (!alpha_blend || lerp)
+		tab &= ~(TXTTABCNTL_A_ASEL_MASK | TXTTABCNTL_A_BSEL_MASK);
+	if (!color_blend && !alpha_blend)
+		tab &= ~TXTTABCNTL_BLENDOP_MASK;
+
+	// Destination blender
+	if (!(master & TEMASTER_MODE_DZBUF) && (db.usergen_ctrl & DBUSERGENCTL_ZBUFEN))
+		flags |= SPAN_ZBUFFER;
+	if (db.usergen_ctrl & DBUSERGENCTL_DITHEREN)
+		flags |= SPAN_DITHER;
+	if (db.dst_ctrl & DBDESTCNTL_32BPP)
+		flags |= SPAN_32BPP;
+
+	if ((master & TEMASTER_MODE_DBLEND) || !(db.usergen_ctrl & DBUSERGENCTL_BLENDEN))
+		return span_setup(flags, tab);
+
+	if (db.dst_alpha_ctrl & DBDSTACNTL_ADESTSEL_MASK)
+		return SPAN_GENERAL;
+
+	flags |= SPAN_BLEND;
+	if (db.usergen_ctrl & DBUSERGENCTL_SRCINEN)
+	{
+		// The source has the format of the destination
+		if ((db.src_ctrl & (DBSRCCNTL_32BPP | DBSRCCNTL_MSBREP)) != (DBSRCCNTL_MSBREP | ((flags & SPAN_32BPP) ? DBSRCCNTL_32BPP : 0)))
+			return SPAN_GENERAL;
+		flags |= SPAN_SOURCE;
+	}
+
+	return span_setup(flags, tab, db.txt_mult_cntl & 0xff, db.src_mult_cntl & 0xff, db.alu_ctrl & SPAN_ALU_MASK);
+}
+
+
+//-------------------------------------------------
+//  apply_span_setup - put the constants of a setup
+//  into the register copy that the pixel functions
+//  read.  The values are the ones already there (or
+//  make no difference), but now the compiler knows
+//  them and can drop everything they rule out.
+//-------------------------------------------------
+
+template <uint64_t Setup>
+inline ATTR_FORCE_INLINE void m2_te_device::apply_span_setup(span_regs &rg)
+{
+	const auto set = [] (uint32_t &reg, uint32_t mask, uint32_t value) { reg = (reg & ~mask) | value; };
+
+	rg.gc.te_master_mode =
+			((Setup & SPAN_TEXTURE) ? 0 : TEMASTER_MODE_DTEXT) |
+			((Setup & SPAN_BLEND) ? 0 : TEMASTER_MODE_DBLEND) |
+			((Setup & SPAN_ZBUFFER) ? 0 : TEMASTER_MODE_DZBUF);
+
+	rg.es.es_cntl = (Setup & SPAN_NO_PERSPECTIVE) ? ESCNTL_PERSPECTIVEOFF : 0;
+
+	set(rg.tm.tex_addr_cntl,
+			TXTADDRCNTL_LOOKUP_EN | (TXTADDRCNTL_FILTERSEL_MASK << TXTADDRCNTL_R12FILTERSEL_SHIFT),
+			((Setup & SPAN_TEXTURE) ? TXTADDRCNTL_LOOKUP_EN : 0) |
+			(((Setup & SPAN_BILINEAR) ? TXTADDRCNTL_FILTERSEL_BILINEAR : TXTADDRCNTL_FILTERSEL_POINT) << TXTADDRCNTL_R12FILTERSEL_SHIFT));
+	set(rg.tm.tex_exptype, SPAN_TEXEL_FORMAT_MASK, SPAN_TEXEL_FORMAT);
+	set(rg.tm.tex_pip_cntl, SPAN_PIP_CNTL_MASK, SPAN_PIP_CNTL);
+	rg.tm.tex_tab_cntl = uint32_t(Setup >> SPAN_TAB_SHIFT) & SPAN_TAB_MASK;
+
+	set(rg.db.usergen_ctrl,
+			DBUSERGENCTL_DESTOUT_MASK | DBUSERGENCTL_DITHEREN | DBUSERGENCTL_SRCINEN | DBUSERGENCTL_BLENDEN | DBUSERGENCTL_ZBUFEN,
+			DBUSERGENCTL_DESTOUT_MASK |
+			((Setup & SPAN_DITHER) ? DBUSERGENCTL_DITHEREN : 0) |
+			((Setup & SPAN_SOURCE) ? DBUSERGENCTL_SRCINEN : 0) |
+			((Setup & SPAN_BLEND) ? DBUSERGENCTL_BLENDEN : 0) |
+			((Setup & SPAN_ZBUFFER) ? DBUSERGENCTL_ZBUFEN : 0));
+	set(rg.db.discard_ctrl, DBDISCARDCTL_RGBDISEN, 0);
+	set(rg.db.dst_ctrl, DBDESTCNTL_32BPP, (Setup & SPAN_32BPP) ? DBDESTCNTL_32BPP : 0);
+	set(rg.db.src_ctrl, DBSRCCNTL_32BPP | DBSRCCNTL_MSBREP, DBSRCCNTL_MSBREP | ((Setup & SPAN_32BPP) ? DBSRCCNTL_32BPP : 0));
+	rg.db.txt_mult_cntl = uint32_t(Setup >> SPAN_TXT_MULT_SHIFT) & 0xff;
+	rg.db.src_mult_cntl = uint32_t(Setup >> SPAN_SRC_MULT_SHIFT) & 0xff;
+	rg.db.alu_ctrl = uint32_t(Setup >> SPAN_ALU_SHIFT) & 0xff;
+	rg.db.src_alpha_ctrl = 0;
+	set(rg.db.dst_alpha_ctrl, DBDSTACNTL_ADESTSEL_MASK, 0);
+}
+
+
+//-------------------------------------------------
+//  walk_span - draw one span
+//-------------------------------------------------
+
+template <uint64_t Setup, bool Supersampled>
+void m2_te_device::walk_span(render_result &result, const span_job &job)
+{
+	// Private copy of this job's register state for the per-pixel functions
+	// below.  Framebuffer/Z stores go through uint16_t/uint32_t pointers
+	// into emulated RAM, and without strict aliasing the compiler must
+	// otherwise assume any of them could modify the snapshot, re-loading and
+	// re-decoding every register after every pixel.  A local whose address
+	// never escapes (the pixel functions are force-inlined) can't alias RAM.
+	const span_triangle &tri = *job.tri;
+	const render_snapshot &cfg = *tri.snapshot;
+	span_regs rg{ cfg.gc, cfg.es, cfg.tm, cfg.db, cfg.tex->tram.data(), cfg.tex->pipram.data(),
+			nullptr, nullptr, nullptr, 0,
+			static_cast<uint8_t *>(m_bda->ram_ptr()), uint32_t(m_bda->ram_end() - m_bda->ram_start()) };
+
+	if constexpr (Supersampled)
+	{
+		rg.dst_surf = cfg.dst_surf;
+		rg.z_surf = cfg.z_surf;
+		rg.src_surf = cfg.src_surf;
+		rg.ss_shift = m_ss_shift;
+	}
+	if constexpr (Setup != SPAN_GENERAL)
+		apply_span_setup<Setup>(rg);
+
+	const auto &m_gc = rg.gc;
+	const auto &m_tm = rg.tm;
+	const auto &m_db = rg.db;
+
+	const uint32_t wrange = tri.wrange;
+	const uint32_t y = job.y;
+	uint32_t xs = job.xs;
+	uint32_t xe = job.xe;
+	uint32_t r = job.r;
+	uint32_t g = job.g;
+	uint32_t b = job.b;
+	uint32_t a = job.a;
+	uint32_t uw = job.uw;
+	uint32_t vw = job.vw;
+	uint32_t w = job.w;
+
+	const bool scan_lr = !tri.r2l;
+
+	// Steps in the direction of the scan
+	const uint32_t dir = scan_lr ? 1 : ~uint32_t(0);
+	const uint32_t step_r = tri.ddx_r * dir;
+	const uint32_t step_g = tri.ddx_g * dir;
+	const uint32_t step_b = tri.ddx_b * dir;
+	const uint32_t step_a = tri.ddx_a * dir;
+	const uint32_t step_uw = tri.ddx_uw * dir;
+	const uint32_t step_vw = tri.ddx_vw * dir;
+	const uint32_t step_w = tri.ddx_w * dir;
 
 	// TODO: Is this correct?
-	xe = scan_lr ? xe + 1 : xe - 1;
+	xe += dir;
 
 	/*
 	    Edge to Span walker
@@ -3088,7 +3418,7 @@ void m2_te_device::walk_span(uint32_t wrange, bool omit_right,
 	    UV          10.4
 	*/
 
-	if (omit_right)
+	if (job.omit_right)
 	{
 		if (scan_lr)
 		{
@@ -3097,13 +3427,35 @@ void m2_te_device::walk_span(uint32_t wrange, bool omit_right,
 		else
 		{
 			xs -= 1;
-			r -= m_es.ddx_r;
-			g -= m_es.ddx_g;
-			b -= m_es.ddx_b;
-			a -= m_es.ddx_a;
-			uw -= m_es.ddx_uw;
-			vw -= m_es.ddx_vw;
-			w -= m_es.ddx_w;
+			r += step_r;
+			g += step_g;
+			b += step_b;
+			a += step_a;
+			uw += step_uw;
+			vw += step_vw;
+			w += step_w;
+		}
+	}
+	else if (rg.ss_shift)
+	{
+		// The right end of a span is inclusive, so its native pixel is covered
+		// by every sample up to the last one of its block
+		const uint32_t mask = (1U << rg.ss_shift) - 1;
+		if (scan_lr)
+		{
+			xe = ((xe - 1) | mask) + 1;
+		}
+		else
+		{
+			const uint32_t extra = (xs | mask) - xs;
+			xs += extra;
+			r -= step_r * extra;
+			g -= step_g * extra;
+			b -= step_b * extra;
+			a -= step_a * extra;
+			uw -= step_uw * extra;
+			vw -= step_vw * extra;
+			w -= step_w * extra;
 		}
 	}
 
@@ -3112,129 +3464,967 @@ void m2_te_device::walk_span(uint32_t wrange, bool omit_right,
 		g_debug = true;
 	}
 
+	// A span whose end lies before its start has no pixels
+	if (int32_t((xe - xs) * dir) < 0)
+		return;
+
+	// x and y address samples; clipping, dithering and the Z offsets work in
+	// native pixels
+	const uint32_t ny = y >> rg.ss_shift;
+
+	// Undoes the shifting that took place during setup and reduces W from 0.23
+	// to 0.16
+	const uint32_t wshift = 7 - depth_bits[wrange];
+
+	// Columns of this row that pass both clip tests: only pixels outside this
+	// range go through clip_status().  Clipping the inside of the window
+	// leaves up to two ranges, so then every pixel does.
+	uint32_t clip_min = 0;
+	uint32_t clip_width = (ny < ((m_db.fbclip & DBFBCLIP_YFBCLIP_MASK) >> DBFBCLIP_YFBCLIP_SHIFT)) ? ((m_db.fbclip & DBFBCLIP_XFBCLIP_MASK) >> DBFBCLIP_XFBCLIP_SHIFT) : 0;
+	if (m_db.usergen_ctrl & DBUSERGENCTL_WCLIPOUTEN)
+	{
+		const uint32_t xmin = (m_db.x_winclip & DBFBXWINCLIP_XMIN_MASK) >> DBFBXWINCLIP_XMIN_SHIFT;
+		const uint32_t xmax = (m_db.x_winclip & DBFBXWINCLIP_XMAX_MASK) >> DBFBXWINCLIP_XMAX_SHIFT;
+		const uint32_t ymin = (m_db.y_winclip & DBFBYWINCLIP_YMIN_MASK) >> DBFBYWINCLIP_YMIN_SHIFT;
+		const uint32_t ymax = (m_db.y_winclip & DBFBYWINCLIP_YMAX_MASK) >> DBFBYWINCLIP_YMAX_SHIFT;
+		const uint32_t clip_max = (ny >= ymin && ny < ymax) ? std::min(clip_width, xmax) : 0;
+
+		clip_min = xmin;
+		clip_width = (clip_max > xmin) ? (clip_max - xmin) : 0;
+	}
+	if (m_db.usergen_ctrl & DBUSERGENCTL_WCLIPINEN)
+		clip_width = 0;
+
+	// Z buffer row
+	const bool zbuf = !(m_gc.te_master_mode & TEMASTER_MODE_DZBUF) && (m_db.usergen_ctrl & DBUSERGENCTL_ZBUFEN);
+	const uint32_t zx_offs = util::sext((m_db.z_offset & DBZOFFS_XOFFS_MASK) >> DBZOFFS_XOFFS_SHIFT, 12);
+	const uint32_t zy_offs = util::sext((m_db.z_offset & DBZOFFS_YOFFS_MASK) >> DBZOFFS_YOFFS_SHIFT, 12);
+	const uint32_t zy = ny + zy_offs;
+	const uint32_t z_width = (zy < ((m_db.z_clip & DBZCLIP_YCLIP_MASK) >> DBZCLIP_YCLIP_SHIFT)) ? ((m_db.z_clip & DBZCLIP_XCLIP_MASK) >> DBZCLIP_XCLIP_SHIFT) : 0;
+	const uint32_t z_row = m_db.z_baseaddr + zy * m_db.dst_xstride * 2;
+
+	// What a pixel may write (bit 0: colour, bit 1: depth) without a depth
+	// comparison, and for each result of one in the order GT, EQ, LT
+	const uint32_t out_no_z = (m_db.supergen_ctrl & DBSUPERGENCTL_DESTOUTEN) ? 1 : 0;
+	const uint32_t out_z = m_db.z_ctrl & ((out_no_z ? 0x15 : 0) | ((m_db.usergen_ctrl & DBUSERGENCTL_ZOUTEN) ? 0x2a : 0));
+
+	// The blender state is private to this call and destination_blend()
+	// overwrites all of it for every pixel, except for the status and
+	// statistics bits, which are passed on at the end
+	pixel_scratch ps;
+
+	// Neighbouring samples share their texel, so when supersampling the last
+	// lookup is kept
+	constexpr bool memo = Supersampled || (Setup == SPAN_GENERAL);
+	bool memo_valid = false;
+	uint32_t memo_uw = 0, memo_vw = 0, memo_w = 0;
+	uint32_t memo_u = 0, memo_v = 0, memo_lod = 0;
+	uint32_t memo_rt = 0, memo_gt = 0, memo_bt = 0, memo_at = 0, memo_ssbt = 0;
+#if TEST_TIMING
+	uint32_t memo_reads = 0;
+#endif
+
 	while (xs != xe)
 	{
-		uint32_t sx = xs;
-		uint32_t sy = y;
+		const uint32_t nx = xs >> rg.ss_shift;
+		const uint32_t w16 = (w >> wshift) & 0xffff;
 
-#if 1 // DEBUG
-		if (sx == 320/2 && sy == 200)
+		// Clip and depth tests.  A pixel that fails them still sets status
+		// bits, but there is no need to texture and blend it.
+		uint32_t out = out_no_z;
+		uint32_t zaddr = 0;
+		uint32_t zxs = 0;
+		uint32_t zys = 0;
+
+		if (zbuf)
 		{
-			;
-		}
+			const uint32_t zx = nx + zx_offs;
+			if (zx < z_width)
+			{
+#if TEST_TIMING
+				ps.stats[STAT_ZBUFFER_LOADS]++;
 #endif
+				zaddr = z_row + zx * 2;
+				zxs = xs + (zx_offs << rg.ss_shift);
+				zys = y + (zy_offs << rg.ss_shift);
 
-		// Fetch RGB and A
-		uint32_t rt, gt, bt, at, ssbt;
+				// TODO: the Z buffer holds a floating point format (the top two
+				// bits are an exponent, in steps of three places)
+				const int32_t zdiff = w16 - (rg.z_surf ? ss_read(*rg.z_surf, zxs, zys) : ram_read16(rg.ram, rg.ram_mask, zaddr));
 
-		uint32_t w16 = 0;
-
-		// W
-		{
-			// Undo shifting that took place during setup and reduce 0.23 to 0.16
-			uint32_t normalized_w = w >> -depth_bits[wrange];
-			w16 = (normalized_w >> 7) & 0xffff;
+				// TODO: Why isn't this working?
+				// W vs Z?
+				const uint32_t func = (zdiff > 0) ? 0 : (zdiff == 0) ? 1 : 2;
+				ps.status_bits |= DBSTATUS_ZFUNC_GT << func;
+				out = (out_z >> (func * 2)) & 3;
+			}
+			else if (m_db.discard_ctrl & DBDISCARDCTL_ZCLIPDISEN)
+			{
+				ps.status_bits |= DBSTATUS_ZCLIP;
+				out = 0;
+			}
 		}
 
-		if (!(m_gc.te_master_mode & TEMASTER_MODE_DTEXT) && (m_tm.tex_addr_cntl & TXTADDRCNTL_LOOKUP_EN))
+		if (nx - clip_min >= clip_width)
 		{
-			uint32_t u, v;
-
-			// UV and W
-			texcoord_gen(wrange, uw, vw, w, u, v, w16);
-
-			// TODO: FIXME
-			uint32_t lod = lod_calc(u, v, u, v);
-
-			get_texture_color(u, v, lod, rt, gt, bt, at, ssbt);
-		}
-		else
-		{
-			rt = gt = bt = at = ssbt = 0;
+			const uint32_t clipped = clip_status(nx, ny, m_db.usergen_ctrl, m_db.fbclip, m_db.x_winclip, m_db.y_winclip);
+			ps.status_bits |= clipped;
+			if (clipped)
+				out = 0;
 		}
 
-		uint32_t ri, gi, bi, ai;
-
-		if (!(m_gc.te_master_mode & TEMASTER_MODE_DSHADE))
+		if (out || TEST_TIMING)
 		{
-			// Remove the fractional parts of iterated ARGB
-			ri = r >> 11;
-			gi = g >> 11;
-			bi = b >> 11;
-			ai = a >> 11;
+			// Fetch RGB and A
+			uint32_t rt, gt, bt, at, ssbt;
+
+			if (!(m_gc.te_master_mode & TEMASTER_MODE_DTEXT) && (m_tm.tex_addr_cntl & TXTADDRCNTL_LOOKUP_EN))
+			{
+				uint32_t u, v;
+
+				// UV and W.  Every sample of a native pixel textures at the native
+				// pixel's own position, as the hardware does, so texels are never
+				// filtered between positions the hardware does not sample
+				uint32_t uw_t = uw;
+				uint32_t vw_t = vw;
+				uint32_t w_t = w;
+				if (rg.ss_shift)
+				{
+					const uint32_t mask = (1U << rg.ss_shift) - 1;
+					const uint32_t fx = xs & mask;
+					const uint32_t fy = y & mask;
+					uw_t = std::clamp<int32_t>(int32_t(uw - fx * tri.ddx_uw - fy * tri.ddy_uw), 0, 0x007fffff);
+					vw_t = std::clamp<int32_t>(int32_t(vw - fx * tri.ddx_vw - fy * tri.ddy_vw), 0, 0x007fffff);
+					w_t = std::clamp<int32_t>(int32_t(w - fx * tri.ddx_w - fy * tri.ddy_w), 0, 0x007fffff);
+				}
+
+				// The samples of a native pixel share their texture coordinates, so
+				// the last lookup is reused when they repeat
+				uint32_t lod;
+				const bool same_input = memo && memo_valid && uw_t == memo_uw && vw_t == memo_vw && w_t == memo_w;
+				if (same_input)
+				{
+					u = memo_u;
+					v = memo_v;
+					lod = memo_lod;
+				}
+				else
+				{
+					texcoord_gen(ps, rg, uw_t, vw_t, w_t, u, v);
+
+					// TODO: FIXME
+					lod = lod_calc(u, v, u, v);
+				}
+
+				if (same_input || (memo && memo_valid && u == memo_u && v == memo_v && lod == memo_lod))
+				{
+					rt = memo_rt;
+					gt = memo_gt;
+					bt = memo_bt;
+					at = memo_at;
+					ssbt = memo_ssbt;
+#if TEST_TIMING
+					ps.stats[STAT_TEXEL_READS] += memo_reads;
+#endif
+				}
+				else
+				{
+#if TEST_TIMING
+					const uint32_t reads_before = ps.stats[STAT_TEXEL_READS];
+#endif
+					get_texture_color(ps, rg, u, v, lod, rt, gt, bt, at, ssbt);
+#if TEST_TIMING
+					memo_reads = ps.stats[STAT_TEXEL_READS] - reads_before;
+#endif
+					if (memo)
+					{
+						memo_valid = true;
+						memo_uw = uw_t;
+						memo_vw = vw_t;
+						memo_w = w_t;
+						memo_u = u;
+						memo_v = v;
+						memo_lod = lod;
+						memo_rt = rt;
+						memo_gt = gt;
+						memo_bt = bt;
+						memo_at = at;
+						memo_ssbt = ssbt;
+					}
+				}
+			}
+			else
+			{
+				rt = gt = bt = at = ssbt = 0;
+			}
+
+			uint32_t ri, gi, bi, ai;
+
+			if (!(m_gc.te_master_mode & TEMASTER_MODE_DSHADE))
+			{
+				// Remove the fractional parts of iterated ARGB
+				ri = int32_t(r) >> 11;
+				gi = int32_t(g) >> 11;
+				bi = int32_t(b) >> 11;
+				ai = int32_t(a) >> 11;
+			}
+			else
+			{
+				ri = 0xff;
+				gi = 0xff;
+				bi = 0xff;
+				ai = 0xff;
+			}
+
+			uint32_t ro, go, bo, ao;
+
+			// Note: SSB may be overriden
+			uint32_t ssbo = ssbt;
+
+			// Blend iterated RGB with texel
+			texture_blend(ps, rg, ri, gi, bi, ai,
+						  rt, gt, bt, at, ssbt,
+						  ro, go, bo, ao, ssbo);
+
+			// Destination blend and write-out
+			// Interface:
+			// Span length
+			// Left 2 Right
+			// W0, W1
+
+			rgba texout;
+			texout.r = ro;
+			texout.g = go;
+			texout.b = bo;
+			texout.a = ao;
+
+			destination_blend(ps, rg, xs, y, texout, ssbo);
+
+			// Discard logic
+			const bool dis =
+					((m_db.discard_ctrl & DBDISCARDCTL_SSBDISEN) && (ps.ssb == 0)) ||
+					((m_db.discard_ctrl & DBDISCARDCTL_ADISEN) && (ps.dst.a == 0)) ||
+					((m_db.discard_ctrl & DBDISCARDCTL_RGBDISEN) && (ps.dst.r == 0) && (ps.dst.g == 0) && (ps.dst.b == 0));
+
+			// Write output depth and color
+			if (!dis)
+			{
+				if (out & 2)
+				{
+#if TEST_TIMING
+					ps.stats[STAT_ZBUFFER_STORES]++;
+#endif
+					if (rg.z_surf)
+						ss_write(*rg.z_surf, zxs, zys, w16);
+					else
+						ram_write16(rg.ram, rg.ram_mask, zaddr, w16);
+				}
+				if (out & 1)
+					write_dst_pixel(ps, rg);
+			}
+
+			// TODO: Status
+		/*
+		    {
+		        fbClipStat = fbClipDis
+		        winClipStat = winClipDis
+		        zClipStat = zClipDis
+		        alurstat
+		        alugstat
+		        alubstat
+		        zFuncStat
+		        anyRender
+		        set_interrupt
+		    }
+		*/
 		}
-		else
-		{
-			ri = 0xff;
-			gi = 0xff;
-			bi = 0xff;
-			ai = 0xff;
-		}
-
-		uint32_t ro, go, bo, ao;
-
-		// Note: SSB may be overriden
-		uint32_t ssbo = ssbt;
-
-		// Blend iterated RGB with texel
-		texture_blend(ri, gi, bi, ai,
-					  rt, gt, bt, at, ssbt,
-					  ro, go, bo, ao, ssbo);
-
-		// Destination blend and write-out
-		// Interface:
-		// Span length
-		// Left 2 Right
-		// W0, W1
-
-		rgba texout;
-		texout.r = ro;
-		texout.g = go;
-		texout.b = bo;
-		texout.a = ao;
-
-		destination_blend(sx, sy, w16, texout, ssbo);
 
 		// Update interpolated paramters
-		if (scan_lr)
-		{
-			xs += 1;
-			r += m_es.ddx_r;
-			g += m_es.ddx_g;
-			b += m_es.ddx_b;
-			a += m_es.ddx_a;
-			uw += m_es.ddx_uw;
-			vw += m_es.ddx_vw;
-			w += m_es.ddx_w;
-		}
-		else
-		{
-			xs -= 1;
-			r -= m_es.ddx_r;
-			g -= m_es.ddx_g;
-			b -= m_es.ddx_b;
-			a -= m_es.ddx_a;
-			uw -= m_es.ddx_uw;
-			vw -= m_es.ddx_vw;
-			w -= m_es.ddx_w;
-		}
+		xs += dir;
 
 		// Clamp to 11.8
-		r = std::clamp<int32_t>(r, 0, 0x0007ffff);
-		g = std::clamp<int32_t>(g, 0, 0x0007ffff);
-		b = std::clamp<int32_t>(b, 0, 0x0007ffff);
-		a = std::clamp<int32_t>(a, 0, 0x0007ffff);
+		r = std::clamp<int32_t>(r + step_r, 0, 0x0007ffff);
+		g = std::clamp<int32_t>(g + step_g, 0, 0x0007ffff);
+		b = std::clamp<int32_t>(b + step_b, 0, 0x0007ffff);
+		a = std::clamp<int32_t>(a + step_a, 0, 0x0007ffff);
 
 		// Clamp to 10.13
-		uw = std::clamp<int32_t>(uw, 0, 0x007fffff);
-		vw = std::clamp<int32_t>(vw, 0, 0x007fffff);
+		uw = std::clamp<int32_t>(uw + step_uw, 0, 0x007fffff);
+		vw = std::clamp<int32_t>(vw + step_vw, 0, 0x007fffff);
 
 		// Clamp to 0.23
-		w = std::clamp<int32_t>(w, 0, 0x007fffff);
+		w = std::clamp<int32_t>(w + step_w, 0, 0x007fffff);
 
 #if TEST_TIMING
-		g_statistics[STAT_PIXELS_PROCESSED]++;
+		ps.stats[STAT_PIXELS_PROCESSED]++;
 #endif
+	}
+
+	result.status_bits |= ps.status_bits;
+#if TEST_TIMING
+	for (int i = 0; i < 16; i++)
+		result.stats[i] += ps.stats[i];
+#endif
+}
+
+
+//-------------------------------------------------
+//  get_span_func - find the version of walk_span()
+//  to draw a snapshot's spans with
+//-------------------------------------------------
+
+template <uint64_t... Setups>
+constexpr auto m2_te_device::make_span_versions(std::integer_sequence<uint64_t, Setups...>)
+{
+	return std::array<span_version, sizeof...(Setups)>{ {
+			span_version{ Setups, { &m2_te_device::walk_span<Setups, false>, &m2_te_device::walk_span<Setups, true> } }... } };
+}
+
+m2_te_device::span_func m2_te_device::get_span_func(const render_snapshot &snap) const
+{
+	static constexpr auto versions = make_span_versions(span_setups());
+
+	const uint64_t setup = get_span_setup(snap);
+	const bool supersampled = m_ss_shift != 0;
+
+	for (const span_version &version : versions)
+		if (version.setup == setup)
+			return version.func[supersampled];
+
+	return supersampled ? &m2_te_device::walk_span<SPAN_GENERAL, true> : &m2_te_device::walk_span<SPAN_GENERAL, false>;
+}
+
+
+/***************************************************************************
+    DRAWING THREADS
+***************************************************************************/
+
+//-------------------------------------------------
+//  wait_until - wait for another thread that is
+//  about to finish something
+//-------------------------------------------------
+
+template <typename T>
+static void wait_until(T &&done)
+{
+	for (uint32_t spins = 0; !done(); spins++)
+	{
+		// it takes microseconds, unless the system has put that thread aside
+		if (spins >= 10000)
+			std::this_thread::yield();
+	}
+}
+
+
+//-------------------------------------------------
+//  begin_triangle - capture what the rows of a new
+//  triangle have in common
+//-------------------------------------------------
+
+const m2_te_device::span_triangle &m2_te_device::begin_triangle(uint32_t wrange)
+{
+	// Out of room for the things that jobs point to?
+	if (m_triangles_used == MAX_TRIANGLES || m_snapshots_used == MAX_SNAPSHOTS || m_textures_used == MAX_TEXTURES)
+		wait_for_spans();
+
+	// Lazily (re)snapshot the render-relevant config the first time it's
+	// needed after a register write - see render_snapshot/m_snapshot_dirty.
+	// Reused for every subsequent triangle until the next write() sets the
+	// dirty flag again.
+	if (m_snapshot_dirty || m_tex_dirty)
+	{
+		if (m_tex_dirty)
+		{
+			auto &tex = m_textures[m_textures_used++];
+			if (!tex)
+				tex = std::make_unique_for_overwrite<texture_snapshot>();
+			memcpy(tex->pipram.data(), m_pipram.get(), PIP_RAM_WORDS * sizeof(uint32_t));
+			memcpy(tex->tram.data(), m_tram.get(), TEXTURE_RAM_WORDS * sizeof(uint32_t));
+			m_cur_tex = tex.get();
+			m_tex_dirty = false;
+		}
+
+		render_snapshot snap;
+		snap.gc = m_gc;
+		snap.es = m_es;
+		snap.tm = m_tm;
+		snap.db = m_db;
+		snap.tex = m_cur_tex;
+		if (m_ss_shift)
+			ss_resolve(snap); // may wait for the queued jobs, which gives up all other snapshots
+		snap.draw = get_span_func(snap);
+
+		m_snapshots[m_snapshots_used] = snap;
+		m_cur_snapshot = &m_snapshots[m_snapshots_used++];
+		m_snapshot_dirty = false;
+	}
+
+	span_triangle &tri = m_triangles[m_triangles_used++];
+	tri.snapshot = m_cur_snapshot;
+	tri.wrange = wrange;
+	tri.r2l = m_es.r2l;
+	tri.ddx_r = m_es.ddx_r;
+	tri.ddx_g = m_es.ddx_g;
+	tri.ddx_b = m_es.ddx_b;
+	tri.ddx_a = m_es.ddx_a;
+	tri.ddx_uw = m_es.ddx_uw;
+	tri.ddx_vw = m_es.ddx_vw;
+	tri.ddx_w = m_es.ddx_w;
+	tri.ddy_uw = m_ss_ddy_uw;
+	tri.ddy_vw = m_ss_ddy_vw;
+	tri.ddy_w = m_ss_ddy_w;
+	return tri;
+}
+
+
+//-------------------------------------------------
+//  queue_span_job - queue one row of a triangle
+//-------------------------------------------------
+
+void m2_te_device::queue_span_job(const span_triangle &tri, bool omit_right, uint32_t y, uint32_t xs, uint32_t xe, int32_t r, int32_t g, int32_t b, int32_t a, uint32_t uw, uint32_t vw, uint32_t w)
+{
+	const uint32_t index = (y >> (RENDER_BAND_SHIFT + m_ss_shift)) % NUM_RENDER_BANDS;
+	render_band &band = m_bands[index];
+
+	// Is the band's buffer full?
+	if (band.queued - band.drawn_seen == BAND_JOBS)
+	{
+		band.drawn_seen = band.drawn.load(std::memory_order_acquire);
+		if (band.queued - band.drawn_seen == BAND_JOBS)
+		{
+			publish_span_jobs();
+			draw_ready_bands(index, false);
+			wait_until([&band] () { return band.queued - band.drawn.load(std::memory_order_acquire) < BAND_JOBS; });
+			band.drawn_seen = band.drawn.load(std::memory_order_acquire);
+		}
+	}
+
+	span_job &job = band.jobs[band.queued % BAND_JOBS];
+	job.tri = &tri;
+	job.y = y;
+	job.xs = xs;
+	job.xe = xe;
+	job.r = r;
+	job.g = g;
+	job.b = b;
+	job.a = a;
+	job.uw = uw;
+	job.vw = vw;
+	job.w = w;
+	job.omit_right = omit_right;
+	band.queued++;
+
+	m_staged_bands |= 1U << index;
+	m_staged_work += SPAN_WORK + (tri.r2l ? (xs - xe) : (xe - xs));
+	if (m_staged_work >= PUBLISH_WORK)
+	{
+		publish_span_jobs();
+		start_render_workers();
+	}
+}
+
+
+//-------------------------------------------------
+//  publish_span_jobs - let the drawing threads have
+//  the jobs queued so far
+//-------------------------------------------------
+
+void m2_te_device::publish_span_jobs()
+{
+	uint32_t ready = 0;
+	for (uint32_t staged = m_staged_bands; staged != 0; staged &= staged - 1)
+	{
+		const uint32_t index = std::countr_zero(staged);
+		render_band &band = m_bands[index];
+
+		// If the band has an owner, it will find the new jobs before it gives
+		// the band up (see draw_band()).  Otherwise pass it on through ready.
+		band.published.store(band.queued, std::memory_order_seq_cst);
+		if (!band.active.load(std::memory_order_seq_cst) && !band.active.exchange(true, std::memory_order_seq_cst))
+			ready |= 1U << index;
+	}
+	m_staged_bands = 0;
+	m_staged_work = 0;
+
+	if (ready)
+		m_render_sync->ready.fetch_or(ready, std::memory_order_release);
+}
+
+
+//-------------------------------------------------
+//  start_render_workers - make sure that all worker
+//  threads are looking for bands to draw
+//-------------------------------------------------
+
+void m2_te_device::start_render_workers()
+{
+	render_sync &sync = *m_render_sync;
+	sync.list_open.store(true, std::memory_order_relaxed);
+
+	const int32_t missing = m_render_workers - sync.workers.load(std::memory_order_relaxed);
+	if (missing > 0)
+	{
+		sync.workers.fetch_add(missing, std::memory_order_relaxed);
+		osd_work_item_queue_multiple(m_render_queue, render_worker, missing, this, 0, WORK_ITEM_FLAG_AUTO_RELEASE);
+	}
+}
+
+
+//-------------------------------------------------
+//  render_worker - osd_work_item callback: draw
+//  bands until the list ends
+//-------------------------------------------------
+
+void *m2_te_device::render_worker(void *param, int threadid)
+{
+	m2_te_device &dev = *static_cast<m2_te_device *>(param);
+
+	// A queue without threads calls this on the emulation thread, which has to
+	// get on with the list and draws everything itself at the end
+	if (std::this_thread::get_id() != dev.m_emulation_thread)
+		dev.draw_ready_bands(threadid * 8, true);
+	else
+		dev.m_render_workers = 0;
+
+	dev.m_render_sync->workers.fetch_sub(1, std::memory_order_relaxed);
+	return nullptr;
+}
+
+
+//-------------------------------------------------
+//  draw_ready_bands - draw bands that have work and
+//  no thread, starting the search at a given band.
+//  If wait is set, keep looking until the list ends
+//  or no work has turned up for a while.
+//-------------------------------------------------
+
+void m2_te_device::draw_ready_bands(uint32_t start, bool wait)
+{
+	render_sync &sync = *m_render_sync;
+	uint32_t idle = 0;
+
+	for (;;)
+	{
+		const uint32_t ready = sync.ready.load(std::memory_order_relaxed);
+		if (ready)
+		{
+			const uint32_t index = (std::countr_zero(std::rotr(ready, start % NUM_RENDER_BANDS)) + start) % NUM_RENDER_BANDS;
+			const uint32_t bit = 1U << index;
+			if (sync.ready.fetch_and(~bit, std::memory_order_acquire) & bit)
+				draw_band(m_bands[index]);
+			idle = 0;
+		}
+		else if (!wait || !sync.list_open.load(std::memory_order_relaxed) || ++idle == MAX_IDLE_SPINS)
+		{
+			return;
+		}
+	}
+}
+
+
+//-------------------------------------------------
+//  draw_band - draw the published jobs of a band
+//  that this thread owns, and give the band up
+//-------------------------------------------------
+
+void m2_te_device::draw_band(render_band &band)
+{
+	uint32_t drawn;
+	do
+	{
+		drawn = band.drawn.load(std::memory_order_relaxed);
+		const uint32_t end = band.published.load(std::memory_order_acquire);
+		while (drawn != end)
+		{
+			const span_job &job = band.jobs[drawn % BAND_JOBS];
+			(this->*job.tri->snapshot->draw)(band.result, job);
+			drawn++;
+		}
+		band.drawn.store(drawn, std::memory_order_release);
+		band.active.store(false, std::memory_order_seq_cst);
+
+		// Jobs published while the band was active have not set its ready bit,
+		// so look again.  Either publish_span_jobs() sees that the band has no
+		// owner any more, or this thread sees the new jobs (or both, and then
+		// the first to set active gets the band).
+	}
+	while (band.published.load(std::memory_order_seq_cst) != drawn && !band.active.exchange(true, std::memory_order_seq_cst));
+}
+
+
+//-------------------------------------------------
+//  wait_for_spans - finish drawing everything that
+//  has been queued.  Nothing refers to the triangles
+//  and snapshots after that.
+//-------------------------------------------------
+
+void m2_te_device::wait_for_spans()
+{
+	publish_span_jobs();
+	draw_ready_bands(0, false);
+	for (uint32_t i = 0; i < NUM_RENDER_BANDS; i++)
+	{
+		render_band const &band = m_bands[i];
+		wait_until([&band] () { return band.drawn.load(std::memory_order_acquire) == band.queued; });
+	}
+
+	m_triangles_used = 0;
+	m_snapshots_used = 0;
+	m_snapshot_dirty = true;
+
+	// The latest texture snapshot is still good
+	if (m_textures_used > 1)
+	{
+		std::swap(m_textures[0], m_textures[m_textures_used - 1]);
+		m_textures_used = 1;
+	}
+}
+
+
+//-------------------------------------------------
+//  flush_span_jobs - finish drawing, and merge the
+//  status/statistics of every band into the real
+//  device state.  Register writes do not need this
+//  mid-list (each queued job points to its own
+//  config snapshot - see render_snapshot), so it is
+//  only called at genuine synchronization points:
+//  list end and the safety net at the end of
+//  execute(), where the CPU actually needs rendering
+//  to be complete (e.g. it may read the framebuffer
+//  right after).
+//-------------------------------------------------
+
+void m2_te_device::flush_span_jobs()
+{
+	// Let the workers go as soon as they run out of work
+	m_render_sync->list_open.store(false, std::memory_order_relaxed);
+
+	wait_for_spans();
+
+	for (uint32_t i = 0; i < NUM_RENDER_BANDS; i++)
+	{
+		render_result &result = m_bands[i].result;
+		m_db.status |= result.status_bits;
+#if TEST_TIMING
+		for (int s = 0; s < 16; s++)
+			g_statistics[s] += result.stats[s];
+#endif
+		result = render_result{};
+	}
+
+	if (m_ss_shift)
+		ss_writeback();
+}
+
+
+
+/***************************************************************************
+    SUPERSAMPLED SURFACES
+***************************************************************************/
+
+//-------------------------------------------------
+//  ss_get - find (or make) the supersampled copy of
+//  a framebuffer or Z buffer
+//-------------------------------------------------
+
+m2_te_device::ss_surface *m2_te_device::ss_get(uint32_t base, uint32_t stride, uint32_t bpp, bool is_z, uint32_t width, uint32_t height, bool create)
+{
+	const uint32_t max_native = 2048U >> m_ss_shift;
+
+	// The refresh compares whole eight-byte blocks, so rows must not share them
+	if (stride == 0 || ((stride * bpp) & 7) || (base & 7))
+		return nullptr;
+
+	for (auto &sp : m_ss_surfaces)
+	{
+		ss_surface &s = *sp;
+		if (s.base == base && s.stride == stride && s.bpp == bpp && s.is_z == is_z)
+		{
+			width = std::min(std::max(width, s.width), std::min(stride, max_native));
+			height = std::min(std::max(height, s.height), max_native);
+
+			if (width > s.width || height > s.height)
+			{
+				// Workers may be drawing into the old arrays
+				flush_span_jobs();
+				s.valid = false;
+				s.width = width;
+				s.height = height;
+			}
+			return &s;
+		}
+	}
+
+	if (!create)
+		return nullptr;
+
+	width = std::min(width, std::min(stride, max_native));
+	height = std::min(height, max_native);
+	if (width == 0 || height == 0)
+		return nullptr;
+
+	const uint64_t last = uint64_t(base) + (uint64_t(height - 1) * stride + width) * bpp;
+	if (base < m_bda->ram_start() || last > uint64_t(m_bda->ram_end()) + 1)
+		return nullptr;
+
+	// Make room by dropping a surface that no snapshot of this list uses
+	if (m_ss_surfaces.size() >= 32)
+	{
+		auto it = std::find_if(m_ss_surfaces.begin(), m_ss_surfaces.end(), [this] (const auto &p) { return p->gen != m_list_gen; });
+		if (it == m_ss_surfaces.end())
+			return nullptr;
+		flush_span_jobs();
+		m_ss_surfaces.erase(it);
+	}
+
+	auto s = std::make_unique<ss_surface>();
+	s->base = base;
+	s->stride = stride;
+	s->bpp = bpp;
+	s->is_z = is_z;
+	s->width = width;
+	s->height = height;
+	m_ss_surfaces.push_back(std::move(s));
+	return m_ss_surfaces.back().get();
+}
+
+
+//-------------------------------------------------
+//  ss_acquire - bring a surface up to date with RAM
+//  before a list draws to it: rows the CPU (or the
+//  previous write-back) left different are
+//  replicated into the samples
+//-------------------------------------------------
+
+void m2_te_device::ss_acquire(ss_surface &s)
+{
+	const uint32_t sh = m_ss_shift;
+	const uint32_t ss = 1U << sh;
+
+	if (!s.valid)
+	{
+		s.pitch = s.width * ss;
+		s.rows = s.height * ss;
+		s.row_slot = s.width * s.bpp + 16;
+		s.data = std::make_unique<uint32_t []>(size_t(s.pitch) * s.rows);
+		s.native_copy = std::make_unique<uint8_t []>(size_t(s.row_slot) * s.height);
+		s.dirty = std::make_unique<uint8_t []>(s.rows);
+		s.touched = false;
+	}
+
+	const uint8_t *const ram = static_cast<const uint8_t *>(m_bda->ram_ptr());
+	const uint32_t ram_off = s.base - m_bda->ram_start();
+
+	for (uint32_t ny = 0; ny < s.height; ny++)
+	{
+		// Compare whole eight-byte blocks: the RAM keeps each block's bytes in
+		// host order, so a row that is not block aligned shares blocks with
+		// its neighbours
+		const uint32_t off = ram_off + ny * s.stride * s.bpp;
+		const uint32_t lo = off & ~7U;
+		const uint32_t hi = (off + s.width * s.bpp + 7) & ~7U;
+		uint8_t *const copy = s.native_copy.get() + size_t(ny) * s.row_slot;
+
+		if (s.valid && !memcmp(copy, ram + lo, hi - lo))
+			continue;
+
+		memcpy(copy, ram + lo, hi - lo);
+
+		const uint32_t addr = s.base + ny * s.stride * s.bpp;
+		for (uint32_t nx = 0; nx < s.width; nx++)
+		{
+			const uint32_t v = (s.bpp == 4) ? m_bda->read_bus32(addr + nx * 4) : m_bda->read_bus16(addr + nx * 2);
+			for (uint32_t j = 0; j < ss; j++)
+			{
+				uint32_t *const dst = s.data.get() + size_t(ny * ss + j) * s.pitch + nx * ss;
+				for (uint32_t i = 0; i < ss; i++)
+					dst[i] = v;
+			}
+		}
+	}
+
+	s.valid = true;
+	s.gen = m_list_gen;
+}
+
+
+//-------------------------------------------------
+//  ss_resolve - pick the supersampled surfaces the
+//  snapshot's draws use, refreshing each from RAM
+//  the first time a list uses it
+//-------------------------------------------------
+
+void m2_te_device::ss_resolve(render_snapshot &snap)
+{
+	const auto &db = snap.db;
+
+	snap.dst_surf = nullptr;
+	snap.z_surf = nullptr;
+	snap.src_surf = nullptr;
+
+	// Destination colour
+	{
+		const uint32_t xclip = (db.fbclip & DBFBCLIP_XFBCLIP_MASK) >> DBFBCLIP_XFBCLIP_SHIFT;
+		const uint32_t yclip = (db.fbclip & DBFBCLIP_YFBCLIP_MASK) >> DBFBCLIP_YFBCLIP_SHIFT;
+		const uint32_t bpp = (db.dst_ctrl & DBDESTCNTL_32BPP) ? 4 : 2;
+		snap.dst_surf = ss_get(db.dst_baseaddr, db.dst_xstride, bpp, false, xclip, yclip, true);
+	}
+
+	// Z buffer
+	if (!(snap.gc.te_master_mode & TEMASTER_MODE_DZBUF) && (db.usergen_ctrl & DBUSERGENCTL_ZBUFEN))
+	{
+		const uint32_t xclip = (db.z_clip & DBZCLIP_XCLIP_MASK) >> DBZCLIP_XCLIP_SHIFT;
+		const uint32_t yclip = (db.z_clip & DBZCLIP_YCLIP_MASK) >> DBZCLIP_YCLIP_SHIFT;
+		snap.z_surf = ss_get(db.z_baseaddr, db.dst_xstride, 2, true, xclip, yclip, true);
+	}
+
+	// Source colour: only a buffer that is already supersampled
+	if ((db.usergen_ctrl & DBUSERGENCTL_SRCINEN) && (db.usergen_ctrl & DBUSERGENCTL_BLENDEN))
+	{
+		const uint32_t bpp = (db.src_ctrl & DBSRCCNTL_32BPP) ? 4 : 2;
+		snap.src_surf = ss_get(db.src_baseaddr, db.src_xstride, bpp, false, 0, 0, false);
+	}
+
+	for (ss_surface *s : { snap.dst_surf, snap.z_surf, snap.src_surf })
+		if (s && (!s->valid || s->gen != m_list_gen))
+			ss_acquire(*s);
+}
+
+
+//-------------------------------------------------
+//  ss_writeback - average the samples that drawing
+//  changed back down into RAM. Runs at list end,
+//  when the workers are idle, so the rows of each
+//  surface are split across them.
+//-------------------------------------------------
+
+void m2_te_device::ss_writeback()
+{
+	const uint32_t ss = 1U << m_ss_shift;
+
+	for (auto &sp : m_ss_surfaces)
+	{
+		ss_surface &s = *sp;
+		if (!s.valid)
+			continue;
+
+		// Rows of one surface never share eight-byte RAM blocks (see ss_get()),
+		// so chunks can run in parallel; surfaces go one at a time in case two
+		// of them overlap in RAM.
+		uint32_t dirty_rows = 0;
+		for (uint32_t ny = 0; ny < s.height; ny++)
+			for (uint32_t j = 0; j < ss; j++)
+				if (s.dirty[ny * ss + j])
+				{
+					dirty_rows++;
+					break;
+				}
+		if (dirty_rows == 0)
+			continue;
+		if (dirty_rows < SS_WRITEBACK_MIN_ROWS)
+		{
+			ss_writeback_rows(s, 0, s.height);
+			continue;
+		}
+
+		const uint32_t chunk = std::max<uint32_t>((s.height + SS_WRITEBACK_CHUNKS - 1) / SS_WRITEBACK_CHUNKS, 1);
+		uint32_t items = 0;
+		for (uint32_t y = 0; y < s.height && items < SS_WRITEBACK_CHUNKS; y += chunk)
+			m_wb_items[items++] = ss_writeback_item{ this, &s, y, std::min(y + chunk, s.height) };
+		for (uint32_t i = 0; i < items; i++)
+			osd_work_item_queue(m_render_queue, ss_writeback_work, &m_wb_items[i], WORK_ITEM_FLAG_AUTO_RELEASE);
+
+		if (!osd_work_queue_wait(m_render_queue, osd_ticks_per_second() * 100))
+			logerror("m2_te_device: write-back queue wait timed out\n");
+	}
+}
+
+
+void *m2_te_device::ss_writeback_work(void *param, int threadid)
+{
+	const ss_writeback_item &item = *static_cast<const ss_writeback_item *>(param);
+	item.dev->ss_writeback_rows(*item.surf, item.row_begin, item.row_end);
+	return nullptr;
+}
+
+
+//-------------------------------------------------
+//  ss_writeback_rows - average one surface's
+//  changed native rows [row_begin, row_end)
+//  into RAM
+//-------------------------------------------------
+
+void m2_te_device::ss_writeback_rows(ss_surface &s, uint32_t row_begin, uint32_t row_end)
+{
+	const uint32_t sh = m_ss_shift;
+	const uint32_t ss = 1U << sh;
+	const uint32_t count = ss * ss;
+	uint8_t *const ram = static_cast<uint8_t *>(m_bda->ram_ptr());
+
+	for (uint32_t ny = row_begin; ny < row_end; ny++)
+	{
+		bool any = false;
+		for (uint32_t j = 0; j < ss; j++)
+			any |= s.dirty[ny * ss + j] != 0;
+		if (!any)
+			continue;
+		for (uint32_t j = 0; j < ss; j++)
+			s.dirty[ny * ss + j] = 0;
+
+		const uint32_t addr = s.base + ny * s.stride * s.bpp;
+		for (uint32_t nx = 0; nx < s.width; nx++)
+		{
+			const uint32_t *const first = s.data.get() + size_t(ny * ss) * s.pitch + nx * ss;
+			uint32_t out;
+
+			if (s.is_z)
+			{
+				// Depth is not averaged: keep the first sample
+				out = first[0];
+			}
+			else if (s.bpp == 4)
+			{
+				uint32_t sa = 0, sr = 0, sg = 0, sb = 0, sd = 0;
+				for (uint32_t j = 0; j < ss; j++)
+					for (uint32_t i = 0; i < ss; i++)
+					{
+						const uint32_t p = first[j * s.pitch + i];
+						sd += (p >> 31) & 1;
+						sa += (p >> 24) & 0x7f;
+						sr += (p >> 16) & 0xff;
+						sg += (p >> 8) & 0xff;
+						sb += p & 0xff;
+					}
+				out = ((sd * 2 >= count) ? 0x80000000U : 0) | (((sa + count / 2) / count) << 24) |
+						(((sr + count / 2) / count) << 16) | (((sg + count / 2) / count) << 8) | ((sb + count / 2) / count);
+			}
+			else
+			{
+				uint32_t sr = 0, sg = 0, sb = 0, sd = 0;
+				for (uint32_t j = 0; j < ss; j++)
+					for (uint32_t i = 0; i < ss; i++)
+					{
+						const uint32_t p = first[j * s.pitch + i];
+						sd += (p >> 15) & 1;
+						sr += (p >> 10) & 0x1f;
+						sg += (p >> 5) & 0x1f;
+						sb += p & 0x1f;
+					}
+				out = ((sd * 2 >= count) ? 0x8000U : 0) | (((sr + count / 2) / count) << 10) |
+						(((sg + count / 2) / count) << 5) | ((sb + count / 2) / count);
+			}
+
+			if (s.bpp == 4)
+				m_bda->write_bus32(addr + nx * 4, out);
+			else
+				m_bda->write_bus16(addr + nx * 2, out);
+		}
+
+		// Remember what was written so the next refresh only sees other writers
+		const uint32_t off = (s.base - m_bda->ram_start()) + ny * s.stride * s.bpp;
+		const uint32_t lo = off & ~7U;
+		const uint32_t hi = (off + s.width * s.bpp + 7) & ~7U;
+		memcpy(s.native_copy.get() + size_t(ny) * s.row_slot, ram + lo, hi - lo);
 	}
 }
 
@@ -3287,6 +4477,12 @@ void m2_te_device::illegal_inst()
 
 void m2_te_device::execute()
 {
+	m_list_gen++;
+	m_snapshot_dirty = true;
+	// The CPU can write texture RAM and PIP RAM directly through its address
+	// map, so take a fresh copy for the snapshots of this list.
+	m_tex_dirty = true;
+
 #if TEST_TIMING
 	memset(g_statistics, 0, sizeof(g_statistics));
 #endif
@@ -3299,6 +4495,17 @@ void m2_te_device::execute()
 		{
 			case INST_WRITE_REG:
 			{
+				// WRITE_REG can mutate texture/blend/destination config
+				// (including reloading texture RAM via load_texture()) that
+				// span jobs still sitting in the queue were set up with -
+				// but write() marks the current snapshot stale, and every
+				// queued job points to whichever snapshot was current when
+				// it was queued (see render_snapshot/begin_triangle()), so
+				// it's safe to apply the write immediately without waiting
+				// for the worker threads. That only happens at the real
+				// synchronization points below (list end / safety net at
+				// execute()'s end).
+
 				uint32_t offs = inst & 0xffff;
 				int32_t cnt = (inst >> 16) & 0xff;
 
@@ -3397,6 +4604,11 @@ void m2_te_device::execute()
 		if (m_gc.irp == m_gc.iwp)
 		{
 			m_state = m_gc.te_master_mode & TEICNTL_STPL ? TE_STOPPED : TE_PAUSED;
+
+			// The CPU may react to this interrupt by immediately reading
+			// the framebuffer (or chaining straight into the next list) -
+			// make sure every queued job has actually been rendered first.
+			flush_span_jobs();
 			set_interrupt(INTSTAT_LIST_END);
 		}
 		else if (m_gc.te_master_mode & (TEICNTL_STPI | TEICNTL_STEP))
@@ -3404,6 +4616,12 @@ void m2_te_device::execute()
 			m_state = TE_STOPPED;
 		}
 	};
+
+	// Safety net for any loop-exit path that didn't already flush above
+	// (e.g. TEICNTL_STPI/STEP) - execute() must never return with jobs
+	// still queued, and g_statistics below must reflect every job this
+	// call issued.
+	flush_span_jobs();
 
 #if TEST_TIMING
 /*
@@ -3420,14 +4638,17 @@ void m2_te_device::execute()
     Bend - 66 M pix
 */
 
+	// Supersampling draws several samples per native pixel; the modelled
+	// hardware time counts native pixels
+	const uint32_t px_shift = m_ss_shift * 2;
 	uint32_t total_cycles = (g_statistics[STAT_TRIANGLES_PROCESSED] * 100) +
-							(g_statistics[STAT_TEXEL_READS]) +
+							(g_statistics[STAT_TEXEL_READS] >> px_shift) +
 //                          (g_statistics[STAT_PIXELS_PROCESSED]) +
-							(g_statistics[STAT_PIXEL_LOADS]) +
-							(g_statistics[STAT_PIXEL_STORES]) +
+							(g_statistics[STAT_PIXEL_LOADS] >> px_shift) +
+							(g_statistics[STAT_PIXEL_STORES] >> px_shift) +
 							(g_statistics[STAT_TEXEL_BYTES]/4) +
-							(g_statistics[STAT_ZBUFFER_LOADS]) +
-							(g_statistics[STAT_ZBUFFER_STORES]);
+							(g_statistics[STAT_ZBUFFER_LOADS] >> px_shift) +
+							(g_statistics[STAT_ZBUFFER_STORES] >> px_shift);
 #if 0
 	logerror(">>> END OF LIST <<<\n");
 	logerror("Triangles: %u\n", g_statistics[STAT_TRIANGLES_PROCESSED]);
@@ -3482,7 +4703,7 @@ uint32_t m2_te_device::read_tram32(offs_t address) const
 
 void m2_te_device::write_tram8(offs_t address, uint8_t data)
 {
-	assert(address <= TEXTURE_RAM_WORDS * 4);
+	address &= TEXTURE_RAM_BYTEMASK;
 
 	uint8_t *ptr = reinterpret_cast<uint8_t *>(&m_tram[0]) + address;//BYTE8_XOR_BE(address);
 	*ptr = data;
@@ -3490,7 +4711,7 @@ void m2_te_device::write_tram8(offs_t address, uint8_t data)
 
 void m2_te_device::write_tram16(offs_t address, uint16_t data)
 {
-	assert(address < TEXTURE_RAM_WORDS * 4);
+	address &= TEXTURE_RAM_BYTEMASK;
 
 	uint8_t *ptr = reinterpret_cast<uint8_t *>(&m_tram[0]) + WORD2_XOR_BE(address);
 	*reinterpret_cast<uint16_t *>(ptr) = data;
@@ -3544,36 +4765,31 @@ void m2_te_device::write_pipram32(offs_t address, uint32_t data)
 
 
 // For extracting bit fields from RAM
+// Read the next bits of a stream (most significant first) and move past them
 uint32_t m2_te_device::readbits_from_ram(uint32_t & src_addr, uint32_t & bit_offs, uint32_t bits)
 {
-	uint32_t src_val = m_bda->read_bus32(src_addr);
+	assert(bits <= 32);
 
-	if (((bit_offs & 31) + bits) > 32)
-	{
-		uint32_t src_val2 = m_bda->read_bus32(src_addr + 4);
+	src_addr += bit_offs >> 3;
+	bit_offs &= 7;
 
-		uint32_t r_bits = ((bit_offs & 31) + bits) - 32;
-		uint32_t l_bits = bits - r_bits;
+	uint64_t data = 0;
+	const uint32_t bytes = (bit_offs + bits + 7) >> 3;
+	for (uint32_t i = 0; i < bytes; ++i)
+		data = (data << 8) | m_bda->read_bus8(src_addr + i);
+	data >>= (bytes << 3) - (bit_offs + bits);
 
-		src_val &= (1 << l_bits) - 1;
-		src_val <<= r_bits;
+	bit_offs += bits;
+	src_addr += bit_offs >> 3;
+	bit_offs &= 7;
 
-		// Position the right hand side
-		src_val2 >>= (32 - r_bits);
-		src_val2 &= (1 << r_bits) - 1;
-
-		src_val |= src_val2;
-	}
-	else
-	{
-		src_val = src_val >> (32 - (bits + (bit_offs & 31)));
-	}
-
-	return src_val &= (1 << bits) - 1;
+	return data & make_bitmask<uint32_t>(bits);
 }
 
 void m2_te_device::load_texture()
 {
+	m_tex_dirty = true;
+
 	switch (m_tm.texld_cntl & TXTLDCNTL_LDMODE_MASK)
 	{
 		case TXTLDCNTL_LDMODE_TEXLOAD:
@@ -3604,8 +4820,43 @@ void m2_te_device::load_texture()
 				if (dst_type & TXTEXPFORM_SSBON)
 					++dst_bits;
 
-				if (dst_bits & TXTEXPFORM_ALPHAON)
+				if (dst_type & TXTEXPFORM_ALPHAON)
 					dst_bits += dst_adepth;
+
+				if (!dst_type || !dst_bits || dst_bits > 32)
+				{
+					logerror("%s: compressed texture with bad format %08x\n", machine().describe_context(), dst_type);
+					break;
+				}
+
+				const uint32_t dst_color_bits = !(dst_type & TXTEXPFORM_COLORON) ? 0 : (dst_type & TXTEXPFORM_LITERAL) ? (dst_cdepth * 3) : dst_cdepth;
+				const uint32_t dst_alpha_bits = (dst_type & TXTEXPFORM_ALPHAON) ? dst_adepth : 0;
+
+				// Store a texel in the layout that get_texel() reads
+				auto const put_texel = [this, &dst_addr, dst_bits] (uint32_t data)
+				{
+					for (uint32_t left = dst_bits; left > 0; )
+					{
+						const uint32_t room = 8 - (dst_addr & 7);
+						const uint32_t count = std::min(room, left);
+						const uint8_t mask = ((1 << count) - 1) << (room - count);
+						const uint8_t bits = ((data >> (left - count)) << (room - count)) & mask;
+						uint8_t &dst = reinterpret_cast<uint8_t *>(&m_tram[0])[(dst_addr >> 3) & TEXTURE_RAM_BYTEMASK];
+						dst = (dst & ~mask) | bits;
+						dst_addr += count;
+						left -= count;
+					}
+				};
+
+				// Pack color, alpha and SSB into the destination format
+				auto const pack_texel = [dst_type, dst_color_bits, dst_alpha_bits] (uint32_t color, uint32_t alpha, uint32_t ssb) -> uint32_t
+				{
+					uint64_t data = color & make_bitmask<uint32_t>(dst_color_bits);
+					data |= uint64_t(alpha & make_bitmask<uint32_t>(dst_alpha_bits)) << dst_color_bits;
+					if (dst_type & TXTEXPFORM_SSBON)
+						data |= uint64_t(ssb & 1) << (dst_color_bits + dst_alpha_bits);
+					return uint32_t(data);
+				};
 
 				while (texels > 0)
 				{
@@ -3640,129 +4891,72 @@ void m2_te_device::load_texture()
 
 					uint32_t src_cdepth = (src_type & TXTEXPFORM_CDEPTH_MASK) >> TXTEXPFORM_CDEPTH_SHIFT;
 					uint32_t src_adepth = (src_type & TXTEXPFORM_ADEPTH_MASK) >> TXTEXPFORM_ADEPTH_SHIFT;
-					uint32_t src_bits = 0;
-
 					if (is_literal)
 						src_cdepth *= 3;
 
-					uint32_t src_val = 0;
+					// Bits stored in the stream for each texel
+					const uint32_t src_bits = is_transparent ? 0 : ((has_color ? src_cdepth : 0) + (has_alpha ? src_adepth : 0) + (has_ssb ? 1 : 0));
 
-					if (is_transparent)
+					// A transparent run has no texel data, only the constant
+					const auto const_texel = [&] () -> uint32_t
 					{
-						src_val = cnst;
-					}
-					else
-					{
-						src_bits += src_cdepth;
-
-						if (has_ssb)
-							++src_bits;
-
-						if (has_alpha)
-							src_bits += src_adepth;
-					}
-
-					// String
-					if (!is_transparent && (cntl & 0x20))
-					{
-						for (uint32_t i = 0; i < cnt; ++i)
+						uint32_t color = cnst & 0xffffff;
+						if ((dst_type & TXTEXPFORM_LITERAL) && dst_cdepth < 8)
 						{
-							uint32_t dst_val = 0;
-							uint32_t src_ssb = 0;
-							uint32_t src_color = 0;
-							uint32_t src_alpha = 0;
-							uint32_t src_val = readbits_from_ram(src_addr, bit_offs, src_bits);
-
-#if TEST_TIMING // FIXME
-							g_statistics[STAT_TEXEL_BYTES] += 4;
-#endif
-
-							if (has_color)
-							{
-								src_color = src_val & ((1 << src_cdepth) - 1);
-								src_val >>= src_cdepth;
-
-								// Indexed format - add an offset
-								if (!(src_type & TXTEXPFORM_INDEXON))
-									src_color += cnst & 0xff;
-							}
-
-							if (has_alpha)
-							{
-								if (is_transparent)
-								{
-									src_alpha = (cnst >> 24) & ((1 << src_adepth) - 1);
-								}
-								else
-								{
-									src_alpha = src_val & ((1 << src_adepth) - 1);
-									src_val >>= src_adepth;
-								}
-							}
-
-							if (has_ssb)
-							{
-								if (is_transparent)
-									src_ssb = (cnst >> 31) & 1;
-								else
-									src_ssb = src_val & 1;
-							}
-
-							// Now create the destination value
-							dst_val = src_color
-									| (src_alpha << src_cdepth)
-									| (src_ssb << (src_cdepth + src_adepth));
-
-							uint32_t oldval = m_tram[(dst_addr >> 3) >> 2];
-
-							// Clear out the old value
-							uint32_t shift = (32 - (dst_bits + (dst_addr & 31)));
-							oldval &= ~(((1 << dst_bits) - 1) << shift);
-							oldval |= dst_val << shift;
-
-							m_tram[(dst_addr >> 3) >> 2] = oldval;
-
-							//src_addr += src_bits;
-							dst_addr += dst_bits;
+							// 8 bits per component in the constant
+							const uint32_t drop = 8 - dst_cdepth;
+							color = (((cnst >> 16) & 0xff) >> drop) << (dst_cdepth * 2)
+									| (((cnst >> 8) & 0xff) >> drop) << dst_cdepth
+									| ((cnst & 0xff) >> drop);
 						}
-					}
-					else
-					{
-						uint32_t dst_val;
+						const uint32_t alpha = (cnst >> 24) & 0x7f;
+						return pack_texel(color, (dst_adepth < 7) ? (alpha >> (7 - dst_adepth)) : alpha, cnst >> 31);
+					};
 
-						if (!is_transparent)
-						{
-							// Read one texel
-							src_val = readbits_from_ram(src_addr, bit_offs, src_bits);
+					const auto read_texel = [&] () -> uint32_t
+					{
+						uint32_t src_val = src_bits ? readbits_from_ram(src_addr, bit_offs, src_bits) : 0;
+						uint32_t color = 0;
+						uint32_t alpha = 0;
 
 #if TEST_TIMING // FIXME
-							g_statistics[STAT_TEXEL_BYTES] += 4;
+						g_statistics[STAT_TEXEL_BYTES] += 4;
 #endif
+
+						if (has_color)
+						{
+							color = src_val & make_bitmask<uint32_t>(src_cdepth);
+							src_val >>= src_cdepth;
 
 							// Indexed format - add an offset
 							if (!is_literal)
-								src_val += cnst & 0xff;
+								color += cnst & 0xff;
 						}
 
-						// HACK: Bits don't match?
-						dst_val = src_val;
-
-						for (uint32_t i = 0; i < cnt; ++i)
+						if (has_alpha)
 						{
-							uint32_t oldval = m_tram[(dst_addr >> 3) & ~3];
-
-							// Clear out the old value
-							uint32_t shift = (32 - (dst_bits + (dst_addr & 31)));
-							oldval &= ~(((1 << dst_bits) - 1) << shift);
-							oldval |= dst_val << shift;
-
-							m_tram[(dst_addr >> 3) >> 2] = oldval;
-
-							dst_addr += dst_bits;
+							alpha = src_val & make_bitmask<uint32_t>(src_adepth);
+							src_val >>= src_adepth;
 						}
 
-						// Copy
-						//src_addr += src_bits;
+						return pack_texel(color, alpha, has_ssb ? src_val : 0);
+					};
+
+					// Never write more than the count asked for
+					cnt = std::min<uint32_t>(cnt, texels);
+
+					if (!is_transparent && (cntl & 0x20))
+					{
+						// String of texels
+						for (uint32_t i = 0; i < cnt; ++i)
+							put_texel(read_texel());
+					}
+					else
+					{
+						// Run of one texel
+						const uint32_t dst_val = is_transparent ? const_texel() : read_texel();
+						for (uint32_t i = 0; i < cnt; ++i)
+							put_texel(dst_val);
 					}
 
 					texels -= cnt;
@@ -3792,8 +4986,34 @@ void m2_te_device::load_texture()
 				// TRAM destination must be 32-bit aligned
 				assert((dstaddr & 3) == 0);
 
+				// RAM is a big-endian 64-bit bus (read_bus8() reads byte
+				// offset ^ 7 on a little-endian host), so an aligned run of 8
+				// source bytes in address order is one native 64-bit RAM word
+				// read big-endian.  Copy those a word at a time; the byte loop
+				// below still handles unaligned heads/tails and anything that
+				// would run off the end of RAM or TRAM.
+				const uint8_t *const ram = static_cast<const uint8_t *>(m_bda->ram_ptr());
+				const uint32_t ram_mask = m_bda->ram_end() - m_bda->ram_start();
+				uint8_t *const tram = reinterpret_cast<uint8_t *>(&m_tram[0]);
+
 				while (bytes > 0)
 				{
+					const uint32_t offs = srcaddr & ram_mask;
+					if (bytes >= 8 && !(offs & 7) && (offs + 7) <= ram_mask && (dstaddr + 8) <= TEXTURE_RAM_WORDS * 4)
+					{
+						uint64_t data;
+						memcpy(&data, ram + offs, sizeof(data));
+						put_u64be(tram + dstaddr, data);
+						dstaddr += 8;
+						srcaddr += 8;
+						bytes -= 8;
+
+#if TEST_TIMING
+						g_statistics[STAT_TEXEL_BYTES] += 8;
+#endif
+						continue;
+					}
+
 #if 0
 					uint32_t data = m_bda->read_bus32(srcaddr);
 					write_tram32(dstaddr, data);

@@ -48,6 +48,29 @@ void i82439tx_host_device::device_start()
 	status = 0x0010;
 
 	ram.resize(ram_size/4);
+
+	save_item(NAME(ram));
+	save_item(NAME(pcon));
+	save_item(NAME(cc));
+	save_item(NAME(dramec));
+	save_item(NAME(dramc));
+	save_item(NAME(dramt));
+	save_item(NAME(pam));
+	save_item(NAME(drb));
+	save_item(NAME(drt));
+	save_item(NAME(drat));
+	save_item(NAME(smram));
+	save_item(NAME(errcmd));
+	save_item(NAME(errsts));
+	save_item(NAME(errsyn));
+}
+
+void i82439tx_host_device::device_post_load()
+{
+	pci_host_device::device_post_load();
+
+	// the memory map depends on the PAM, SMRAM and DRAM control registers
+	regenerate_mapping();
 }
 
 void i82439tx_host_device::reset_all_mappings()

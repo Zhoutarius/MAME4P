@@ -1006,3 +1006,11 @@ fdc37m707_device::fdc37m707_device(const machine_config &mconfig, const char *ta
 	m_device_id = 0x42;
 	m_device_rev = 0x01;
 }
+
+void fdc37m707_device::device_add_mconfig(machine_config &config)
+{
+	fdc37c93x_device::device_add_mconfig(config);
+
+	// its keyboard controller has the Phoenix MultiKey firmware
+	subdevice<kbdc8042_device>("pc_kbdc")->set_multikey(true);
+}

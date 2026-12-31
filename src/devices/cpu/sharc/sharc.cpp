@@ -186,6 +186,8 @@ adsp21062_device::adsp21062_device(
 	, m_write_stalled_pending(false)
 	, m_input_update_pending(false)
 	, m_enable_drc(false)
+	, m_dma_at_start(false)
+	, m_dma_start_deferred(false)
 {
 	std::fill(std::begin(m_exception), std::end(m_exception), nullptr);
 }
@@ -262,6 +264,24 @@ void adsp21062_device::CHANGE_PC_DELAYED(uint32_t newpc)
 
 TIMER_CALLBACK_MEMBER(adsp21062_device::sharc_iop_delayed_write_callback)
 {
+	// The recompiler only accounts for cycles at the end of a block of code, so the time when this was set
+	// can be too early.  The last writes of a program that come right after the one that starts the DMA belong to
+	// the same block and must be first, so the DMA starts here, when the block has ended.  It must not start any
+	// later either: Silent Scope sends a texture's settings to the Voodoo without waiting for the last triangle.
+	if (param)
+	{
+		attotime const ahead = std::max(local_time() - machine().time(), attotime::zero);
+		m_core->delayed_iop_timer->adjust(ahead, 0);
+		return;
+	}
+
+	// a stall stops DMA as well
+	if (m_enable_drc && m_dma_at_start && m_core->write_stalled)
+	{
+		m_dma_start_deferred = true;
+		return;
+	}
+
 	switch (m_core->iop_delayed_reg)
 	{
 		case 0x1c:
@@ -294,7 +314,10 @@ void adsp21062_device::sharc_iop_delayed_w(uint32_t reg, uint32_t data, int cycl
 	m_core->iop_delayed_reg = reg;
 	m_core->iop_delayed_data = data;
 
-	m_core->delayed_iop_timer->adjust(cycles_to_attotime(cycles), 0);
+	if (m_enable_drc && m_dma_at_start)
+		m_core->delayed_iop_timer->adjust(attotime::zero, 1);
+	else
+		m_core->delayed_iop_timer->adjust(cycles_to_attotime(cycles), 0);
 }
 
 // 0 012 0h 0l 1h
@@ -362,11 +385,34 @@ uint32_t adsp21062_device::iop_r(offs_t offset)
 		{
 			return m_core->dma_status;
 		}
-		default:
-		if (!machine().side_effects_disabled())
-			throw emu_fatalerror("sharc_iop_r: Unimplemented IOP reg %02X at %08X\n", offset, m_core->pc);
 
-		return 0;
+		// DMA 6
+		case 0x1c: return m_core->dma[6].control;
+		case 0x40: return m_core->dma[6].int_index;
+		case 0x41: return m_core->dma[6].int_modifier;
+		case 0x42: return m_core->dma[6].int_count;
+		case 0x43: return m_core->dma[6].chain_ptr;
+		case 0x44: return m_core->dma[6].gen_purpose;
+		case 0x45: return m_core->dma[6].ext_index;
+		case 0x46: return m_core->dma[6].ext_modifier;
+		case 0x47: return m_core->dma[6].ext_count;
+
+		// DMA 7
+		case 0x1d: return m_core->dma[7].control;
+		case 0x48: return m_core->dma[7].int_index;
+		case 0x49: return m_core->dma[7].int_modifier;
+		case 0x4a: return m_core->dma[7].int_count;
+		case 0x4b: return m_core->dma[7].chain_ptr;
+		case 0x4c: return m_core->dma[7].gen_purpose;
+		case 0x4d: return m_core->dma[7].ext_index;
+		case 0x4e: return m_core->dma[7].ext_modifier;
+		case 0x4f: return m_core->dma[7].ext_count;
+
+		default:
+			// programs also get here through null pointers, which is harmless on the real chip
+			if (!machine().side_effects_disabled())
+				logerror("sharc_iop_r: Unimplemented IOP reg %02X at %08X\n", offset, m_core->pc);
+			return 0;
 	}
 }
 
@@ -403,7 +449,11 @@ void adsp21062_device::iop_w(offs_t offset, uint32_t data)
 			m_core->dma[6].control = data;
 			if (data & 0x1)
 			{
-				sharc_iop_delayed_w(0x1c, data, 1);
+				// the recompiler only notices the timer after more instructions, which can be using the data already
+				if (m_enable_drc && m_dma_at_start)
+					sharc_dma_exec(6);
+				else
+					sharc_iop_delayed_w(0x1c, data, 1);
 			}
 			break;
 		}
@@ -433,14 +483,22 @@ void adsp21062_device::iop_w(offs_t offset, uint32_t data)
 		case 0x48: m_core->dma[7].int_index = data; return;
 		case 0x49: m_core->dma[7].int_modifier = data; return;
 		case 0x4a: m_core->dma[7].int_count = data; return;
-		case 0x4b: m_core->dma[7].chain_ptr = data; return;
+		case 0x4b:
+			m_core->dma[7].chain_ptr = data;
+
+			// with DMA and chaining enabled, this is what starts a chain (Hang Pilot enables them first, then waits
+			// until the Voodoo's FIFO has room)
+			if (m_enable_drc && m_dma_at_start && ((m_core->dma[7].control & 0x3) == 0x3) && (data & 0x1ffff))
+				sharc_iop_delayed_w(0x1d, m_core->dma[7].control, 30);
+			return;
 		case 0x4c: m_core->dma[7].gen_purpose = data; return;
 		case 0x4d: m_core->dma[7].ext_index = data; return;
 		case 0x4e: m_core->dma[7].ext_modifier = data; return;
 		case 0x4f: m_core->dma[7].ext_count = data; return;
 
 		default:
-			throw emu_fatalerror("sharc_iop_w: Unimplemented IOP reg %02X, %08X at %08X\n", offset, data, m_core->pc);
+			logerror("sharc_iop_w: Unimplemented IOP reg %02X, %08X at %08X\n", offset, data, m_core->pc);
+			break;
 	}
 }
 
@@ -847,6 +905,8 @@ void adsp21062_device::device_start()
 	save_item(NAME(m_core->write_stalled));
 
 	save_item(NAME(m_core->interrupt_active));
+	if (m_dma_at_start)
+		save_item(NAME(m_dma_start_deferred));
 
 	save_item(NAME(m_core->iop_delayed_reg));
 	save_item(NAME(m_core->iop_delayed_data));
@@ -988,6 +1048,7 @@ void adsp21062_device::device_reset()
 	m_core->laddr.unpack(0xffffffff);
 	m_core->status_stkp = 0;
 	m_core->interrupt_active = 0;
+	m_dma_start_deferred = false;
 
 	m_core->syscon = 0x00000010;
 	m_core->sysstat &= 0x00000ff0;
@@ -1078,6 +1139,14 @@ void adsp21062_device::device_post_load()
 	m_core->astat_drc.unpack(m_core->astat);
 	m_core->astat_drc_copy.unpack(m_core->astat_old);
 	m_core->astat_delay_copy.unpack(m_core->astat_old_old);
+
+	if (m_enable_drc)
+	{
+		// the program in the internal RAM may be another one, and be in the middle of some loops
+		m_core->cache_dirty = 1;
+		for (int i = 0; i < std::min<int>(m_core->pcstkp, std::size(m_core->pcstack)); i++)
+			m_drcfe->find_running_loop(m_core->pcstack[i]);
+	}
 }
 
 
@@ -1168,6 +1237,11 @@ TIMER_CALLBACK_MEMBER(adsp21062_device::sharc_update_inputs)
 		if (m_core->write_stalled != m_write_stalled_pending_val)
 		{
 			m_core->write_stalled = m_write_stalled_pending_val;
+			if (!m_core->write_stalled && m_dma_start_deferred)
+			{
+				m_dma_start_deferred = false;
+				m_core->delayed_iop_timer->adjust(attotime::zero, 0);
+			}
 #if 0 // FIXME: this implementation breaks Thrill Drive on Hornet
 			if (m_enable_drc)
 			{

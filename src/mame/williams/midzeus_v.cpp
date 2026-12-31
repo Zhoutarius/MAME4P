@@ -256,6 +256,8 @@ void midzeus_state::video_start()
 	save_item(NAME(m_zeus_matrix));
 	save_item(NAME(m_zeus_point));
 	save_item(NAME(m_zeus_light));
+	save_item(NAME(m_zeus_light_shift));
+	save_item(NAME(m_zeus_light_table));
 	save_item(NAME(m_zeus_palbase));
 	save_item(NAME(m_zeus_objdata));
 	save_item(NAME(m_zeus_cliprect.min_x));
@@ -265,8 +267,17 @@ void midzeus_state::video_start()
 	save_pointer(NAME(m_waveram[0]), WAVERAM0_WIDTH * WAVERAM0_HEIGHT * 8 / sizeof(m_waveram[0][0]));
 	save_pointer(NAME(m_waveram[1]), WAVERAM1_WIDTH * WAVERAM1_HEIGHT * 8 / sizeof(m_waveram[1][0]));
 
+	machine().save().register_postload(save_prepost_delegate(FUNC(midzeus_state::video_postload), this));
+
 	// HACK
 	m_is_mk4b = strcmp(machine().system().name, "mk4b") == 0;
+}
+
+
+void midzeus_state::video_postload()
+{
+	// not saved itself, because it is a pointer
+	m_zeus_renderbase = waveram1_ptr_from_expanded_addr(m_zeusbase[0x84] << 16);
 }
 
 
@@ -441,6 +452,11 @@ void midzeus_state::zeus_w(offs_t offset, uint32_t data)
 
 void midzeus_state::zeus_pointer_w(uint32_t which, uint32_t data, bool logit)
 {
+	// the light table: mk4 loads one per material in model data (0x02c0f0), invasn a single one through
+	// the FIFO (0x00c0f0).  mk4 also writes one piece of microcode there (0x03c0f0, len=00).
+	if ((which & 0xffff) == 0xc0f0 && (data >> 24) == 0x0f)
+		load_light_table(data);
+
 	switch (which & 0xffffff)
 	{
 		case 0x008000:
@@ -497,6 +513,21 @@ void midzeus_state::zeus_pointer_w(uint32_t which, uint32_t data, bool logit)
 
 	if (logit)
 		log_waveram(data);
+}
+
+
+
+/*************************************
+ *
+ *  Load the light table
+ *
+ *************************************/
+
+void midzeus_state::load_light_table(uint32_t length_and_base)
+{
+	const void *const base = waveram0_ptr_from_block_addr(length_and_base);
+	for (int i = 0; i < std::size(m_zeus_light_table); i++)
+		m_zeus_light_table[i] = WAVERAM_READ8(base, i);
 }
 
 
@@ -574,7 +605,7 @@ void midzeus_state::zeus_register_update(offs_t offset)
 			break;
 
 		case 0x60:
-			// invasn writes here to execute a command (?)
+			// mk4 and invasn fill the screen here: 22FCFF in reg 0x80, a solid quad at (0,0)-(399,255)
 			if (m_zeusbase[0x60] & 1)
 			{
 				if ((m_zeusbase[0x80] & 0xffffff) == 0x22FCFF)
@@ -616,7 +647,7 @@ void midzeus_state::zeus_register_update(offs_t offset)
 					extra.solidcolor = m_zeusbase[0x00];
 					extra.zoffset = 0x7fff;
 
-					m_poly->zeus_draw_debug_quad(m_zeus_cliprect, vert);
+					m_poly->zeus_draw_solid_quad(m_zeus_cliprect, vert);
 					m_poly->wait("Normal");
 				}
 				else
@@ -716,6 +747,8 @@ void midzeus_state::zeus_register_update(offs_t offset)
 					m_zeus_cliprect.min_x = 0;
 				}
 			}
+			// re-time vertical sync against the mode just programmed
+			rearm_vsync();
 			break;
 
 		case 0xcc:
@@ -891,6 +924,7 @@ int midzeus_state::zeus_fifo_process(const uint32_t *data, int numwords)
 			m_zeus_light[0] = (int16_t)(data[1] & 0xffff);
 			m_zeus_light[1] = (int16_t)(data[1] >> 16);
 			m_zeus_light[2] = (int16_t)(data[0] & 0xffff);
+			m_zeus_light_shift = ((data[0] >> 24) == 0x2e) ? 26 : 24;
 			break;
 		// 0x25: display control?
 		// 0x28: same for mk4b
@@ -1057,6 +1091,43 @@ void midzeus_state::zeus_draw_model(uint32_t texdata, bool logit)
  *
  *************************************/
 
+/*
+    Brightness of a quad's corner.
+
+    Words 10-13 hold a normal per corner, 10 bits per axis and 256 long.  The matrix turns it into
+    camera space, where the light is: mk4 sends it anew for each object, with the same direction for
+    all parts of a fighter however they are turned; invasn sends it once per picture.  The angle to
+    the light picks one of the 128 levels of the light table, 0-63 towards the light and -64 to -1
+    away from it.  The tables are continuous at 0.
+
+    In mk4, 256 leaves the texture as it is, so light only ever darkens.  In a side by side film of a real
+    mk4 board and MAME without light (YouTube 1sGbYLWFH5g), wall, skulls and floor of the furnace
+    arena have about 0.76, 0.65 and 0.6-0.7 of the unlit brightness; here 0.75, 0.67 and 0.68.
+
+    In invasn, which uses BLEND_OPAQUE3, 128 leaves the texture as it is.  Measured in a film of a real
+    machine (YouTube zJEaJstreOg, 228 s) against the health bar and the credits, which have no light:
+    column 2.1, white blocks 2.15, window 2.0 and ledge 1.85 times as bright as with mk4's rule.
+
+    The scale of the angle differs: mk4's light is about 297 long, invasn's about 1000.  With these
+    shifts, a surface facing the light reaches the end of the table in both games, where mk4's
+    tables have their highlights.
+*/
+float midzeus_renderer::corner_brightness(uint32_t normal) const
+{
+	if (!m_state.m_zeus_light_shift)
+		return (m_state.m_zeusbase[0x5c] == BLEND_OPAQUE3) ? 0x8000 : 0xffff;
+
+	int32_t const n[3] = { util::sext(normal, 10), util::sext(normal >> 10, 10), util::sext(normal >> 20, 10) };
+	int64_t dot = 0;
+	for (int i = 0; i < 3; i++)
+	{
+		int16_t const (&row)[3] = m_state.m_zeus_matrix[i];
+		dot += int64_t(m_state.m_zeus_light[i]) * (n[0] * row[0] + n[1] * row[1] + n[2] * row[2]);
+	}
+	int const level = std::clamp<int64_t>(dot >> m_state.m_zeus_light_shift, -64, 63);
+	return float(m_state.m_zeus_light_table[level & 0x7f] << 8);
+}
+
 void midzeus_renderer::zeus_draw_quad(int long_fmt, const uint32_t *databuffer, uint32_t texdata, bool logit)
 {
 	poly_vertex clipvert[8];
@@ -1089,10 +1160,11 @@ void midzeus_renderer::zeus_draw_quad(int long_fmt, const uint32_t *databuffer, 
 		int64_t y = (int64_t)(xo * zeus_matrix[1][0]) + (int64_t)(yo * zeus_matrix[1][1]) + (int64_t)(zo * zeus_matrix[1][2]) + zeus_point[1];
 		int64_t z = (int64_t)(xo * zeus_matrix[2][0]) + (int64_t)(yo * zeus_matrix[2][1]) + (int64_t)(zo * zeus_matrix[2][2]) + zeus_point[2];
 
-		// Rounding hack
-		x = (x + 0x00004000) & ~0x00007fffULL;
-		y = (y + 0x00004000) & ~0x00007fffULL;
-		z = (z + 0x00004000) & ~0x00007fffULL;
+		// Rounding hack.  Without it, there are seams in flat pictures.  Text is drawn at a scale where
+		// 0x4000 is one pixel; twice that lost the letter I in invasn's small font, which is two wide.
+		x = (x + 0x00002000) & ~0x00003fffULL;
+		y = (y + 0x00002000) & ~0x00003fffULL;
+		z = (z + 0x00002000) & ~0x00003fffULL;
 
 		// back face cull using polygon normal and first vertex
 		if (i == 0)
@@ -1114,23 +1186,13 @@ void midzeus_renderer::zeus_draw_quad(int long_fmt, const uint32_t *databuffer, 
 				return;
 		}
 
-		if (long_fmt)
-		{
-#if 0
-			// TODO: Lighting
-			uint32_t inormal = databuffer[10 + i];
-			int32_t xn = util::sext((inormal >>  0) & 0x3ff, 10);
-			int32_t yn = util::sext((inormal >> 10) & 0x3ff, 10);
-			int32_t zn = util::sext((inormal >> 20) & 0x3ff, 10);
-#endif
-		}
 
 		vert[i].x = x;
 		vert[i].y = y;
 		vert[i].p[0] = z;
 		vert[i].p[1] = u << ushift;
 		vert[i].p[2] = v << vshift;
-		vert[i].p[3] = 0xffff;
+		vert[i].p[3] = long_fmt ? corner_brightness(databuffer[10 + i]) : 0xffff;
 
 #if (VERBOSE & LOG_QUAD)
 		if (logit)
@@ -1220,9 +1282,31 @@ void midzeus_renderer::zeus_draw_quad(int long_fmt, const uint32_t *databuffer, 
 							clipvert);
 }
 
-void midzeus_renderer::zeus_draw_debug_quad(const rectangle& rect, const vertex_t *vert)
+void midzeus_renderer::zeus_draw_solid_quad(const rectangle& rect, const vertex_t *vert)
 {
-	m_state.m_poly->render_polygon<4, 0>(rect, render_delegate(&midzeus_renderer::render_poly_solid_fixedz, this), vert);
+	// The quad names its last pixel but poly.h's extents are half-open.
+	// Axis-aligned rectangles got an unambiguous last pixel, so grow it.
+	vertex_t v[4];
+	std::copy_n(vert, std::size(v), v);
+
+	bool rectangular = true;
+	for (int i = 0; i < 4; i++)
+		if (v[i].x != v[(i + 1) & 3].x && v[i].y != v[(i + 1) & 3].y)
+			rectangular = false;
+
+	if (rectangular)
+	{
+		float const maxx = std::max({ v[0].x, v[1].x, v[2].x, v[3].x });
+		float const maxy = std::max({ v[0].y, v[1].y, v[2].y, v[3].y });
+		for (vertex_t &p : v)
+		{
+			if (p.x == maxx)
+				p.x += 1.0f;
+			if (p.y == maxy)
+				p.y += 1.0f;
+		}
+	}
+	m_state.m_poly->render_polygon<4, 0>(rect, render_delegate(&midzeus_renderer::render_poly_solid_fixedz, this), v);
 }
 
 
@@ -1231,6 +1315,20 @@ void midzeus_renderer::zeus_draw_debug_quad(const rectangle& rect, const vertex_
  *  Rasterizers
  *
  *************************************/
+
+// Key on the nearest of the four filter taps, and let keyed neighbours take its texel so the
+// transparent color cannot bleed into the edge.  Ties round down.
+static bool zeus_apply_color_key(uint8_t (&texels)[4], int32_t curu, int32_t curv, uint16_t transcolor)
+{
+	bool const ur = (curu & 0xff) > 0x80, vr = (curv & 0xff) > 0x80;
+	uint8_t const nearest = texels[(vr ? 2 : 0) + (ur ? 1 : 0)];
+	if (nearest == transcolor)
+		return false;
+	for (auto &texel : texels)
+		if (texel == transcolor)
+			texel = nearest;
+	return true;
+}
 
 void midzeus_renderer::render_poly(int32_t scanline, const extent_t& extent, const mz_poly_extra_data& object, int threadid)
 {
@@ -1290,7 +1388,7 @@ void midzeus_renderer::render_poly(int32_t scanline, const extent_t& extent, con
 				texels[2] = object.get_texel(texbase, v1, u0, texwidth);
 				texels[3] = object.get_texel(texbase, v1, u1, texwidth);
 
-				if (texels[0] != transcolor)
+				if (zeus_apply_color_key(texels, curu, curv, transcolor))
 				{
 					rgb_t color[4] = {0, 0, 0, 0};
 
@@ -1360,11 +1458,11 @@ void midzeus_renderer::render_poly(int32_t scanline, const extent_t& extent, con
 						break;
 					}
 
-					case BLEND_OPAQUE3:
+					case BLEND_OPAQUE3: // invasn: twice the light of mk4's OPAQUE2, see corner_brightness
 					{
-						outr = (srcr * i8) >> 8;
-						outg = (srcg * i8) >> 8;
-						outb = (srcb * i8) >> 8;
+						outr = (srcr * i8) >> 7;
+						outg = (srcg * i8) >> 7;
+						outb = (srcb * i8) >> 7;
 						break;
 					}
 

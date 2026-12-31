@@ -233,7 +233,9 @@ Notes:
 
 #include "cdrom.h"
 
+#include <iterator>
 #include <sstream>
+#include <string_view>
 
 
 namespace {
@@ -285,6 +287,8 @@ public:
 	void hellngt(machine_config &config);
 
 	static void cr589_config(device_t *device);
+	static void polystar_cr589_config(device_t *device);
+	static void evilngt_cr589_config(device_t *device);
 
 	void init_totlvice();
 	void init_btltryst();
@@ -294,6 +298,7 @@ public:
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
 
 private:
 	void m2_map(address_map &map) ATTR_COLD;
@@ -347,15 +352,35 @@ private:
 	optional_ioport_array<3> m_gunx;
 	optional_ioport_array<3> m_guny;
 
+	// One instruction of the game program (loaded from disc into main RAM) that the
+	// no-gun-flash HACK replaces, guarded by four nearby words that must match first
+	struct noflash_patch
+	{
+		offs_t sig_addr;
+		uint32_t sig[4];
+		offs_t addr;
+		uint32_t orig;
+		uint32_t patched;
+	};
+
+	static const noflash_patch TOTLVICE_NOFLASH[];
+	static const noflash_patch EVILNGT_NOFLASH[];
+	static const noflash_patch HELLNGT_NOFLASH[];
+
 	uint16_t m_sio_data = 0; // Konami SIO
 	uint32_t m_ata_int = 0; // TEST
 	emu_timer *m_atapi_timer = nullptr;
+	const noflash_patch *m_noflash = nullptr;
+	unsigned m_noflash_count = 0;
+	emu_timer *m_noflash_timer = nullptr;
 
 	TIMER_CALLBACK_MEMBER(atapi_delay)
 	{
 		m_atapi_timer->adjust(attotime::never);
 		m_ata_int = param;
 	}
+
+	TIMER_CALLBACK_MEMBER(noflash_check);
 
 	void debug_help_command(const std::vector<std::string_view> &params);
 	void debug_commands(const std::vector<std::string_view> &params);
@@ -691,10 +716,78 @@ void konamim2_state::konami_eeprom_w(uint16_t data)
  *
  *************************************/
 
+// HACK: the light gun games fill the whole screen with a bright quad for a few frames after
+// every trigger pull, so the gun's photo sensor can see the beam. The emulated guns read the
+// aim directly, so the flash only gets in the way. The game programs are loaded from disc,
+// so the patches go into main RAM once each program has been loaded.
+//  - Total Vice: the routine at 0x4005c314 queues the white 512x384 flash quad to the
+//    Triangle Engine; it returns straight away (blr).
+//  - Evil Night/Hell Night: the 512x384 flash routine returns straight away, and in the
+//    320x240 gun handler the branch that skips the flash quad when no gun is sensing is
+//    always taken (beq -> b).
+const konamim2_state::noflash_patch konamim2_state::TOTLVICE_NOFLASH[] =
+{
+	{ 0x4005c504, { 0x3d602019, 0x616b0003, 0x916c0000, 0x3d404010 }, 0x4005c314, 0x9421fff8, 0x4e800020 },
+};
+
+const konamim2_state::noflash_patch konamim2_state::EVILNGT_NOFLASH[] =
+{
+	{ 0x4005fb20, { 0x3d202019, 0x61290003, 0x913f0000, 0x3fe04013 }, 0x4005f9f8, 0x9421fff0, 0x4e800020 },
+	{ 0x400a0518, { 0x57de063e, 0x2c1e0000, 0x418203b4, 0x3f404013 }, 0x400a0520, 0x418203b4, 0x480003b4 },
+};
+
+const konamim2_state::noflash_patch konamim2_state::HELLNGT_NOFLASH[] =
+{
+	{ 0x4005f6f4, { 0x3d202019, 0x61290003, 0x913f0000, 0x3fe04012 }, 0x4005f5cc, 0x9421fff0, 0x4e800020 },
+	{ 0x4009c410, { 0x57de063e, 0x2c1e0000, 0x418203b4, 0x3f404012 }, 0x4009c418, 0x418203b4, 0x480003b4 },
+};
+
+TIMER_CALLBACK_MEMBER(konamim2_state::noflash_check)
+{
+	// original behaviour unless the player asks for no flash; takes effect as the program is loaded
+	if (!(ioport("NOFLASH")->read() & 1))
+		return;
+
+	address_space &space = m_ppc1->space(AS_PROGRAM);
+	bool patched = false;
+
+	for (unsigned i = 0; i < m_noflash_count; i++)
+	{
+		noflash_patch const &p = m_noflash[i];
+		if (space.read_dword(p.addr) != p.orig)
+			continue;
+
+		bool match = true;
+		for (unsigned j = 0; j < std::size(p.sig) && match; j++)
+			match = space.read_dword(p.sig_addr + j * 4) == p.sig[j];
+
+		if (match)
+		{
+			space.write_dword(p.addr, p.patched);
+			patched = true;
+		}
+	}
+
+	// the CPUs may already have compiled the original code
+	if (patched)
+	{
+		m_ppc1->set_cache_dirty();
+		m_ppc2->set_cache_dirty();
+	}
+}
+
+void konamim2_state::machine_reset()
+{
+	// Start with silence: the DACs come up at their lowest level, which is a loud pop
+	m_ldac->write(0);
+	m_rdac->write(0);
+}
+
 void konamim2_state::machine_start()
 {
-	m_ppc1->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
-	m_ppc2->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
+	// both CPUs spend most of their time in the operating system's idle loop
+	m_ppc1->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_SKIP_IDLE_LOOPS);
+	m_ppc2->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_SKIP_IDLE_LOOPS);
 
 	m_ppc1->ppcdrc_add_fastram(m_bda->ram_start(), m_bda->ram_end(), false, m_bda->ram_ptr());
 	m_ppc2->ppcdrc_add_fastram(m_bda->ram_start(), m_bda->ram_end(), false, m_bda->ram_ptr());
@@ -702,6 +795,30 @@ void konamim2_state::machine_start()
 	// TODO: REMOVE
 	m_atapi_timer = timer_alloc(FUNC(konamim2_state::atapi_delay), this);
 	m_atapi_timer->adjust( attotime::never );
+
+	// no-gun-flash HACK (see noflash_check()); only these exact program versions are covered
+	std::string_view const name = machine().system().name;
+	if (name == "totlvice")
+	{
+		m_noflash = TOTLVICE_NOFLASH;
+		m_noflash_count = std::size(TOTLVICE_NOFLASH);
+	}
+	else if (name == "evilngt")
+	{
+		m_noflash = EVILNGT_NOFLASH;
+		m_noflash_count = std::size(EVILNGT_NOFLASH);
+	}
+	else if (name == "hellngt")
+	{
+		m_noflash = HELLNGT_NOFLASH;
+		m_noflash_count = std::size(HELLNGT_NOFLASH);
+	}
+
+	if (m_noflash)
+	{
+		m_noflash_timer = timer_alloc(FUNC(konamim2_state::noflash_check), this);
+		m_noflash_timer->adjust(attotime::from_hz(60), 0, attotime::from_hz(60));
+	}
 
 	if (machine().debug_flags & DEBUG_FLAG_ENABLED)
 	{
@@ -950,6 +1067,11 @@ static INPUT_PORTS_START( totlvice )
 	PORT_START("P6")
 	PORT_SERVICE_NO_TOGGLE( 0x0004, IP_ACTIVE_LOW )
 	PORT_BIT( 0xfffb, IP_ACTIVE_LOW, IPT_UNUSED )
+
+	PORT_START("NOFLASH")
+	PORT_CONFNAME( 0x01, 0x00, "Screen flash when shooting" )
+	PORT_CONFSETTING(    0x00, DEF_STR( On ) )
+	PORT_CONFSETTING(    0x01, "Off (restart after changing)" )
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( heatof11 )
@@ -1091,6 +1213,11 @@ static INPUT_PORTS_START( evilngt )
 	PORT_START("P6")
 	PORT_SERVICE_NO_TOGGLE( 0x0004, IP_ACTIVE_LOW )
 	PORT_BIT( 0xfffb, IP_ACTIVE_LOW, IPT_UNUSED )
+
+	PORT_START("NOFLASH")
+	PORT_CONFNAME( 0x01, 0x00, "Screen flash when shooting" )
+	PORT_CONFSETTING(    0x00, DEF_STR( On ) )
+	PORT_CONFSETTING(    0x01, "Off (restart after changing)" )
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( hellngt )
@@ -1129,6 +1256,58 @@ void konamim2_state::cr589_config(device_t *device)
 	device->subdevice<cdda_device>("cdda")->add_route(0, ":speaker", 0.5, 0);
 	device->subdevice<cdda_device>("cdda")->add_route(1, ":speaker", 0.5, 1);
 	device = device->subdevice("cdda");
+}
+
+// The dump of Tobe! Polystars has silence instead of music in 28 places, always 26 sectors (0.35 seconds).
+// The music repeats itself, so other places of the same tracks have the bars that are missing.
+static const cdda_device::gap_fill polystar_gap_fills[] =
+{
+	{  2,   702, 26,  6719428 },
+	{  3,  2117, 26,  3181465 },
+	{  5, 16462, 26, -7885444 },
+	{  6,  5376, 26,  3459129 },
+	{  7,  9748, 26, -2281882 },
+	{ 11,  9185, 26, -1518190 },
+	{ 13,  7026, 26,  1309272 },
+	{ 15,  6122, 26,  2635746 },
+	{ 17,  5830, 26,  2226307 },
+	{ 17, 11186, 26, -4452730 },
+	{ 18,  2795, 26,  5113492 },
+	{ 18,  3471, 26,  1278372 },
+	{ 19,  5208, 26,  1941376 },
+	{ 19,  5546, 26, -1941358 },
+	{ 19,  5702, 26,  3882734 },
+	{ 19,  6430, 26,  1941368 },
+	{ 19,  7002, 26, -1941369 },
+	{ 19,  8458, 26,  3882652 },
+	{ 19,  8848, 26,  1941333 },
+	{ 19,  8900, 26,  1941327 },
+	{ 19,  9342, 26,  1941335 },
+	{ 19,  9472, 26,  1941365 },
+	{ 19,  9836, 26,  1941344 },
+	{ 19, 10226, 26, -1941397 },
+	{ 19, 10668, 26, -1941407 },
+	{ 19, 10902, 26, -1941408 },
+	{ 19, 11552, 26,  1941329 },
+	{ 19, 11786, 26,  1941320 },
+};
+
+void konamim2_state::polystar_cr589_config(device_t *device)
+{
+	cr589_config(device);
+	device->subdevice<cdda_device>("cdda")->set_gap_fills(polystar_gap_fills);
+}
+
+// The dump of Evil Night has one such gap, near the end of a track that is fading out.
+static const cdda_device::gap_fill evilngt_gap_fills[] =
+{
+	{ 13, 13875, 26, -3529685, 79, 64 },
+};
+
+void konamim2_state::evilngt_cr589_config(device_t *device)
+{
+	cr589_config(device);
+	device->subdevice<cdda_device>("cdda")->set_gap_fills(evilngt_gap_fills);
 }
 
 void konamim2_state::konamim2(machine_config &config)
@@ -1233,7 +1412,12 @@ void konamim2_state::polystar(machine_config &config)
 {
 	konamim2(config);
 	m_bda->set_ram_size(m2_bda_device::RAM_4MB, m2_bda_device::RAM_4MB);
+	m_ata->slot(0).set_option_machine_config("cr589", polystar_cr589_config);
 	set_ntsc(config);
+
+	// Its picture starts four pixels later than those of the other games
+	m_screen->set_size(770, 262);
+	m_screen->set_visarea(130, 130+640-1, 20, 20+240-1);
 }
 
 void konamim2_state::totlvice(machine_config &config)
@@ -1261,6 +1445,7 @@ void konamim2_state::heatof11(machine_config &config)
 void konamim2_state::evilngt(machine_config &config)
 {
 	konamim2(config);
+	m_ata->slot(0).set_option_machine_config("cr589", evilngt_cr589_config);
 	add_mt48t58(config);
 	add_ymz280b(config);
 	set_ntsc(config);
@@ -1289,7 +1474,7 @@ ROM_START( polystar )
 	ROM_REGION16_BE( 0x80, "eeprom", 0 ) // EEPROM default contents
 	ROM_LOAD( "93c46.7k", 0x000000, 0x000080, CRC(fab5a203) SHA1(153e22aa8cfce80b77ba200957685f796fc99b1c) )
 
-	DISK_REGION( "ata:0:cr589" ) // Has 1s of silence near the start of the first audio track
+	DISK_REGION( "ata:0:cr589" ) // Has 28 gaps of 26 sectors in 11 audio tracks, see polystar_gap_fills
 	DISK_IMAGE_READONLY( "623jaa02", 0, BAD_DUMP SHA1(e7d9e628a3e0e085e084e4e3630fa5e3a7345547) )
 ROM_END
 

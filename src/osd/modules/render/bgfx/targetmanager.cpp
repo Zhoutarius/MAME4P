@@ -11,6 +11,9 @@
 
 #include "targetmanager.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "bgfxutil.h"
 #include "target.h"
 
@@ -43,8 +46,10 @@ bgfx_target* target_manager::create_target(
 		uint32_t style,
 		bool double_buffer,
 		bool filter,
-		uint16_t scale,
-		uint32_t screen)
+		float scale,
+		uint32_t screen,
+		uint32_t attachments,
+		uint16_t reference_width)
 {
 	const std::string full_name = name + std::to_string(screen);
 
@@ -55,7 +60,9 @@ bgfx_target* target_manager::create_target(
 		m_textures.remove_provider(full_name);
 	}
 
-	auto target = std::make_unique<bgfx_target>(std::move(name), format, width, height, xprescale, yprescale, style, double_buffer, filter, scale, screen);
+	const float content = (reference_width > 0 && screen < m_content_scale.size())
+		? m_content_scale[screen] : 1.0f;
+	auto target = std::make_unique<bgfx_target>(std::move(name), format, width, height, xprescale, yprescale, style, double_buffer, filter, scale, screen, attachments, reference_width, content);
 	if (iter != m_targets.end())
 		iter->second = std::move(target);
 	else
@@ -92,7 +99,13 @@ bgfx_target* target_manager::target(uint32_t screen, const std::string &name)
 	}
 	else
 	{
-		osd_printf_verbose("Warning: Attempting to retrieve a nonexistent target '%s' for screen %d\n", name, screen);
+		// "output" is intentionally absent when the chain's final pass renders
+		// directly to the backbuffer (BGFX_INVALID_HANDLE fallback in setup_view).
+		// "screen_hdr" is probed every frame by the renderer's HDR present path to detect whether
+		// the active chain declares the HDR pipeline; it is intentionally absent on chains that
+		// don't (e.g. default-vector), so its absence is not worth a per-frame warning either.
+		if (name != "output" && name != "screen_hdr")
+			osd_printf_verbose("Warning: Attempting to retrieve a nonexistent target '%s' for screen %d\n", name, screen);
 		return nullptr;
 	}
 }
@@ -120,7 +133,27 @@ bool target_manager::update_target_sizes(uint32_t screen, uint16_t width, uint16
 	return false;
 }
 
-void target_manager::rebuild_targets(uint32_t screen, uint32_t style, uint16_t user_prescale, uint16_t max_prescale_size)
+bool target_manager::set_content_scale(uint32_t screen, float scale)
+{
+	while (m_content_scale.size() <= screen)
+		m_content_scale.push_back(1.0f);
+
+	const float clamped = std::clamp(scale, 0.15f, 1.0f);
+	// Only a real move is worth a rebuild. Half a percent is well inside what the screen rect
+	// wanders by on its own, and far below anything visible in the glow.
+	if (std::abs(clamped - m_content_scale[screen]) < 0.005f)
+		return false;
+
+	m_content_scale[screen] = clamped;
+	return true;
+}
+
+void target_manager::rebuild_reference_targets(uint32_t screen, uint16_t user_prescale, uint16_t max_prescale_size)
+{
+	rebuild_targets(screen, TARGET_STYLE_NATIVE, user_prescale, max_prescale_size, true);
+}
+
+void target_manager::rebuild_targets(uint32_t screen, uint32_t style, uint16_t user_prescale, uint16_t max_prescale_size, bool reference_only)
 {
 	if (style == TARGET_STYLE_CUSTOM) return;
 
@@ -128,7 +161,10 @@ void target_manager::rebuild_targets(uint32_t screen, uint32_t style, uint16_t u
 	for (const auto &[name, target] : m_targets)
 	{
 		if (target && (target->style() == style) && (target->screen_index() == screen))
-			to_resize.push_back(target.get());
+		{
+			if (!reference_only || target->reference_width() > 0)
+				to_resize.push_back(target.get());
+		}
 	}
 
 	std::vector<osd_dim>& sizes = style == TARGET_STYLE_GUEST ? m_guest_dims : m_native_dims;
@@ -138,14 +174,16 @@ void target_manager::rebuild_targets(uint32_t screen, uint32_t style, uint16_t u
 		const bgfx::TextureFormat::Enum format = target->format();
 		const bool double_buffered = target->double_buffered();
 		const bool filter = target->filter();
-		const uint16_t scale = target->scale();
+		const float scale = target->scale();
+		const uint32_t attachments = target->attachments();
+		const uint16_t reference_width = target->reference_width();
 		const uint16_t width(sizes[screen].width());
 		const uint16_t height(sizes[screen].height());
 		uint16_t xprescale = user_prescale;
 		uint16_t yprescale = user_prescale;
 		bgfx_util::find_prescale_factor(width, height, max_prescale_size, xprescale, yprescale);
 
-		create_target(std::move(name), format, width, height, xprescale, yprescale, style, double_buffered, filter, scale, screen);
+		create_target(std::move(name), format, width, height, xprescale, yprescale, style, double_buffered, filter, scale, screen, attachments, reference_width);
 	}
 }
 

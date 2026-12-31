@@ -24,7 +24,9 @@ public:
 
 	void set_por_hefras(u8 value) { m_hefras = value; }
 	void set_por_hefere(u8 value) { m_hefere = value; }
+	void set_por_pnpcvs(u8 value) { m_pnpcvs = value; }
 
+	// TODO: refactor, really akin to FDC37C669
 	auto irq1() { return m_irq1_callback.bind(); }
 	auto irq8() { return m_irq8_callback.bind(); }
 	auto irq9() { return m_irq9_callback.bind(); }
@@ -76,66 +78,65 @@ private:
 	devcb_write_line m_ndtr2_callback;
 	devcb_write_line m_nrts2_callback;
 
-	u8 m_index;
-	int m_dreq_mapping[4];
-	int m_last_dma_line;
+	u8 m_index = 0;
+	int m_dreq_mapping[4] = { -1, -1, -1, -1 };
+	int m_last_dma_line = -1;
 
-	u8 m_hefras, m_hefere;
-	u8 m_lock_sequence;
-	u8 m_ipd, m_pnpcvs;
-	u8 m_clkinsel;
+	u8 m_hefras = 0, m_hefere = 0;
+	u8 m_lock_sequence = 0;
+	u8 m_ipd = 0, m_pnpcvs = 1;
+	u8 m_clkinsel = 0;
 
-	u16 m_fdc_ad;
-	u8 m_fdc_iqs;
-	u8 m_fdc_dqs;
-	u8 m_fdctri;
-	u8 m_fdcpwd;
-	u8 m_fipurdwm;
-	u8 m_sel4fdd;
-	u8 m_fddmode;
-	u8 m_floppy_boot;
-	u8 m_floppy_mediaid;
-	u8 m_swwp;
-	u8 m_disfddwr;
-	u8 m_en3mode;
-	u8 m_invertz;
-	u8 m_fdd_mode;
-	u8 m_abchg;
+	u16 m_fdc_ad = 0;
+	u8 m_fdc_iqs = 0;
+	u8 m_fdc_dqs = 0;
+	u8 m_fdctri = 0;
+	u8 m_fdcpwd = 0;
+	u8 m_fipurdwm = 0;
+	u8 m_sel4fdd = 0;
+	u8 m_fddmode = 0;
+	u8 m_floppy_boot = 0;
+	u8 m_floppy_mediaid = 0;
+	u8 m_swwp = 0;
+	u8 m_disfddwr = 0;
+	u8 m_en3mode = 0;
+	u8 m_invertz = 0;
+	u8 m_fdd_mode = 0;
+	u8 m_abchg = 0;
 
-	u16 m_prt_ad;
-	u8 m_prt_iqs, m_ecpirq;
-	u8 m_prt_dqs;
-	u8 m_prtmods;
-	u8 m_prtpwd;
-	u8 m_ecpfthr;
-	u8 m_eppver;
-	u8 m_prttri;
+	u16 m_prt_ad = 0;
+	u8 m_prt_iqs = 0, m_ecpirq = 0;
+	u8 m_prt_dqs = 0;
+	u8 m_prtmods = 0;
+	u8 m_prtpwd = 0;
+	u8 m_ecpfthr = 0;
+	u8 m_eppver = 0;
+	u8 m_prttri = 0;
 
-	u16 m_uart_ad[2];
-	u8 m_uart_iqs[2];
-	u8 m_irqin_iqs;
-	u8 m_suamidi;
-	u8 m_submidi;
-	u8 m_uratri;
-	u8 m_urbtri;
-	u8 m_urapwd;
-	u8 m_urbpwd;
-	u8 m_rxw4c;
-	u8 m_txw4c;
-	u8 m_urirsel;
-	u8 m_tura;
-	u8 m_turb;
-	u8 m_tx2inv;
-	u8 m_rx2inv;
-	u8 m_ir_mode;
-	u8 m_hduplx;
-	u8 m_sirrx;
-	u8 m_sirtx;
-	u8 m_fasta, m_fastb;
+	u16 m_uart_ad[2] = { };
+	u8 m_uart_iqs[2] = { };
+	u8 m_irqin_iqs = 0;
+	u8 m_suamidi = 0;
+	u8 m_submidi = 0;
+	u8 m_uratri = 0;
+	u8 m_urbtri = 0;
+	u8 m_uart_pwd[2] = { };
+	u8 m_rxw4c = 0;
+	u8 m_txw4c = 0;
+	u8 m_urirsel = 0;
+	u8 m_tura = 0;
+	u8 m_turb = 0;
+	u8 m_tx2inv = 0;
+	u8 m_rx2inv = 0;
+	u8 m_ir_mode = 0;
+	u8 m_hduplx = 0;
+	u8 m_sirrx = 0;
+	u8 m_sirtx = 0;
+	u8 m_fasta = 0, m_fastb = 0;
 
-	u16 m_pm1_ad;
+	u16 m_pm1_ad = 0;
 
-	u16 m_gpe_ad;
+	u16 m_gpe_ad = 0;
 
 	uint8_t read(offs_t offset);
 	void write(offs_t offset, u8 data);

@@ -20,6 +20,12 @@ public:
 	auto dready_callback() { return m_dready_callback.bind(); }
 	auto pc0_callback() { return m_pc0_callback.bind(); }
 	auto empty_callback() { return m_empty_callback.bind(); }
+	auto bio_callback() { return m_bio_callback.bind(); }
+
+	// Runs the program as a part of the sound stream, for many samples at a time, instead of as a CPU
+	// that the scheduler has to run once per sample.  That is much faster, but the external memory and
+	// the BIO pin are then accessed later than they should be.
+	void set_run_in_stream(bool state) { m_run_in_stream = state; if (state) set_disable(); }
 
 	u8 data_r();
 	void data_w(u8 data);
@@ -30,6 +36,7 @@ public:
 	int dready_r();
 	int pc0_r();
 	void sync_w(int state);
+	void update_stream() { if (m_run_in_stream) m_stream->update(); }
 
 	void internal_pgm(address_map &map) ATTR_COLD;
 
@@ -127,35 +134,41 @@ private:
 	// macc_read and macc_write are used by non-pipelined instructions
 	s64 macc, macc_read, macc_write;
 
-	u32 cmem[256];
-	u32 dmem0[256];
-	u32 dmem1[32];
+	u32 cmem[256] = { };
+	u32 dmem0[256] = { };
+	u32 dmem1[32] = { };
 
-	u32 si[4], so[4];
+	u32 si[4] = { }, so[4] = { };
 
 	u32 st0, st1, sti;
-	u32 aacc, xoa, xba, xwr, xrd, txrd, creg;
+	u32 aacc = 0, xoa = 0, xba = 0, xwr = 0, xrd = 0, txrd, creg = 0;
 
-	u8 pc, hpc, ca, id, ba0, ba1, rptc, rptc_next, sa;
+	u8 pc = 0, hpc = 0, ca = 0, id = 0, ba0 = 0, ba1 = 0, rptc = 0, rptc_next = 0, sa = 0;
 
-	u32 xm_adr;
+	u32 xm_adr = 0;
 
-	u8 host[4], hidx, allow_update;
+	u8 host[4] = { }, hidx = 0, allow_update = 0;
 
-	u32 update[16];
-	u8 update_counter_head, update_counter_tail;
+	u32 update[16] = { };
+	u8 update_counter_head = 0, update_counter_tail = 0;
 
 	cd cache;
 
 	devcb_write_line m_dready_callback;
 	devcb_write_line m_pc0_callback;
 	devcb_write_line m_empty_callback;
+	devcb_read_line m_bio_callback;
+
+	sound_stream *m_stream = nullptr;
+	bool m_run_in_stream = false;
 
 	const address_space_config program_config, data_config;
 
 	address_space *program, *data;
 	int icount;
 	int unsupported_inst_warning;
+
+	void run();
 
 	void decode_error(u32 opcode);
 	void decode_cat1(u32 opcode, u16 *op, cstate *cs);
@@ -1856,6 +1869,11 @@ private:
 	void ex_1653(const icd *i);
 	void ex_1654(const icd *i);
 	void ex_1655(const icd *i);
+	void ex_1656(const icd *i);
+	void ex_1657(const icd *i);
+	void ex_1658(const icd *i);
+	void ex_1659(const icd *i);
+	void ex_1660(const icd *i);
 };
 
 enum {

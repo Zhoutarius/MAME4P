@@ -13,12 +13,15 @@
 
 #pragma once
 
+#include "3dom2_mpeg.h"
 #include "3dom2_te.h"
 
 #include "cpu/dspp/dspp.h"
 #include "cpu/powerpc/ppc.h"
 
 #include "screen.h"
+
+#include "endianness.h"
 
 
 #define M2_BAD_TIMING       0       // HACK
@@ -99,7 +102,6 @@ class m2_powerbus_device;
 class m2_memctl_device;
 class m2_vdu_device;
 class m2_ctrlport_device;
-class m2_mpeg_device;
 class m2_cde_device;
 
 
@@ -142,12 +144,49 @@ public:
 	uint32_t cpu_id_r(address_space &space);
 	void cpu_id_w(address_space &space, uint32_t data);
 
-	uint8_t read_bus8(offs_t offset);
-	uint16_t read_bus16(offs_t offset);
-	uint32_t read_bus32(offs_t offset);
-	void write_bus8(offs_t offset, uint8_t data);
-	void write_bus16(offs_t offset, uint16_t data);
-	void write_bus32(offs_t offset, uint32_t data);
+	// PowerBus RAM accessors.  Defined inline because the Triangle Engine
+	// calls them for every framebuffer and Z-buffer pixel it touches.
+	uint8_t read_bus8(offs_t offset)
+	{
+		assert(offset >= RAM_BASE && offset <= RAM_BASE + m_ram_mask);
+		offset &= m_ram_mask;
+		return *(reinterpret_cast<uint8_t *>(&m_ram[0]) + BYTE8_XOR_BE(offset));
+	}
+
+	uint16_t read_bus16(offs_t offset)
+	{
+		assert(offset >= RAM_BASE && offset <= RAM_BASE + m_ram_mask);
+		offset &= m_ram_mask;
+		return *reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(&m_ram[0]) + WORD2_XOR_BE(offset));
+	}
+
+	uint32_t read_bus32(offs_t offset)
+	{
+		assert(offset >= RAM_BASE && offset <= RAM_BASE + m_ram_mask);
+		offset &= m_ram_mask;
+		return *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(&m_ram[0]) + DWORD_XOR_BE(offset));
+	}
+
+	void write_bus8(offs_t offset, uint8_t data)
+	{
+		assert(offset >= RAM_BASE && offset <= RAM_BASE + m_ram_mask);
+		offset &= m_ram_mask;
+		*(reinterpret_cast<uint8_t *>(&m_ram[0]) + BYTE8_XOR_BE(offset)) = data;
+	}
+
+	void write_bus16(offs_t offset, uint16_t data)
+	{
+		assert(offset >= RAM_BASE && offset <= RAM_BASE + m_ram_mask);
+		offset &= m_ram_mask;
+		*reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(&m_ram[0]) + WORD2_XOR_BE(offset)) = data;
+	}
+
+	void write_bus32(offs_t offset, uint32_t data)
+	{
+		assert(offset >= RAM_BASE && offset <= RAM_BASE + m_ram_mask);
+		offset &= m_ram_mask;
+		*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(&m_ram[0]) + DWORD_XOR_BE(offset)) = data;
+	}
 
 	void * ram_ptr() { return m_ram.get(); }
 	offs_t ram_start() { return RAM_BASE; }
@@ -455,25 +494,6 @@ protected:
 
 
 /***************************************************************************
-    MPEG DEVICE
-***************************************************************************/
-
-class m2_mpeg_device : public device_t
-{
-public:
-	m2_mpeg_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
-
-	uint32_t read(offs_t offset);
-	void write(offs_t offset, uint32_t data);
-
-protected:
-	virtual void device_start() override ATTR_COLD;
-	virtual void device_reset() override ATTR_COLD;
-};
-
-
-
-/***************************************************************************
     CDE ASIC DEVICE
 ***************************************************************************/
 
@@ -689,7 +709,7 @@ private:
 	{
 		uint32_t    m_setup;
 		uint32_t    m_cycle_time;
-	} m_bio_device[8];
+	} m_bio_device[8] = { };
 
 	struct dma_channel
 	{
@@ -701,7 +721,7 @@ private:
 		uint32_t        m_npad;
 		uint32_t        m_ncnt;
 		emu_timer   *m_timer;
-	} m_dma[2];
+	} m_dma[2] = { };
 };
 
 // device type definition
@@ -710,7 +730,6 @@ DECLARE_DEVICE_TYPE(M2_POWERBUS, m2_powerbus_device)
 DECLARE_DEVICE_TYPE(M2_MEMCTL, m2_memctl_device)
 DECLARE_DEVICE_TYPE(M2_VDU, m2_vdu_device)
 DECLARE_DEVICE_TYPE(M2_CTRLPORT, m2_ctrlport_device)
-DECLARE_DEVICE_TYPE(M2_MPEG, m2_mpeg_device)
 DECLARE_DEVICE_TYPE(M2_CDE, m2_cde_device)
 
 #endif // MAME_KONAMI_3DOM2_H

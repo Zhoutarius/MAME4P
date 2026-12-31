@@ -89,6 +89,12 @@ protected:
 
 	virtual void internal_io_map(address_map &map) ATTR_COLD;
 
+	virtual void write_apmcapms(offs_t offset, uint8_t data);
+
+	virtual uint32_t bios_size() const;
+	virtual void map_bios(address_space *memory_space, uint32_t start, uint32_t end);
+	bool bios_write_enabled() const { return BIT(xbcs, 2); }
+
 private:
 	void at_pit8254_out0_changed(int state);
 	void at_pit8254_out1_changed(int state);
@@ -173,7 +179,6 @@ private:
 	uint8_t eisa_irq_read(offs_t offset);
 	void eisa_irq_write(offs_t offset, uint8_t data);
 	uint8_t read_apmcapms(offs_t offset);
-	void write_apmcapms(offs_t offset, uint8_t data);
 	uint8_t reset_control_r(offs_t offset);
 	void reset_control_w(offs_t offset, uint8_t data);
 
@@ -190,8 +195,6 @@ private:
 	uint8_t iort, pirqrc[4], tom, mbirq0, mbirq1, mbdma[2], apicbase;
 	uint8_t dlc, smicntl, ftmr, ctlmtr, cthmtr;
 	uint8_t reset_control;
-
-	void map_bios(address_space *memory_space, uint32_t start, uint32_t end);
 
 	// southbridge
 	required_device<cpu_device> m_maincpu;

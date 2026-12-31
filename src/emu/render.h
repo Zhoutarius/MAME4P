@@ -113,6 +113,25 @@ constexpr u32 PRIMFLAG_TYPE_QUAD = 1 << PRIMFLAG_TYPE_SHIFT;
 constexpr int PRIMFLAG_PACKABLE_SHIFT = 21;
 constexpr u32 PRIMFLAG_PACKABLE = 1 << PRIMFLAG_PACKABLE_SHIFT;
 
+// Optional optical interpretation for artwork quads.  Stock renderers ignore
+// these bits and use the ordinary blend mode as a fallback.
+constexpr int PRIMFLAG_OPTICAL_ROLE_SHIFT = 22;
+constexpr u32 PRIMFLAG_OPTICAL_ROLE_MASK = 7 << PRIMFLAG_OPTICAL_ROLE_SHIFT;
+constexpr u32 PRIMFLAG_OPTICAL_ROLE_NONE = 0;
+constexpr u32 PRIMFLAG_OPTICAL_ROLE_VECTREX_WHITE = 1;
+constexpr u32 PRIMFLAG_OPTICAL_ROLE_VECTREX_COLOR = 2;
+// Surface print. Unlike the two above this item is NOT consumed by the optical path - it is the
+// artwork a viewer sees in ambient light and still draws normally. The tag exists so the renderer
+// can also include it in the shadow the plate casts on the tube face.
+constexpr u32 PRIMFLAG_OPTICAL_ROLE_VECTREX_FRONT = 3;
+// A hole in the plate: the shape the overlay was cut away at, not something printed on it. Where
+// this item is opaque there is no plate at all, so it is subtracted from every mask the others
+// built - the rear white ink, the resin, and the shadow the plate casts on the tube face. It is
+// consumed rather than drawn: what a viewer sees at a hole is whatever the surface print puts
+// there. Without it a cut-out drawn as black ink on the surface print is a plate that blocks room
+// light, and its shadow lands on the tube beside it.
+constexpr u32 PRIMFLAG_OPTICAL_ROLE_VECTREX_HOLE = 4;
+
 //**************************************************************************
 //  MACROS
 //**************************************************************************
@@ -143,6 +162,14 @@ constexpr u32 PRIMFLAG_GET_VECTOR(u32 x)    { return (x & PRIMFLAG_VECTOR_MASK) 
 
 constexpr u32 PRIMFLAG_VECTORBUF(u32 x)     { return x << PRIMFLAG_VECTORBUF_SHIFT; }
 constexpr u32 PRIMFLAG_GET_VECTORBUF(u32 x) { return (x & PRIMFLAG_VECTORBUF_MASK) >> PRIMFLAG_VECTORBUF_SHIFT; }
+
+constexpr u32 PRIMFLAG_OPTICAL_ROLE(u32 x)     { return x << PRIMFLAG_OPTICAL_ROLE_SHIFT; }
+constexpr u32 PRIMFLAG_GET_OPTICAL_ROLE(u32 x) { return (x & PRIMFLAG_OPTICAL_ROLE_MASK) >> PRIMFLAG_OPTICAL_ROLE_SHIFT; }
+
+// Per-vector metadata carried separately from the generic primitive flags.
+constexpr u8 VECTOR_CAP_START                 = 0x01U;
+constexpr u8 VECTOR_CAP_END                   = 0x02U;
+constexpr u8 VECTOR_CAP_POINT_OPTICS_SUPPRESS = 0x04U;
 
 
 //**************************************************************************
@@ -238,6 +265,10 @@ public:
 	render_color        color;              // RGBA values
 	u32                 flags = 0U;         // flags
 	float               width = 0.0F;       // width (for line primitives)
+	float               beam_energy = 0.0F; // normalized (0..1) beam energy for renderer overload/overdrive effects (0 = none; ignored by stock renderers)
+	u8                  cap_flags = 0U;     // VECTOR_CAP_* metadata (ignored by stock renderers)
+	double              t0 = -1.0;          // absolute machine time (s) the beam started drawing this line (< 0 = untimed; lines only)
+	double              t1 = -1.0;          // absolute machine time (s) the beam finished drawing this line
 	render_texinfo      texture;            // texture info (for quad primitives)
 	render_quad_texuv   texcoords;          // texture coordinates (for quad primitives)
 	render_container *  container = nullptr;// the render container we belong to
@@ -245,6 +276,65 @@ public:
 private:
 	// internal state
 	render_primitive *  m_next = nullptr;   // pointer to next element
+};
+
+
+// ======================> render_vector_stats
+
+// render_vector_stats - per-frame statistics a vector-type screen device publishes into its
+// render container (and which propagate onto the primitive list), so a renderer can implement
+// CRT load / afterglow effects without reaching into the device. Stock renderers ignore it.
+struct render_vector_stats
+{
+	static constexpr int EDGE_GLOW_BINS = 16;
+	static constexpr int   OFFSCREEN_DEPTH_BINS = 16;
+	static constexpr int   MONITOR_GLOW_ANGLE_BINS = 32;
+	static constexpr float OFFSCREEN_DEPTH_STEP = 0.05F;
+
+	u32   frame_id = 0U;            // increments every emulated frame the device drew (0 = no vector device)
+	u32   list_generation = 0U;     // increments when the CPU starts a NEW beam list
+	bool  list_stale = false;       // this frame re-showed the previous beam list (no new list started)
+	bool  timed = false;            // per-segment t0/t1 model real cycle-accurate sweep timing (AVG/DVG)
+	// Beam sweep extent of this frame's list, in absolute machine seconds (< 0 = untimed). One
+	// device list is one COMPLETE hardware pass - vg_flush() runs only from vg_flush_list_end() at
+	// VGGO (avgdvg.cpp) - so sweep_t1 - sweep_t0 is that pass's real sweep duration, and it is a
+	// property of the source frame that stays constant across host-rate re-presents. The
+	// beam-time-window presentation model needs it to place its window cursor without a pre-pass.
+	double sweep_t0 = -1.0;
+	double sweep_t1 = -1.0;
+	float total_energy = 0.0F;      // sum of beam_energy x normalized segment length this frame (EHT load)
+	// MVEC playback-tool state. Stock renderers ignore these fields. BGFX uses playback_dt_ms
+	// instead of wall/emulation time so a held frame freezes temporal effects, while a single step
+	// advances them by exactly one refresh. playback_reset changes after a discontinuous seek.
+	bool  playback_active = false;
+	bool  playback_paused = false;
+	// -vector_playback_decay is holding: display time advances (that is the decay) while NOTHING is
+	// drawn. The post-pool routes - glow, halation, no-persist dots, rays - are rebuilt whenever a
+	// source frame advances, so without this they are rebuilt from the empty list and the held image
+	// keeps the phosphor pool but loses every trace of scattered light. Renderers that retain those
+	// buffers between source frames must keep retaining them here.
+	bool  playback_decay_hold = false;
+	float playback_dt_ms = 0.0F;
+	double playback_time_ms = 0.0;
+	u32   playback_reset = 0U;
+	u64   playback_position = 0U;   // zero-based frame currently displayed
+	u64   playback_total = 0U;
+	// Whole-screen monitor glow source: shaped off-screen beam energy this frame, binned by how far
+	// beyond the visible area the segment reaches (bin i covers [i, i+1) x OFFSCREEN_DEPTH_STEP in
+	// screen fractions; the last bin is open-ended). The consumer applies its own minimum-distance
+	// cutoff by summing the bins beyond it - binning instead of a pre-shaped scalar keeps renderer
+	// tunables (the mglow_min_distance slider) out of the device -> renderer interface.
+	float offscreen_energy[OFFSCREEN_DEPTH_BINS] = {};
+	// Peak overload energy around the screen centre, split by polar angle and off-screen depth.
+	// The monitor-glow renderer uses this to require broad four-quadrant coverage instead of
+	// mistaking one projectile or a dense local explosion for the deliberate outer-face scan.
+	float monitor_glow_coverage[MONITOR_GLOW_ANGLE_BINS][OFFSCREEN_DEPTH_BINS] = {};
+	// Off-screen beam energy binned along the four screen borders (0=left, 1=right, 2=top,
+	// 3=bottom; bins run +y along the sides, +x along top/bottom, in normalized screen space).
+	// Source for a localized bezel-edge glow where a beam leaves the visible area - the CRT face
+	// continues behind the bezel, so an off-screen excursion lights the border near its exit point
+	// (distinct from offscreen_energy above, which feeds the whole-screen monitor glow).
+	float edge_energy[4][EDGE_GLOW_BINS] = {};
 };
 
 
@@ -262,6 +352,7 @@ class render_primitive_list
 public:
 	// getters
 	render_primitive *first() const { return m_primlist.first(); }
+	const render_vector_stats &vector_stats() const { return m_vector_stats; }
 
 	// range iterators
 	using auto_iterator = simple_list<render_primitive>::auto_iterator;
@@ -295,6 +386,7 @@ private:
 	// internal state
 	simple_list<render_primitive> m_primlist;               // list of primitives
 	simple_list<reference> m_reflist;                       // list of references
+	render_vector_stats m_vector_stats;                     // vector frame statistics (set by render_target)
 
 	fixed_allocator<render_primitive> m_primitive_allocator;// allocator for primitives
 	fixed_allocator<reference> m_reference_allocator;       // allocator for references
@@ -409,16 +501,19 @@ public:
 	float yoffset() const { return m_user.m_yoffset; }
 	bool is_empty() const { return m_itemlist.empty(); }
 	const user_settings &get_user_settings() const { return m_user; }
+	// vector-game frame statistics (published by a vector screen device; zeroed otherwise)
+	const render_vector_stats &vector_stats() const { return m_vector_stats; }
 
 	// setters
 	void set_overlay(bitmap_argb32 *bitmap);
 	void set_user_settings(const user_settings &settings);
+	void set_vector_stats(const render_vector_stats &stats) { m_vector_stats = stats; }
 
 	// empty the item list
 	void empty() { m_item_allocator.reclaim_all(m_itemlist); }
 
 	// add items to the list
-	void add_line(float x0, float y0, float x1, float y1, float width, rgb_t argb, u32 flags);
+	void add_line(float x0, float y0, float x1, float y1, float width, rgb_t argb, u32 flags, float beam_energy = 0.0f, double t0 = -1.0, double t1 = -1.0, u32 cap_flags = 0);
 	void add_quad(float x0, float y0, float x1, float y1, rgb_t argb, render_texture *texture, u32 flags);
 	void add_char(float x0, float y0, float height, float aspect, rgb_t argb, render_font &font, u16 ch);
 	void add_point(float x0, float y0, float diameter, rgb_t argb, u32 flags) { add_line(x0, y0, x0, y0, diameter, argb, flags); }
@@ -438,7 +533,7 @@ private:
 		friend class simple_list<item>;
 
 	public:
-		item() : m_next(nullptr), m_type(0), m_flags(0), m_internal(0), m_width(0), m_texture(nullptr) { }
+		item() : m_next(nullptr), m_type(0), m_flags(0), m_internal(0), m_width(0), m_beam_energy(0), m_t0(-1.0), m_t1(-1.0), m_cap_flags(0), m_texture(nullptr) { }
 
 		// getters
 		item *next() const { return m_next; }
@@ -448,6 +543,10 @@ private:
 		u32 flags() const { return m_flags; }
 		u32 internal() const { return m_internal; }
 		float width() const { return m_width; }
+		float beam_energy() const { return m_beam_energy; }
+		double t0() const { return m_t0; }
+		double t1() const { return m_t1; }
+		u8 cap_flags() const { return m_cap_flags; }
 		render_texture *texture() const { return m_texture; }
 
 	private:
@@ -459,6 +558,10 @@ private:
 		u32                 m_flags;            // option flags
 		u32                 m_internal;         // internal flags
 		float               m_width;            // width of the line (lines only)
+		float               m_beam_energy;      // normalized (0..1) beam energy for renderer overload effects (lines only; 0 = none)
+		double              m_t0;               // absolute machine time (s) the beam started drawing this line (< 0 = untimed; lines only)
+		double              m_t1;               // absolute machine time (s) the beam finished drawing this line
+		u8                  m_cap_flags;        // vector metadata (see render_primitive::cap_flags)
 		render_texture *    m_texture;          // pointer to the source texture (quads only)
 	};
 
@@ -477,6 +580,7 @@ private:
 	fixed_allocator<item>   m_item_allocator;       // free container items
 	screen_device *         m_screen;               // the screen device
 	user_settings           m_user;                 // user settings
+	render_vector_stats     m_vector_stats;         // vector frame statistics (see render_vector_stats)
 	bitmap_argb32 *         m_overlaybitmap;        // overlay bitmap
 	render_texture *        m_overlaytexture;       // overlay texture
 	std::unique_ptr<palette_client> m_palclient;    // client to the screen palette
@@ -525,6 +629,7 @@ public:
 	void set_view(unsigned viewindex);
 	void set_max_texture_size(int maxwidth, int maxheight);
 	void set_transform_container(bool transform_container) { m_transform_container = transform_container; }
+	void set_vector_overscan_clip(bool vector_overscan_clip) { m_vector_overscan_clip = vector_overscan_clip; }
 	void set_keepaspect(bool keepaspect) { m_keepaspect = keepaspect; }
 	void set_scale_mode(int scale_mode) { m_scale_mode = scale_mode; }
 
@@ -654,7 +759,8 @@ private:
 	s32                     m_clear_extent_count;       // number of clear extents
 	s32                     m_clear_extents[MAX_CLEAR_EXTENTS]; // array of clear extents
 	bool                    m_transform_container;      // determines whether the screen container is transformed by the core renderer,
-														// otherwise the respective render API will handle the transformation (scale, offset)
+												// otherwise the respective render API will handle the transformation (scale, offset)
+	bool                    m_vector_overscan_clip;     // retain vector deflection outside the face for analytic pre-clip scaling
 	bool                    m_external_artwork;         // external artwork was loaded (driver file or override)
 };
 

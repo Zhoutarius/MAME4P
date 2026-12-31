@@ -47,6 +47,8 @@ public:
 
 	static const char *get_appname();
 	static const char *get_appname_lower();
+	static const char *get_release(); // for display only: netplay and files use the build version
+	static const char *get_fork_credits();
 	static const char *get_configname();
 	static const char *get_copyright();
 	static const char *get_copyright_info();

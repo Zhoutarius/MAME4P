@@ -316,6 +316,9 @@ int mame_machine_manager::execute()
 
 TIMER_CALLBACK_MEMBER(mame_machine_manager::autoboot_callback)
 {
+	if (std::exchange(m_autoboot_done, true))
+		return;
+
 	if (*options().autoboot_script())
 	{
 		assert(m_autoboot_script);
@@ -344,6 +347,7 @@ TIMER_CALLBACK_MEMBER(mame_machine_manager::autoboot_callback)
 void mame_machine_manager::reset()
 {
 	// setup autoboot if needed
+	m_autoboot_done = false;
 	m_autoboot_timer->adjust(attotime(options().autoboot_delay(), 0), 0);
 }
 

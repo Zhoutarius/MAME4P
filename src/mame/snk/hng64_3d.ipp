@@ -9,8 +9,9 @@
 hng64_poly_renderer::hng64_poly_renderer(hng64_state& state)
 	: poly_manager<float, hng64_poly_data, 7>(state.machine())
 	, m_state(state)
+	, m_ss(std::clamp(state.machine().options().supersample(), 1, 4))
 {
-	const s32 bufferSize = 512 * 512;
+	const s32 bufferSize = this->bufferSize() * this->bufferSize();
 	m_depthBuffer3d = std::make_unique<float[]>(bufferSize);
 	m_colorBuffer3d = std::make_unique<u16[]>(bufferSize);
 
@@ -69,7 +70,8 @@ void hng64_state::dl_upload_w(u32 data)
 	// Data is:
 	// 00000b50 for the sams64 games
 	// 00000f00 for everything else
-	// TODO: different param for the two sams64 games, less FIFO to process?
+	// bit 10 assumed to enable the camera matrix; bits 4 and 6 are also set only by sams64
+	m_dl_upload = data;
 
 	// This is written after the game uploads 16 packets, each 16 words long
 	// We're assuming it to be a 'send to 3d hardware' trigger.
@@ -275,6 +277,13 @@ void hng64_state::set3dFlags(const u16* packet)
 	m_modelscalez = packet[7];
 }
 
+void hng64_state::reset3dWindow()
+{
+	m_3d_window[0] = m_3d_window[2] = 0;
+	m_3d_window[1] = m_3d_window[3] = 512;
+	m_3d_window_offset[0] = m_3d_window_offset[1] = 0.0f;
+}
+
 // Operation 0012
 // Projection Matrix.
 void hng64_state::setCameraProjectionMatrix(const u16* packet)
@@ -302,10 +311,43 @@ void hng64_state::setCameraProjectionMatrix(const u16* packet)
 
 	// Heisted from GLFrustum - 6 parameters...
 	// Gives the x,y extents for the projection plane at screenZ
-	const float left    = uToF(packet[11]);
-	const float right   = uToF(packet[10]);
-	const float top     = uToF(packet[12]);
-	const float bottom  = uToF(packet[13]);
+	float left    = uToF(packet[11]);
+	float right   = uToF(packet[10]);
+	float top     = uToF(packet[12]);
+	float bottom  = uToF(packet[13]);
+
+	// The extents are also a window on the screen, in pixels from its centre.  Three kinds are used:
+	//  - the whole screen, +/-256 x +/-224
+	//  - the size of the screen but off centre (sams64, 256 to -192), which moves the eye point
+	//  - smaller: the framed monitor on buriki's 'how to play' and the letterboxed shots of fatfurwa's
+	//    intro.  These are drawn at the normal scale and clipped to the window, not stretched over the
+	//    screen, and packet words 1 and 2 move the picture.
+	// [ReBuriki, ReSho64]
+	const int win_right  = s16(packet[10]);
+	const int win_left   = s16(packet[11]);
+	const int win_top    = s16(packet[12]);
+	const int win_bottom = s16(packet[13]);
+	const bool valid = (win_right > win_left) && (win_top > win_bottom);
+	const bool screen_sized = (win_right - win_left == 512) && (win_top - win_bottom == 448);
+	if (valid && !screen_sized)
+	{
+		constexpr float yscale = 512.0f / 448.0f; // the 512 line buffer covers 448 screen lines
+		m_3d_window[0] = std::clamp(256 + win_left, 0, 512);
+		m_3d_window[1] = std::clamp(256 + win_right, 0, 512);
+		m_3d_window[2] = std::clamp(int(std::lround(256.0f - win_top * yscale)), 0, 512);
+		m_3d_window[3] = std::clamp(int(std::lround(256.0f - win_bottom * yscale)), 0, 512);
+		m_3d_window_offset[0] = s16(packet[1]);
+		m_3d_window_offset[1] = -s16(packet[2]) * yscale;
+
+		left   = uToF(u16(-256));
+		right  = uToF(256);
+		top    = uToF(224);
+		bottom = uToF(u16(-224));
+	}
+	else
+	{
+		reset3dWindow();
+	}
 
 	// Mapping to a canonical view volume of the cube from (-1,-1,-1) to (1,1,1)
 	// near maps to z value -1, screenZ (the projection plane) maps to z value 0
@@ -393,6 +435,8 @@ void hng64_state::recoverStandardVerts(polygon& currentPoly, int m, const u16* c
 // Polygon rasterization.
 void hng64_state::recoverPolygonBlock(const u16* packet, int& numPolys)
 {
+	const int ss = m_poly_renderer->supersample();
+
 	//printPacket(packet, 1);
 
 	/*//////////////
@@ -809,13 +853,9 @@ void hng64_state::recoverPolygonBlock(const u16* packet, int& numPolys)
 			// TODO: We can eliminate this step with a matrix stack (maybe necessary?)
 			// Note: fatfurwa's helicopter tracking in scene 3 of its intro shows one of these matrices isn't quite correct
 			setIdentity(m_modelViewMatrix);
-			if (!m_samsho64_3d_hack)
+			// sams64 games bake the camera into their object matrices
+			if (BIT(m_dl_upload, 10))
 			{
-				// The sams64 games transform the geometry in front of a stationary camera.
-				// This is fine in sams64_2, since it never calls the 'camera transformation' function
-				// (thus using the identity matrix for this transform), but sams64 calls the
-				// camera transformation function with rotation values.
-				// It remains to be seen what those might do...
 				matmul4(m_modelViewMatrix, m_modelViewMatrix, m_cameraMatrix);
 			}
 			matmul4(m_modelViewMatrix, m_modelViewMatrix, objectMatrix);
@@ -938,6 +978,14 @@ void hng64_state::recoverPolygonBlock(const u16* packet, int& numPolys)
 						// Flip Y
 						windowCoords[1] = 512.0f - windowCoords[1];
 
+						// Picture offset inside a 3D window
+						windowCoords[0] += m_3d_window_offset[0];
+						windowCoords[1] += m_3d_window_offset[1];
+
+						// Supersampling renders into bigger buffers
+						windowCoords[0] *= ss;
+						windowCoords[1] *= ss;
+
 						// Store the points in a list for later use...
 						currentPoly.vert[m].clipCoords[0] = windowCoords[0];
 						currentPoly.vert[m].clipCoords[1] = windowCoords[1];
@@ -1045,7 +1093,7 @@ bool hng64_state::command3d(const u16* packet)
 	{
 		if (m_polys[i].visible)
 		{
-			m_poly_renderer->drawShaded(&m_polys[i]);
+			m_poly_renderer->drawShaded(&m_polys[i], m_3d_window);
 		}
 	}
 	m_poly_renderer->wait();
@@ -1056,7 +1104,8 @@ void hng64_state::clear3d()
 {
 	// Reset the buffers...
 	//const rectangle& visarea = m_screen->visible_area();
-	for (int i = 0; i < 512*512; i++)
+	const int size = m_poly_renderer->bufferSize();
+	for (int i = 0; i < size * size; i++)
 	{
 		m_poly_renderer->depthBuffer3d()[i] = 100.0f;
 		m_poly_renderer->colorBuffer3d()[i] = 0;
@@ -1066,6 +1115,7 @@ void hng64_state::clear3d()
 
 	// Set some matrices to the identity...
 	setIdentity(m_projectionMatrix);
+	reset3dWindow();
 	setIdentity(m_modelViewMatrix);
 	setIdentity(m_cameraMatrix);
 }
@@ -1078,7 +1128,7 @@ void hng64_state::clear3d()
  * -------+ 7654-3210-+----------------
  *      0 | ---- --xy | x = Reads in Fatal Fury WA, if on then there isn't a 3d refresh (busy flag?).  y = set at POST/service modes, almost likely fb disable
  *      1 | ---- ---- |
- *      2 | ccc- b--- | c = framebuffer color base, 0x311800 in Fatal Fury WA, 0x313800 in Buriki One (or not?)  b = don't clear buffer
+ *      2 | ccc- b--- | c = unknown, 0x311800 in Fatal Fury WA, 0x313800 in Buriki One  b = don't clear buffer
  *      3 | ---- ---- |
 */
 
@@ -1103,9 +1153,7 @@ void hng64_state::fbcontrol_w(offs_t offset, u8 data)
 	   ':maincpu' (800C13D0): fbcontrol_w (002) 18
 
 	   other games use either mix of 0x18 and 0x38.  bit 0x08 must prevent the framebuffer clear tho
-	   according to above table bit 0x20 is color base, but implementation for it is a hack
-	   roadedge ends up leaving 0x20 set after the car selection, which breaks ingame 3D palette if
-	   we use it as a palette base? see hack
+	   bit 0x20 isn't the 3D palette half, roadedge and xrally both set it in game
 
 	   (3d car currently not visible on roadedge select screen due to priority issue, disable sprites to see it)
 
@@ -1316,7 +1364,11 @@ void hng64_state::normalize(float* x)
 
 void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t& extent, const hng64_poly_data& renderData, int threadid)
 {
-	if ((scanline > 511) | (scanline < 0))
+	const int size = bufferSize();
+	// The hardware wraps x at the buffer width, which the rasterizer can hit once at x = 512
+	const int xmask = (m_ss == 1) ? (NATIVE_SIZE - 1) : -1;
+
+	if ((scanline >= size) | (scanline < 0))
 		return;
 
 	// Pull the parameters out of the extent structure
@@ -1333,15 +1385,15 @@ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t& 
 	const float dt = extent.param[6].dpdx;
 
 	// Pointers to the pixel buffers
-	u16* colorBuffer = &m_colorBuffer3d[(scanline * 512)];
-	float* depthBuffer = &m_depthBuffer3d[(scanline * 512)];
+	u16* colorBuffer = &m_colorBuffer3d[(scanline * size)];
+	float* depthBuffer = &m_depthBuffer3d[(scanline * size)];
 
 	const u8 *textureOffset = &m_state.m_texturerom[renderData.texIndex * 1024 * 1024];
 
 	// Step over each pixel in the horizontal span
 	for (int x = extent.startx; x < extent.stopx; x++)
 	{
-		if (z < depthBuffer[x & 511])
+		if (z < depthBuffer[x & xmask])
 		{
 			// Multiply back through by w for everything that was interpolated perspective-correctly
 			const float sCorrect = s / w;
@@ -1402,8 +1454,8 @@ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t& 
 					if (renderData.blend)
 						color |= 0x800;
 
-					colorBuffer[x & 511] = color;
-					depthBuffer[x & 511] = z;
+					colorBuffer[x & xmask] = color;
+					depthBuffer[x & xmask] = z;
 				}
 			}
 		}
@@ -1418,7 +1470,10 @@ void hng64_poly_renderer::render_texture_scanline(s32 scanline, const extent_t& 
 
 void hng64_poly_renderer::render_flat_scanline(s32 scanline, const extent_t& extent, const hng64_poly_data& renderData, int threadid)
 {
-	if ((scanline > 511) | (scanline < 0))
+	const int size = bufferSize();
+	const int xmask = (m_ss == 1) ? (NATIVE_SIZE - 1) : -1;
+
+	if ((scanline >= size) | (scanline < 0))
 		return;
 
 	// Pull the parameters out of the extent structure
@@ -1426,23 +1481,23 @@ void hng64_poly_renderer::render_flat_scanline(s32 scanline, const extent_t& ext
 	const float dz = extent.param[0].dpdx;
 
 	// Pointers to the pixel buffers
-	float* depthBuffer = &m_depthBuffer3d[(scanline * 512)];
-	u16* colorBuffer = &m_colorBuffer3d[(scanline * 512)];
+	float* depthBuffer = &m_depthBuffer3d[(scanline * size)];
+	u16* colorBuffer = &m_colorBuffer3d[(scanline * size)];
 
 	// Step over each pixel in the horizontal span
 	for (int x = extent.startx; x < extent.stopx; x++)
 	{
-		if (z < depthBuffer[x & 511])
+		if (z < depthBuffer[x & xmask])
 		{
-			colorBuffer[x & 511] = renderData.palOffset + renderData.colorIndex;
-			depthBuffer[x & 511] = z;
+			colorBuffer[x & xmask] = renderData.palOffset + renderData.colorIndex;
+			depthBuffer[x & xmask] = z;
 		}
 
 		z += dz;
 	}
 }
 
-void hng64_poly_renderer::drawShaded(polygon *p)
+void hng64_poly_renderer::drawShaded(polygon *p, const s32 (&window)[4])
 {
 	// Polygon information for the rasterizer
 	hng64_poly_data rOptions;
@@ -1461,8 +1516,20 @@ void hng64_poly_renderer::drawShaded(polygon *p)
 	hng64_poly_data& renderData = object_data().next();
 	renderData = rOptions;
 
+	// Without supersampling the hardware's rectangle runs one past the last pixel (see the x wrap in the scanline code)
 	rectangle visibleArea;
-	visibleArea.set(0, 512, 0, 512);
+	if (m_ss == 1)
+		visibleArea.set(0, NATIVE_SIZE, 0, NATIVE_SIZE);
+	else
+		visibleArea.set(0, bufferSize() - 1, 0, bufferSize() - 1);
+
+	// Clip to the 3D window, if there is one
+	if (window[0] > 0 || window[1] < NATIVE_SIZE || window[2] > 0 || window[3] < NATIVE_SIZE)
+	{
+		if (window[0] >= window[1] || window[2] >= window[3])
+			return;
+		visibleArea &= rectangle(window[0] * m_ss, window[1] * m_ss - 1, window[2] * m_ss, window[3] * m_ss - 1);
+	}
 
 	if (p->flatShade)
 	{

@@ -448,6 +448,8 @@ only has an 8-bit data bus and 12-bit address bus.
 
 #include "layout/generic.h"
 
+#include "sscope.lh"
+
 #define LOG_SYSREG (1 << 1)
 #define LOG_COMM   (1 << 2)
 
@@ -488,6 +490,8 @@ public:
 		m_dsw(*this, "DSW"),
 		m_eepromout(*this, "EEPROMOUT"),
 		m_analog(*this, "ANALOG%u", 1U),
+		m_scope_view(*this, "SCOPE"),
+		m_scope_config(*this, "SCOPE_CFG"),
 		m_pcb_digit(*this, "pcbdigit%u", 0U),
 		m_cg_view(*this, "cg_view")
 	{ }
@@ -500,7 +504,10 @@ public:
 	void sscope_voodoo2(machine_config& config) ATTR_COLD;
 
 	void init_hornet() ATTR_COLD;
+	void init_gradius4() ATTR_COLD;
+	void init_nbapbp() ATTR_COLD;
 	void init_sscope() ATTR_COLD;
+	void init_sscope_settings() ATTR_COLD;
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
@@ -543,9 +550,21 @@ protected:
 	required_ioport m_dsw;
 	optional_ioport m_eepromout;
 	optional_ioport_array<5> m_analog;
+	bool m_rifle_invert_y = false;    // Silent Scope: the rifle's pitch potentiometer is inverted
+
+	// Silent Scope: the picture of the scope's screen, drawn as a lens over
+	// the main screen where the rifle aims
+	optional_ioport m_scope_view;
+	optional_ioport m_scope_config;
+	bitmap_rgb32 m_scope_frame;
+	bool m_scope_valid = false;
+	bool scope_shown();
+	void draw_scope(bitmap_rgb32 &dest, const rectangle &clip, const rectangle &visarea);
+
 	output_finder<2> m_pcb_digit;
 	memory_view m_cg_view;
 
+	bool m_3d_switch = false;         // the game switches the 3D picture on by itself
 	bool m_sound_irq_enabled = false;
 	bool m_sndres = false;
 };
@@ -561,9 +580,10 @@ public:
 
 	void terabrst(machine_config &config) ATTR_COLD;
 
+	void init_terabrst() ATTR_COLD;
+
 protected:
 	virtual void machine_start() override ATTR_COLD;
-	virtual void machine_reset() override ATTR_COLD;
 
 private:
 	uint16_t gun_r(offs_t offset);
@@ -580,7 +600,6 @@ private:
 	uint16_t m_gn680_latch = 0;
 	uint16_t m_gn680_ret0 = 0;
 	uint16_t m_gn680_ret1 = 0;
-	uint16_t m_gn680_check = 0;
 	uint16_t m_gn680_reg0e = 0;
 };
 
@@ -624,11 +643,97 @@ private:
 template <uint8_t Which>
 uint32_t hornet_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	m_voodoo[Which]->update(bitmap, cliprect);
+	// Gradius IV and NBA Play By Play switch the 3D picture on when their self-test is over
+	if (m_3d_switch && !m_konppc->output_3d_enabled(Which))
+		bitmap.fill(rgb_t::black(), cliprect);
+	else
+		m_voodoo[Which]->update(bitmap, cliprect);
 
 	m_k037122[Which]->tile_draw(screen, bitmap, cliprect);
 
+	if (scope_shown())
+	{
+		if (Which == 1)
+		{
+			// keep the scope's picture for the lens
+			rectangle const &visarea = screen.visible_area();
+			if ((m_scope_frame.width() != visarea.width()) || (m_scope_frame.height() != visarea.height()))
+				m_scope_frame.allocate(visarea.width(), visarea.height());
+			rectangle const rows = cliprect & visarea;
+			for (s32 y = rows.min_y; y <= rows.max_y; y++)
+				std::copy_n(&bitmap.pix(y, rows.min_x), rows.width(), &m_scope_frame.pix(y - visarea.min_y, rows.min_x - visarea.min_x));
+			if (cliprect.max_y >= visarea.max_y)
+				m_scope_valid = true;
+		}
+		else if (m_scope_valid)
+			draw_scope(bitmap, cliprect, screen.visible_area());
+	}
+	else
+		m_scope_valid = false;
+
 	return 0;
+}
+
+
+/*
+    Silent Scope: the player looks through the rifle's scope, a small
+    screen (the second one). It can be drawn as a round lens over the main
+    screen, centred where the rifle aims, while the View Scope button is
+    held (or always, or never: Scope View setting); MAME's first view then
+    shows the main screen alone.
+*/
+
+bool hornet_state::scope_shown()
+{
+	if (!m_scope_view.found() || !m_scope_config.found())
+		return false;
+	switch (m_scope_config->read() & 3)
+	{
+		case 0: return BIT(m_scope_view->read(), 0);    // while held
+		case 1: return true;                            // always
+		default: return false;
+	}
+}
+
+void hornet_state::draw_scope(bitmap_rgb32 &dest, const rectangle &clip, const rectangle &visarea)
+{
+	// the lens in the scope's picture (768 x 236 visible, an ellipse round
+	// on the scope's 4:3 screen)
+	s32 const sw = m_scope_frame.width(), sh = m_scope_frame.height();
+	float const lens_cx = sw * (385.0f / 768.0f), lens_cy = sh * (117.0f / 236.0f);
+	float const lens_rx = sw * (270.0f / 768.0f), lens_ry = sh * (100.0f / 236.0f);
+
+	// on the main screen: centred on the aim, about half the screen high
+	float const cx = visarea.min_x + ((m_analog[0]->read() & 0x7ff) * (visarea.width() / 2047.0f));
+	float const cy = visarea.min_y + ((m_analog[1]->read() & 0x7ff) * (visarea.height() / 2047.0f));
+	float const radius = visarea.height() * 0.26f;
+
+	s32 const top = std::max<s32>(clip.min_y, s32(cy - radius));
+	s32 const bottom = std::min<s32>(clip.max_y, s32(cy + radius));
+	s32 const left = std::max<s32>(clip.min_x, s32(cx - radius));
+	s32 const right = std::min<s32>(clip.max_x, s32(cx + radius));
+	float const r2 = radius * radius;
+	float const edge2 = (radius - 1.5f) * (radius - 1.5f);
+	for (s32 y = top; y <= bottom; y++)
+	{
+		u32 *const row = &dest.pix(y);
+		float const dy = (y + 0.5f) - cy;
+		for (s32 x = left; x <= right; x++)
+		{
+			float const dx = (x + 0.5f) - cx;
+			float const d2 = dx * dx + dy * dy;
+			if (d2 > r2)
+				continue;
+			if (d2 > edge2)
+			{
+				row[x] = rgb_t::black();    // the rim
+				continue;
+			}
+			s32 const sx = std::clamp<s32>(s32(lens_cx + dx / radius * lens_rx), 0, sw - 1);
+			s32 const sy = std::clamp<s32>(s32(lens_cy + dy / radius * lens_ry), 0, sh - 1);
+			row[x] = m_scope_frame.pix(sy, sx) | 0xff000000;
+		}
+	}
 }
 
 /*****************************************************************************/
@@ -803,16 +908,8 @@ void hornet_state::sysreg_w(offs_t offset, uint8_t data)
 			    0x01 = EXRGB
 			*/
 
-			// TODO: The IRQ1 clear line is causing Silent Scope's screen to not update
-			// at the correct rate. Bits 6 and 7 always seem to be set even if an IRQ
-			// hasn't been called so they don't appear to be responsible for clearing IRQs,
-			// and ends up clearing IRQs out of turn.
-			// The IRQ0 clear bit is also questionable but games run too fast and crash without it.
-			// if (BIT(data, 7))
-			//  m_maincpu->set_input_line(INPUT_LINE_IRQ1, CLEAR_LINE);
-			if (BIT(data, 6))
-				m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-
+			// Bits 6 and 7 are always set, they have nothing to do with the interrupts:
+			// those are acknowledged in the K037122
 			m_konppc->set_cgboard_id((data >> 4) & 3);
 			m_cg_view.select(m_konppc->get_cgboard_id() ? 1 : 0);
 			break;
@@ -859,7 +956,6 @@ uint16_t terabrst_state::gun_r(offs_t offset)
 
 	// TODO: Replace this with proper emulation of a CCD camera
 	// so the GN680's program can handle inputs normally.
-	// TODO: Check if this works when skip post is disabled (currently causes game to boot loop)
 	if (m_gn680_reg0e == 0 && (offset == 0 || offset == 1))
 	{
 		// All values are offset so that the range in-game is
@@ -869,7 +965,8 @@ uint16_t terabrst_state::gun_r(offs_t offset)
 		// so it doesn't have its own index for reading.
 		int16_t const p2y = (int16_t)m_analog[3].read_safe(0) - 220;
 
-		r = m_gn680_check;
+		// as the GN680's program does, echo the bit that the game flips with every request
+		r = BIT(m_gn680_latch, 7) << 15;
 
 		switch (m_gn680_latch & 3)
 		{
@@ -894,8 +991,6 @@ uint16_t terabrst_state::gun_r(offs_t offset)
 				break;
 			case 1:
 				r &= 0xff;
-				if (!machine().side_effects_disabled())
-					m_gn680_check ^= 0x8000; // Must be in sync with the game every read or the update will be rejected
 				break;
 		}
 	}
@@ -1169,7 +1264,7 @@ static INPUT_PORTS_START(terabrst)
 
 	PORT_MODIFY("IN0")
 	PORT_BIT(0x04, IP_ACTIVE_LOW, IPT_BUTTON1) PORT_PLAYER(1) PORT_NAME("P1 Trigger")
-	PORT_BIT(0x02, IP_ACTIVE_LOW, IPT_BUTTON2) PORT_PLAYER(1) PORT_NAME("P1 Bomb")
+	PORT_BIT(0x02, IP_ACTIVE_LOW, IPT_BUTTON2) PORT_PLAYER(1) PORT_NAME("P1 Bomb") PORT_CODE(KEYCODE_LALT) PORT_CODE(MOUSECODE_BUTTON2) PORT_CODE(MOUSECODE_BUTTON3) PORT_CODE(GUNCODE_BUTTON2) // the right mouse button, too
 	PORT_BIT(0x01, IP_ACTIVE_LOW, IPT_BUTTON3) PORT_PLAYER(1) PORT_NAME("P1 Temp Cursor Speedup")
 
 	PORT_MODIFY("IN1")
@@ -1182,18 +1277,18 @@ static INPUT_PORTS_START(terabrst)
 	PORT_DIPSETTING( 0x40, DEF_STR( Off ) )
 	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
 
-	// Ranges picked to allow the cursor to go just off screen because the acceptable range is too wide
+	// 1 is a pixel on the screen, the ranges cover it exactly so that the cursor is where the gun points
 	PORT_START("ANALOG1") // P1 Gun X
-	PORT_BIT( 0x7ff, 280, IPT_LIGHTGUN_X ) PORT_MINMAX(0, 560) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(1)
+	PORT_BIT( 0x7ff, 281, IPT_LIGHTGUN_X ) PORT_MINMAX(25, 537) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(1)
 
 	PORT_START("ANALOG2") // P1 Gun Y
-	PORT_BIT( 0x7ff, 220, IPT_LIGHTGUN_Y ) PORT_MINMAX(0, 440) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(1)
+	PORT_BIT( 0x7ff, 220, IPT_LIGHTGUN_Y ) PORT_MINMAX(28, 412) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(1)
 
 	PORT_START("ANALOG3") // P2 Gun X
-	PORT_BIT( 0x7ff, 280, IPT_LIGHTGUN_X ) PORT_MINMAX(0, 560) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(2)
+	PORT_BIT( 0x7ff, 281, IPT_LIGHTGUN_X ) PORT_MINMAX(25, 537) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(2)
 
 	PORT_START("ANALOG4") // P2 Gun Y
-	PORT_BIT( 0x7ff, 220, IPT_LIGHTGUN_Y ) PORT_MINMAX(0, 440) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(2)
+	PORT_BIT( 0x7ff, 220, IPT_LIGHTGUN_Y ) PORT_MINMAX(28, 412) PORT_SENSITIVITY(35) PORT_KEYDELTA(1) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( sscope )
@@ -1212,11 +1307,24 @@ static INPUT_PORTS_START( sscope )
 	PORT_DIPSETTING( 0x40, DEF_STR( Off ) )
 	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
 
+	// the rifle's potentiometers (yaw and pitch), as a gun on the main screen
 	PORT_START("ANALOG1") // Gun Yaw
-	PORT_BIT( 0x7ff, 0x400, IPT_AD_STICK_X ) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(20) PORT_CENTERDELTA(0)
+	PORT_BIT( 0x7ff, 0x400, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(20)
 
-	PORT_START("ANALOG2") // Gun Pitch
-	PORT_BIT( 0x7ff, 0x3ff, IPT_AD_STICK_Y ) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(20) PORT_CENTERDELTA(0) PORT_INVERT
+	PORT_START("ANALOG2") // Gun Pitch (inverted for the ADC)
+	PORT_BIT( 0x7ff, 0x400, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x000, 0x7ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(20)
+
+	// looking through the scope: its screen as a lens over the main screen
+	PORT_START("SCOPE")
+	// the right mouse button too (MAME's mouse button 2; button 2 defaults to
+	// mouse button 3, the middle one)
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("View Scope") PORT_CODE(KEYCODE_LALT) PORT_CODE(MOUSECODE_BUTTON2) PORT_CODE(MOUSECODE_BUTTON3) PORT_CODE(GUNCODE_BUTTON2)
+
+	PORT_START("SCOPE_CFG")
+	PORT_CONFNAME( 0x03, 0x00, "Scope View" )
+	PORT_CONFSETTING( 0x00, "While View Scope is held" )
+	PORT_CONFSETTING( 0x01, "Always" )
+	PORT_CONFSETTING( 0x02, DEF_STR( Off ) )
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( sscope2 )
@@ -1308,8 +1416,9 @@ INPUT_PORTS_END
 
 /* PowerPC interrupts
 
-    IRQ0:   Vblank CG Board 0
-    IRQ1:   Vblank CG Board 1
+    IRQ0:   Vblank, from the K037122 of CG board 0
+    IRQ1:   Raster interrupt, from the K037122 of CG board 0 (only Silent Scope uses it: every 8 lines it
+            looks at the line counter of CG board 1, which has no interrupt, to catch its vblank)
     IRQ2:   LANC (GQ931(H) board), Teraburst (usage unknown)
     DMA0
     NMI:    SCI
@@ -1336,7 +1445,6 @@ void terabrst_state::machine_start()
 	save_item(NAME(m_gn680_latch));
 	save_item(NAME(m_gn680_ret0));
 	save_item(NAME(m_gn680_ret1));
-	save_item(NAME(m_gn680_check));
 	save_item(NAME(m_gn680_reg0e));
 }
 
@@ -1363,13 +1471,6 @@ void hornet_state::machine_reset()
 	m_sound_irq_enabled = false;
 }
 
-void terabrst_state::machine_reset()
-{
-	hornet_state::machine_reset();
-
-	m_gn680_check = 0x8000;
-}
-
 void sscope2_state::machine_reset()
 {
 	hornet_state::machine_reset();
@@ -1381,7 +1482,9 @@ double hornet_state::adc12138_input_callback(uint8_t input)
 {
 	if (input < m_analog.size())
 	{
-		int const value = m_analog[input].read_safe(0);
+		int value = m_analog[input].read_safe(0);
+		if (m_rifle_invert_y && (input == 1))
+			value = 0x7ff - value; // the rifle's pitch potentiometer: up is high
 		return (double)(value) / 2047.0;
 	}
 
@@ -1407,6 +1510,8 @@ void hornet_state::hornet(machine_config &config)
 	ADSP21062(config, m_dsp[0], 36_MHz_XTAL);
 	m_dsp[0]->set_boot_mode(adsp21062_device::BOOT_MODE_EPROM);
 	m_dsp[0]->set_addrmap(AS_DATA, &hornet_state::sharc_map<0>);
+	m_dsp[0]->enable_recompiler();
+	m_dsp[0]->set_dma_at_start(true); // Silent Scope's DSP programs crash without it
 
 	config.set_maximum_quantum(attotime::from_hz(6000));
 
@@ -1420,29 +1525,33 @@ void hornet_state::hornet(machine_config &config)
 	m_voodoo[0]->set_tmumem(4,0);
 	m_voodoo[0]->set_status_cycles(1000); // optimization to consume extra cycles when polling status
 	m_voodoo[0]->set_screen("screen");
+	m_voodoo[0]->set_dot_clock(64_MHz_XTAL / 4);
 	m_voodoo[0]->set_cpu(m_dsp[0]);
-	m_voodoo[0]->vblank_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ0);
+	m_voodoo[0]->vblank_callback().set(m_k037122[0], FUNC(k037122_device::vsync_w));
 	m_voodoo[0]->stall_callback().set(m_dsp[0], FUNC(adsp21062_device::write_stall));
 
 	K033906(config, m_k033906[0], m_voodoo[0]);
 
 	// video hardware
 	screen_device &screen(SCREEN(config, "screen", SCREEN_TYPE_RASTER));
-	// default 24KHz parameter in both 037122 and voodoo, input clock correct? (58~Hz Vsync, 50MHz/3 or 64MHz/4?)
-	screen.set_raw(64_MHz_XTAL / 4, 644, 41, 41 + 512, 428, 27, 27 + 384);
+	// default 24KHz parameters in both 037122 and voodoo, 58.05 Hz (confirmed with a recording of Gradius IV's opening, 2075 pictures long)
+	screen.set_raw(64_MHz_XTAL / 4, 644, 42, 42 + 512, 428, 27, 27 + 384);
 	screen.set_screen_update(FUNC(hornet_state::screen_update<0>));
 
 	K037122(config, m_k037122[0]);
 	m_k037122[0]->set_screen("screen");
+	m_k037122[0]->vblank_irq_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ0);
+	m_k037122[0]->raster_irq_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ1);
 
 	K056800(config, m_k056800, 16.9344_MHz_XTAL);
 	m_k056800->int_callback().set_inputline(m_audiocpu, M68K_IRQ_2);
 
 	SPEAKER(config, "speaker", 2).front();
 
-	RF5C400(config, "rfsnd", 16.9344_MHz_XTAL) // value from Guru readme, gives 44100 Hz sample rate
-		.add_route(0, "speaker", 1.0, 0)
-		.add_route(1, "speaker", 1.0, 1);
+	rf5c400_device &rfsnd(RF5C400(config, "rfsnd", 16.9344_MHz_XTAL)); // value from Guru readme, gives 44100 Hz sample rate
+	rfsnd.set_detailed(true);
+	rfsnd.add_route(0, "speaker", 2.0, 0);
+	rfsnd.add_route(1, "speaker", 2.0, 1);
 
 	M48T58(config, "m48t58");
 
@@ -1465,9 +1574,9 @@ void hornet_state::hornet_x76(machine_config &config)
 {
 	hornet(config);
 
-	m_dsp[0]->enable_recompiler();
-
 	X76F041(config, m_x76f041);
+
+	m_3d_switch = true;
 }
 
 void hornet_state::hornet_lan(machine_config &config)
@@ -1475,8 +1584,6 @@ void hornet_state::hornet_lan(machine_config &config)
 	hornet(config);
 
 	m_maincpu->set_addrmap(AS_PROGRAM, &hornet_state::hornet_lan_map);
-
-	m_dsp[0]->enable_recompiler();
 
 	KONAMI_GN676A_LAN(config, m_gn676_lan);
 }
@@ -1498,11 +1605,13 @@ void terabrst_state::terabrst(machine_config &config) // TODO: add K056800 from 
 
 	m_maincpu->set_addrmap(AS_PROGRAM, &terabrst_state::terabrst_map);
 
-	m_dsp[0]->enable_recompiler();
-
 	M68000(config, m_gn680, 32_MHz_XTAL / 2); // 16MHz
 	m_gn680->set_addrmap(AS_PROGRAM, &terabrst_state::gn680_memmap);
 }
+
+// The program rounds the matrix of every object to 16 bits. The covers of the air ducts in Silent Scope 2's laboratory
+// lie in the ceiling, and depending on the rounding they are up to 14 depth steps in front of it or behind it.
+static constexpr int DECAL_TOLERANCE = 16;
 
 void hornet_state::sscope(machine_config &config)
 {
@@ -1513,6 +1622,8 @@ void hornet_state::sscope(machine_config &config)
 	ADSP21062(config, m_dsp[1], 36_MHz_XTAL);
 	m_dsp[1]->set_boot_mode(adsp21062_device::BOOT_MODE_EPROM);
 	m_dsp[1]->set_addrmap(AS_DATA, &hornet_state::sharc_map<1>);
+	m_dsp[1]->enable_recompiler();
+	m_dsp[1]->set_dma_at_start(true);
 
 	m_k037122[0]->set_screen("lscreen");
 
@@ -1520,14 +1631,16 @@ void hornet_state::sscope(machine_config &config)
 	m_k037122[1]->set_screen("rscreen");
 
 	m_voodoo[0]->set_screen("lscreen");
+	m_voodoo[0]->set_decal_tolerance(DECAL_TOLERANCE);
 
 	VOODOO_1(config, m_voodoo[1], 50_MHz_XTAL);
 	m_voodoo[1]->set_fbmem(2);
 	m_voodoo[1]->set_tmumem(4, 0);
 	m_voodoo[1]->set_status_cycles(1000); // optimization to consume extra cycles when polling status
 	m_voodoo[1]->set_screen("rscreen");
+	m_voodoo[1]->set_dot_clock(64_MHz_XTAL / 4);
+	m_voodoo[1]->set_decal_tolerance(DECAL_TOLERANCE);
 	m_voodoo[1]->set_cpu(m_dsp[1]);
-	m_voodoo[1]->vblank_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ1);
 	m_voodoo[1]->stall_callback().set(m_dsp[1], FUNC(adsp21062_device::write_stall));
 
 	K033906(config, m_k033906[1], m_voodoo[1]);
@@ -1536,14 +1649,15 @@ void hornet_state::sscope(machine_config &config)
 	config.device_remove("screen");
 
 	screen_device &lscreen(SCREEN(config, "lscreen", SCREEN_TYPE_RASTER));
-	// default 24KHz parameter in both 037122 and voodoo, input clock correct? (58~Hz Vsync, 50MHz/3 or 64MHz/4?)
-	lscreen.set_raw(64_MHz_XTAL / 4, 644, 41, 41 + 512, 428, 27, 27 + 384);
+	// default 24KHz parameters in both 037122 and voodoo, 58.05 Hz
+	lscreen.set_raw(64_MHz_XTAL / 4, 644, 42, 42 + 512, 428, 27, 27 + 384);
 	lscreen.set_screen_update(FUNC(hornet_state::screen_update<0>));
 
 	screen_device &rscreen(SCREEN(config, "rscreen", SCREEN_TYPE_RASTER)); // for scope
-	// scope screen is 15khz, verified default parameter in both 037122 and voodoo, input clock correct? (60~Hz Vsync, 50MHz/3 or 64MHz/4?)
+	// scope screen is 15khz, verified default parameter in both 037122 and voodoo, 60.05 Hz
 	rscreen.set_raw(64_MHz_XTAL / 4, 1017, 106, 106 + 768, 262, 17, 17 + 236);
 	rscreen.set_screen_update(FUNC(hornet_state::screen_update<1>));
+	rscreen.set_video_attributes(VIDEO_ALWAYS_UPDATE); // hidden in the first view, it feeds the scope lens
 
 	// Comes from the GQ830-PWB(J) board
 	ADC12138(config, m_adc12138_sscope);
@@ -1565,8 +1679,10 @@ void hornet_state::sscope_voodoo2(machine_config& config)
 	m_voodoo[0]->set_tmumem(4,0);
 	m_voodoo[0]->set_status_cycles(1000); // optimization to consume extra cycles when polling status
 	m_voodoo[0]->set_screen("lscreen");
+	m_voodoo[0]->set_dot_clock(64_MHz_XTAL / 4);
+	m_voodoo[0]->set_decal_tolerance(DECAL_TOLERANCE);
 	m_voodoo[0]->set_cpu(m_dsp[0]);
-	m_voodoo[0]->vblank_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ0);
+	m_voodoo[0]->vblank_callback().set(m_k037122[0], FUNC(k037122_device::vsync_w));
 	m_voodoo[0]->stall_callback().set(m_dsp[0], FUNC(adsp21062_device::write_stall));
 
 	VOODOO_2(config.replace(), m_voodoo[1], voodoo_2_device::NOMINAL_CLOCK);
@@ -1574,8 +1690,9 @@ void hornet_state::sscope_voodoo2(machine_config& config)
 	m_voodoo[1]->set_tmumem(4,0);
 	m_voodoo[1]->set_status_cycles(1000); // optimization to consume extra cycles when polling status
 	m_voodoo[1]->set_screen("rscreen");
+	m_voodoo[1]->set_dot_clock(64_MHz_XTAL / 4);
+	m_voodoo[1]->set_decal_tolerance(DECAL_TOLERANCE);
 	m_voodoo[1]->set_cpu(m_dsp[1]);
-	m_voodoo[1]->vblank_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ1);
 	m_voodoo[1]->stall_callback().set(m_dsp[1], FUNC(adsp21062_device::write_stall));
 
 	m_k033906[0]->set_pciid(0x0002121a); // PCI Vendor ID (0x121a = 3dfx), Device ID (0x0002 = Voodoo 2)
@@ -1588,6 +1705,9 @@ void sscope2_state::sscope2(machine_config &config)
 
 	m_maincpu->set_addrmap(AS_PROGRAM, &sscope2_state::sscope2_map);
 
+	m_voodoo[0]->set_texture_pieces(true);
+	m_voodoo[1]->set_texture_pieces(true);
+
 	DS2401(config, m_lan_ds2401);
 	EEPROM_93C46_16BIT(config, m_lan_eeprom);
 }
@@ -1597,6 +1717,9 @@ void sscope2_state::sscope2_voodoo1(machine_config& config)
 	sscope(config);
 
 	m_maincpu->set_addrmap(AS_PROGRAM, &sscope2_state::sscope2_map);
+
+	m_voodoo[0]->set_texture_pieces(true);
+	m_voodoo[1]->set_texture_pieces(true);
 
 	DS2401(config, m_lan_ds2401);
 	EEPROM_93C46_16BIT(config, m_lan_eeprom);
@@ -1622,20 +1745,125 @@ void hornet_state::init_hornet()
 	//m_dsp[0]->enable_recompiler();
 }
 
+/*
+    The timekeeper dumps of some sets only have the game's name in them, and
+    the games stop at their first start until somebody goes through a setup
+    with the test switch.  This fills in what they write themselves when all
+    of its values are left alone.
+*/
+
+void hornet_state::init_gradius4()
+{
+	init_hornet();
+
+	static constexpr uint8_t SETTINGS[] = {
+			0x1e, 0xbd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+			0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0xdf, 0xd4, 0x46, 0xb5, 0xb1, 0x86, 0x00, 0x00, 0xaf, 0xc8, 0x52, 0xb5, 0xb1, 0x81,
+			0x00, 0x00, 0x9c, 0x40, 0x4e, 0xb6, 0x31, 0x84, 0x00, 0x00, 0x88, 0xb8, 0x36, 0xb8, 0xb1, 0x85,
+			0x00, 0x00, 0x75, 0x30, 0x36, 0xb3, 0x31, 0x82, 0x00, 0x00, 0x61, 0xa8, 0x2a, 0xb4, 0x71, 0x82,
+			0x00, 0x00, 0x4e, 0x20, 0x8a, 0xb5, 0xf1, 0x8b, 0x00, 0x00, 0x3a, 0x98, 0x76, 0xb2, 0xb1, 0x85,
+			0x00, 0x00, 0x27, 0x10, 0x5e, 0xb5, 0xf1, 0x81, 0x00, 0x00, 0x13, 0x88, 0x5e, 0xb5, 0xb1, 0x84 };
+	uint8_t *const nvram = memregion("m48t58")->base();
+	std::copy(std::begin(SETTINGS), std::end(SETTINGS), &nvram[0x010]);
+	nvram[0x640] = 0xb4;
+	nvram[0x643] = 0x05;
+}
+
+void hornet_state::init_nbapbp()
+{
+	init_hornet();
+
+	// the version as in the security EEPROM, settings, and the sum of all settings
+	static constexpr uint8_t SETTINGS[] = {
+			0x55, 0x41, 0x42, 0x00, 0x02, 0xce,
+			0x00, 0x14, 0x00, 0x03, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00 };
+	uint8_t *const nvram = memregion("m48t58")->base();
+	std::copy(std::begin(SETTINGS), std::end(SETTINGS), &nvram[0x00a]);
+	nvram[0x03f] = 0x21;
+}
+
 void hornet_state::init_sscope()
 {
+	m_rifle_invert_y = true;
+
 	m_cgboard_bank[0]->configure_entries(0, 2, memregion("cgboard_0")->base(), 0x800000);
 	m_cgboard_bank[1]->configure_entries(0, 2, memregion("cgboard_0")->base(), 0x800000);
 
 	m_maincpu->ppc4xx_spu_set_tx_handler(write8smo_delegate(*this, FUNC(hornet_state::jamma_jvs_w)));
 }
 
+void hornet_state::init_sscope_settings()
+{
+	init_sscope();
+
+	// volume, coins, and the rifle's range: the whole range of the potentiometers covers the screen
+	static constexpr uint8_t SETTINGS[] = {
+			0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+			0x0f, 0x10, 0x11, 0x00, 0x51, 0x4b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xca, 0x01, 0x35,
+			0xf0, 0x82, 0x07, 0xff, 0x0f, 0x7e, 0x07, 0xff, 0xfb, 0xf4, 0x04, 0x0b, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x29, 0x80, 0x00, 0x00, 0x74, 0x09, 0x44, 0x00, 0x00, 0x02, 0x10, 0x00, 0xfe, 0x83, 0x01, 0x7c,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x01, 0x12, 0x00, 0x00, 0x29, 0x05, 0x06, 0x04, 0x19, 0x0c, 0x1a, 0x00 };
+	uint8_t *const nvram = memregion("m48t58")->base();
+	std::copy(std::begin(SETTINGS), std::end(SETTINGS), &nvram[0x0c0]);
+
+	// checksums of two more blocks
+	nvram[0x288] = 0xff;
+	nvram[0x289] = 0x75;
+	nvram[0x28b] = 0x8a;
+	nvram[0x2c8] = 0xff;
+	nvram[0x2c9] = 0xff;
+
+	// a second copy of everything
+	std::copy_n(&nvram[0x0c0], 0x210, &nvram[0x690]);
+	std::copy_n(&nvram[0x000], 0x010, &nvram[0x1f40]);
+}
+
+void terabrst_state::init_terabrst()
+{
+	init_hornet();
+
+	static constexpr uint8_t SETTINGS[] = {
+			0x00, 0x32, 0xff, 0xcd, 0x00, 0x01, 0x01, 0x01, 0x03, 0x02, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00,
+			0x00, 0x14, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	static constexpr uint8_t SCORES[] = {
+			0x00, 0x7a, 0xff, 0x85, 0x49, 0x45, 0x4d, 0x00, 0x00, 0x00, 0x27, 0x10, 0x4b, 0x4f, 0x42, 0x00,
+			0x00, 0x00, 0x23, 0x28, 0x59, 0x4f, 0x53, 0x00, 0x00, 0x00, 0x1f, 0x40, 0x58, 0x45, 0x4e, 0x00,
+			0x00, 0x00, 0x1b, 0x58, 0x4d, 0x41, 0x55, 0x00, 0x00, 0x00, 0x17, 0x70, 0x4d, 0x41, 0x4f, 0x00,
+			0x00, 0x00, 0x13, 0x88, 0x59, 0x2e, 0x53, 0x00, 0x00, 0x00, 0x0f, 0xa0, 0x4d, 0x41, 0x45, 0x00,
+			0x00, 0x00, 0x0b, 0xb8, 0x4b, 0x45, 0x4e, 0x00, 0x00, 0x00, 0x07, 0xd0, 0x53, 0x49, 0x4e, 0x00,
+			0x00, 0x00, 0x03, 0xe8 };
+	uint8_t *const nvram = memregion("m48t58")->base();
+	std::copy(std::begin(SETTINGS), std::end(SETTINGS), &nvram[0x020]);
+	std::copy(std::begin(SCORES), std::end(SCORES), &nvram[0x100]);
+	static constexpr uint8_t BOOKKEEPING[] = {
+			0x00, 0x38, 0xff, 0xc7, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1a, 0x0c, 0x18, 0x05,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0xff };
+	std::copy(std::begin(BOOKKEEPING), std::end(BOOKKEEPING), &nvram[0x400]);
+	std::fill_n(&nvram[0xc00], 0x1b8, 0);
+}
+
 void sscope2_state::init_sscope2() //fixme: eventually set sscope2 to load gfx roms from the comm board
 {
+	m_rifle_invert_y = true;
+
 	m_cgboard_bank[0]->configure_entries(0, 2, memregion("cgboard_0")->base(), 0x800000);
 	m_cgboard_bank[1]->configure_entries(0, 2, memregion("cgboard_0")->base(), 0x800000);
 
 	m_maincpu->ppc4xx_spu_set_tx_handler(write8smo_delegate(*this, FUNC(sscope2_state::jamma_jvs_w)));
+
+	// The timekeeper dumps come from a cabinet, with its adjustment of the rifle.  With this one, the whole
+	// range of the potentiometers covers the screen, so that the rifle aims where the pointer is.
+	static constexpr uint8_t RIFLE[] = { 0xf0, 0x82, 0x07, 0xff, 0x0f, 0x7e, 0x07, 0xff, 'A', 'N', 'L', 'G', 0xfa, 0xd2, 0x05, 0x2d };
+	uint8_t *const nvram = memregion("m48t58")->base();
+	for (offs_t const address : { 0x0b0, 0x720 })
+	{
+		if (std::equal(&nvram[address + 8], &nvram[address + 12], &RIFLE[8]))
+			std::copy(std::begin(RIFLE), std::end(RIFLE), &nvram[address]);
+	}
 }
 
 /*****************************************************************************/
@@ -3664,14 +3892,14 @@ ROM_END
 
 /*************************************************************************/
 
-GAME(  1998, gradius4,   0,        hornet_x76, gradius4, hornet_state, init_hornet, ROT0, "Konami", "Gradius IV: Fukkatsu (ver JAC)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
+GAME(  1998, gradius4,   0,        hornet_x76, gradius4, hornet_state, init_gradius4, ROT0, "Konami", "Gradius IV: Fukkatsu (ver JAC)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, gradius4u,  gradius4, hornet_x76, gradius4, hornet_state, init_hornet, ROT0, "Konami", "Gradius IV (ver UAC)",           MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, gradius4a,  gradius4, hornet_x76, gradius4, hornet_state, init_hornet, ROT0, "Konami", "Gradius IV (ver AAC)",           MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, gradius4ja, gradius4, hornet_x76, gradius4, hornet_state, init_hornet, ROT0, "Konami", "Gradius IV: Fukkatsu (ver JAA)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, gradius4ua, gradius4, hornet_x76, gradius4, hornet_state, init_hornet, ROT0, "Konami", "Gradius IV (ver UAA)",           MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, gradius4aa, gradius4, hornet_x76, gradius4, hornet_state, init_hornet, ROT0, "Konami", "Gradius IV (ver AAA)",           MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 
-GAME(  1998, nbapbp,   0,      nbapbp, nbapbp, hornet_state, init_hornet, ROT0, "Konami", "NBA Play By Play (ver UAB)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
+GAME(  1998, nbapbp,   0,      nbapbp, nbapbp, hornet_state, init_nbapbp, ROT0, "Konami", "NBA Play By Play (ver UAB)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, nbapbpa,  nbapbp, nbapbp, nbapbp, hornet_state, init_hornet, ROT0, "Konami", "NBA Play By Play (ver AAB)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, nbapbpj,  nbapbp, nbapbp, nbapbp, hornet_state, init_hornet, ROT0, "Konami", "NBA Play By Play (ver JAB)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, nbapbpua, nbapbp, nbapbp, nbapbp, hornet_state, init_hornet, ROT0, "Konami", "NBA Play By Play (ver UAA)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
@@ -3680,7 +3908,7 @@ GAME(  1998, nbapbpja, nbapbp, nbapbp, nbapbp, hornet_state, init_hornet, ROT0, 
 GAME(  1998, nbaatw,   nbapbp, nbapbp, nbapbp, hornet_state, init_hornet, ROT0, "Konami", "NBA All The Way (ver EAB)",  MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, nbaatwa,  nbapbp, nbapbp, nbapbp, hornet_state, init_hornet, ROT0, "Konami", "NBA All The Way (ver EAA)",  MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 
-GAME(  1998, terabrst,   0,        terabrst,   terabrst, terabrst_state, init_hornet, ROT0, "Konami", "Teraburst (1998/07/17 ver UEL)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
+GAME(  1998, terabrst,   0,        terabrst,   terabrst, terabrst_state, init_terabrst, ROT0, "Konami", "Teraburst (1998/07/17 ver UEL)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, terabrstj,  terabrst, terabrst,   terabrst, terabrst_state, init_hornet, ROT0, "Konami", "Teraburst (1998/07/17 ver JEL)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 GAME(  1998, terabrsta,  terabrst, terabrst,   terabrst, terabrst_state, init_hornet, ROT0, "Konami", "Teraburst (1998/07/17 ver HEL)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 // A revision set won't boot due to issues with the cgboard/konppc.
@@ -3715,50 +3943,50 @@ GAME(  1998, thrilldgkee, thrilld,  hornet_lan, thrilld_gk, hornet_state, init_h
 GAME(  1998, thrilldgkk,  thrilld,  hornet_lan, thrilld_gp, hornet_state, init_hornet, ROT0, "Konami", "Thrill Drive (ver GK713K*B)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
 
 // Revisions C and D removed Japanese region support but introduced Voodoo 2 support.
-GAMEL( 1999, sscope,   0,      sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAD, Ver 1.33)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopee,  sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAD, Ver 1.33)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopea,  sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAD, Ver 1.33)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeuc, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAC, Ver 1.30)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeec, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAC, Ver 1.30)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeac, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAC, Ver 1.30)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeub, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeeb, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeab, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopejb, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver JAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeua, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeea, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeaa, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeja, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver JAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
+GAMEL( 1999, sscope,   0,      sscope, sscope, hornet_state, init_sscope_settings, ROT0, "Konami", "Silent Scope (ver UAD, Ver 1.33)", MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopee,  sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAD, Ver 1.33)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopea,  sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAD, Ver 1.33)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeuc, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAC, Ver 1.30)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeec, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAC, Ver 1.30)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeac, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAC, Ver 1.30)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeub, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeeb, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeab, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopejb, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver JAB, Ver 1.20)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeua, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeea, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeaa, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeja, sscope, sscope, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver JAA, Ver 1.00)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
 // This version of Silent Scope runs on GQ871 video boards (Voodoo 2 instead of Voodoo 1). Only revisions C and D of the available program ROMs have support for Voodoo 2.
-GAMEL( 1999, sscopevd2,   sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAD, Ver 1.33, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeevd2,  sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAD, Ver 1.33, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeavd2,  sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAD, Ver 1.33, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeucvd2, sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAC, Ver 1.30, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeecvd2, sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAC, Ver 1.30, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
-GAMEL( 1999, sscopeacvd2, sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAC, Ver 1.30, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_dualhsxs )
+GAMEL( 1999, sscopevd2,   sscope, sscope_voodoo2, sscope, hornet_state, init_sscope_settings, ROT0, "Konami", "Silent Scope (ver UAD, Ver 1.33, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeevd2,  sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAD, Ver 1.33, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeavd2,  sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAD, Ver 1.33, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeucvd2, sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver UAC, Ver 1.30, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeecvd2, sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver EAC, Ver 1.30, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
+GAMEL( 1999, sscopeacvd2, sscope, sscope_voodoo2, sscope, hornet_state, init_sscope, ROT0, "Konami", "Silent Scope (ver AAC, Ver 1.30, GQ871 Voodoo 2 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE, layout_sscope )
 
-GAMEL( 2000, sscope2,   0,       sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAD, Ver 1.03)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2e,  sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAD, Ver 1.03)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2j,  sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAD, Ver 1.03)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2a,  sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAD, Ver 1.03)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2uc, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAC, Ver 1.02)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ec, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAC, Ver 1.02)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2jc, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAC, Ver 1.02)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ac, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAC, Ver 1.02)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ub, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAB, Ver 1.01)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2eb, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAB, Ver 1.01)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2jb, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAB, Ver 1.01)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ab, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAB, Ver 1.01)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
+GAMEL( 2000, sscope2,   0,       sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAD, Ver 1.03)",  MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2e,  sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAD, Ver 1.03)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2j,  sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAD, Ver 1.03)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2a,  sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAD, Ver 1.03)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2uc, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAC, Ver 1.02)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ec, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAC, Ver 1.02)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2jc, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAC, Ver 1.02)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ac, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAC, Ver 1.02)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ub, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAB, Ver 1.01)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2eb, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAB, Ver 1.01)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2jb, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAB, Ver 1.01)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ab, sscope2, sscope2, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAB, Ver 1.01)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
 // These versions of Silent Scope 2 run on GN715 video boards (Voodoo 1 instead of Voodoo 2)
-GAMEL( 2000, sscope2vd1,   sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAD, Ver 1.03, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2evd1,  sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAD, Ver 1.03, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2jvd1,  sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAD, Ver 1.03, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2avd1,  sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAD, Ver 1.03, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ucvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAC, Ver 1.02, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ecvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAC, Ver 1.02, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2jcvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAC, Ver 1.02, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2acvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAC, Ver 1.02, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ubvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAB, Ver 1.01, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2ebvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAB, Ver 1.01, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2jbvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAB, Ver 1.01, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
-GAMEL( 2000, sscope2abvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAB, Ver 1.01, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_dualhsxs )
+GAMEL( 2000, sscope2vd1,   sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAD, Ver 1.03, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2evd1,  sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAD, Ver 1.03, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2jvd1,  sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAD, Ver 1.03, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2avd1,  sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAD, Ver 1.03, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ucvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAC, Ver 1.02, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ecvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAC, Ver 1.02, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2jcvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAC, Ver 1.02, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2acvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAC, Ver 1.02, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ubvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Dark Silhouette (ver UAB, Ver 1.01, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2ebvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Fatal Judgement (ver EAB, Ver 1.01, GN715 Voodoo 1 video board)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2jbvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver JAB, Ver 1.01, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )
+GAMEL( 2000, sscope2abvd1, sscope2, sscope2_voodoo1, sscope2, sscope2_state, init_sscope2, ROT0, "Konami", "Silent Scope 2 : Innocent Sweeper (ver AAB, Ver 1.01, GN715 Voodoo 1 video board)", MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING | MACHINE_SUPPORTS_SAVE | MACHINE_NODEVICE_LAN, layout_sscope )

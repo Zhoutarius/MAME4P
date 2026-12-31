@@ -55,9 +55,11 @@ public:
 	void render_poly_solid_fixedz(int32_t scanline, const extent_t& extent, const mz_poly_extra_data& object, int threadid);
 
 	void zeus_draw_quad(int long_fmt, const uint32_t *databuffer, uint32_t texdata, bool logit);
-	void zeus_draw_debug_quad(const rectangle& rect, const vertex_t* vert);
+	void zeus_draw_solid_quad(const rectangle& rect, const vertex_t* vert);
 
 private:
+	float corner_brightness(uint32_t normal) const;
+
 	midzeus_state& m_state;
 };
 
@@ -102,13 +104,15 @@ protected:
 	void zeus_w(offs_t offset, uint32_t data);
 
 	uint32_t screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
-	INTERRUPT_GEN_MEMBER(display_irq);
-	TIMER_CALLBACK_MEMBER(display_irq_off);
+	attotime time_until_vsync() const;
+	void vsync_changed(int state);
+	virtual void rearm_vsync();
+	TIMER_CALLBACK_MEMBER(vsync_start);
 
 	void zeus_map(address_map &map) ATTR_COLD;
 	void midzeus(machine_config &config);
 
-	emu_timer *     m_display_irq_off_timer = nullptr;
+	emu_timer *     m_vsync_start_timer = nullptr;
 	uint32_t        m_disk_asic_jr[0x10]{};
 
 	uint8_t         m_cmos_protected = 0;
@@ -134,6 +138,8 @@ private:
 	void zeus_register_update(offs_t offset);
 	int zeus_fifo_process(const uint32_t *data, int numwords);
 	void zeus_draw_model(uint32_t texdata, bool logit);
+	void load_light_table(uint32_t length_and_base);
+	void video_postload();
 
 	void log_fifo_command(const uint32_t *data, int numwords, const char *suffix);
 	void log_waveram(uint32_t length_and_base);
@@ -155,6 +161,8 @@ private:
 	int16_t     m_zeus_matrix[3][3]{};
 	int32_t     m_zeus_point[3]{};
 	int16_t     m_zeus_light[3]{};
+	uint8_t     m_zeus_light_shift = 0;
+	uint8_t     m_zeus_light_table[0x80]{};
 	void *      m_zeus_renderbase = 0;
 	uint32_t    m_zeus_palbase = 0;
 	uint32_t    m_zeus_unkbase = 0;

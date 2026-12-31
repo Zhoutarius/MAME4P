@@ -238,6 +238,7 @@ Thrill Drive 713A13  -       713A14  -
 #include "machine/k033906.h"
 #include "machine/timekpr.h"
 #include "machine/x76f041.h"
+#include "sound/flt_biquad.h"
 #include "sound/k056800.h"
 #include "sound/rf5c400.h"
 #include "video/voodoo.h"
@@ -245,6 +246,8 @@ Thrill Drive 713A13  -       713A14  -
 #include "emupal.h"
 #include "screen.h"
 #include "speaker.h"
+
+#include <algorithm>
 
 namespace {
 
@@ -258,6 +261,7 @@ public:
 		m_audiocpu(*this, "audiocpu"),
 		m_dsp(*this, "dsp%u", 1U),
 		m_k056800(*this, "k056800"),
+		m_rfsnd(*this, "rfsnd"),
 		m_k001604(*this, "k001604_%u", 1U),
 		m_konppc(*this, "konppc"),
 		m_adc12138(*this, "adc12138"),
@@ -266,17 +270,26 @@ public:
 		m_sharc_dataram(*this, "sharc%u_dataram", 0U),
 		m_jvs_host(*this, "jvs_host"),
 		m_gn676_lan(*this, "gn676_lan"),
+		m_m48t58(*this, "m48t58"),
 		m_cgboard_bank(*this, "cgboard_%u_bank", 0U),
 		m_in(*this, "IN%u", 0U),
 		m_dsw(*this, "DSW"),
 		m_analog(*this, "ANALOG%u", 1U),
+		m_lever(*this, "LEVER"),
 		m_pcb_digit(*this, "pcbdigit%u", 0U),
 		m_wheel_motor(*this, "wheel_motor"),
+		m_screen(*this, "screen"),
 		m_cg_view(*this, "cg_view")
 	{ }
 
-	void nwktr(machine_config &config);
-	void nwktr_lan_b(machine_config &config);
+	void thrilld(machine_config &config) ATTR_COLD;
+	void racingj(machine_config &config) ATTR_COLD;
+	void racingj2(machine_config &config) ATTR_COLD;
+
+	ioport_value gear_shift_r();
+	ioport_value gear_lever_r();
+	DECLARE_INPUT_CHANGED_MEMBER(shift_button);
+	DECLARE_INPUT_CHANGED_MEMBER(test_button);
 
 	void init_nwktr();
 	void init_racingj();
@@ -294,6 +307,7 @@ private:
 	required_device<cpu_device> m_audiocpu;
 	required_device_array<adsp21062_device, 2> m_dsp;
 	required_device<k056800_device> m_k056800;
+	required_device<rf5c400_device> m_rfsnd;
 	required_device_array<k001604_device, 2> m_k001604;
 	required_device<konppc_device> m_konppc;
 	required_device<adc12138_device> m_adc12138;
@@ -302,16 +316,27 @@ private:
 	optional_shared_ptr_array<uint32_t, 2> m_sharc_dataram;
 	required_device<konppc_jvs_host_device> m_jvs_host;
 	required_device<konami_gn676_lan_device> m_gn676_lan;
+	required_device<timekeeper_device> m_m48t58;
 	required_memory_bank_array<2> m_cgboard_bank;
 	required_ioport_array<3> m_in;
 	required_ioport m_dsw;
 	required_ioport_array<5> m_analog;
+	required_ioport m_lever;
 	output_finder<2> m_pcb_digit;
 	output_finder<> m_wheel_motor;
+	required_device<screen_device> m_screen;
 	memory_view m_cg_view;
 
 	bool m_sound_irq_enabled = false;
 	bool m_exrgb = false;
+
+	// where the shift buttons have put the H-pattern gear lever: -1 = reverse, 0 = neutral, 1-5
+	int m_gear = 0;
+
+	bool m_clock_before_2000 = false;
+
+	void nwktr(machine_config &config) ATTR_COLD;
+	void racingj_sound(machine_config &config, double gain) ATTR_COLD;
 
 	uint8_t sysreg_r(offs_t offset);
 	void sysreg_w(offs_t offset, uint8_t data);
@@ -319,6 +344,8 @@ private:
 	void soundtimer_ack_w(uint16_t data);
 	double adc12138_input_callback(uint8_t input);
 	void jamma_jvs_w(uint8_t data);
+	template <void (k001604_device::*Func)(offs_t, uint32_t, uint32_t)> void both_boards_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+	void both_palettes_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 
 	INTERRUPT_GEN_MEMBER(sound_irq);
 
@@ -331,12 +358,14 @@ private:
 
 uint32_t nwktr_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	bitmap.fill(m_palette[0]->pen(0), cliprect);
-
+	// Racing Jam takes turns: one board draws while the other one's picture is shown
 	int const board = m_exrgb ? 1 : 0;
 
-	m_voodoo[board]->update(bitmap, cliprect);
-	m_k001604[0]->draw_front_layer(screen, bitmap, cliprect); // K001604 on slave board doesn't seem to output anything. Bug or intended?
+	bitmap.fill(m_palette[board]->pen(0), cliprect);
+
+	if (m_konppc->output_3d_enabled(board))
+		m_voodoo[board]->update(bitmap, cliprect);
+	m_k001604[board]->draw_front_layer(screen, bitmap, cliprect);
 
 	return 0;
 }
@@ -420,17 +449,34 @@ void nwktr_state::sysreg_w(offs_t offset, uint8_t data)
 
 			m_konppc->set_cgboard_id((data >> 4) & 0x3);
 
-			// Racing Jam sets CG board ID to 2 when writing to the tilemap chip.
-			// This could mean broadcast to both CG boards?
+			// Writes to the tilemap chip with ID 2 go to both CG boards.  Racing Jam does that for all of its
+			// text, so that it is the same on either board.
+			m_cg_view.select((data >> 4) & 0x3);
 
-			m_exrgb = BIT(data, 0); // Select which CG Board outputs signal
-
-			m_cg_view.select(m_konppc->get_cgboard_id() ? 1 : 0);
+			if (m_exrgb != BIT(data, 0)) // Select which CG Board outputs signal
+			{
+				m_screen->update_partial(m_screen->vpos());
+				m_exrgb = BIT(data, 0);
+			}
 			break;
 
 		default:
 			break;
 	}
+}
+
+
+template <void (k001604_device::*Func)(offs_t, uint32_t, uint32_t)>
+void nwktr_state::both_boards_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	for (auto &tilemap : m_k001604)
+		((*tilemap).*Func)(offset, data, mem_mask);
+}
+
+void nwktr_state::both_palettes_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	for (auto &palette : m_palette)
+		palette->write32(offset, data, mem_mask);
 }
 
 
@@ -463,6 +509,7 @@ void nwktr_state::machine_start()
 
 	save_item(NAME(m_sound_irq_enabled));
 	save_item(NAME(m_exrgb));
+	save_item(NAME(m_gear));
 }
 
 void nwktr_state::ppc_map(address_map &map)
@@ -477,6 +524,11 @@ void nwktr_state::ppc_map(address_map &map)
 	m_cg_view[1](0x74010000, 0x7401ffff).ram().w(m_palette[1], FUNC(palette_device::write32)).share("palette2");
 	m_cg_view[1](0x74020000, 0x7403ffff).rw(m_k001604[1], FUNC(k001604_device::tile_r), FUNC(k001604_device::tile_w));
 	m_cg_view[1](0x74040000, 0x7407ffff).rw(m_k001604[1], FUNC(k001604_device::char_r), FUNC(k001604_device::char_w));
+	m_cg_view[2](0x74000000, 0x740000ff).r(m_k001604[0], FUNC(k001604_device::reg_r)).w(FUNC(nwktr_state::both_boards_w<&k001604_device::reg_w>));
+	m_cg_view[2](0x74010000, 0x7401ffff).r(m_palette[0], FUNC(palette_device::read32)).w(FUNC(nwktr_state::both_palettes_w));
+	m_cg_view[2](0x74020000, 0x7403ffff).r(m_k001604[0], FUNC(k001604_device::tile_r)).w(FUNC(nwktr_state::both_boards_w<&k001604_device::tile_w>));
+	m_cg_view[2](0x74040000, 0x7407ffff).r(m_k001604[0], FUNC(k001604_device::char_r)).w(FUNC(nwktr_state::both_boards_w<&k001604_device::char_w>));
+	m_cg_view[3](0x74000000, 0x7407ffff).noprw(); // no such board
 	map(0x78000000, 0x7800ffff).rw(m_konppc, FUNC(konppc_device::cgboard_dsp_shared_r_ppc), FUNC(konppc_device::cgboard_dsp_shared_w_ppc));
 	map(0x780c0000, 0x780c0003).rw(m_konppc, FUNC(konppc_device::cgboard_dsp_comm_r_ppc), FUNC(konppc_device::cgboard_dsp_comm_w_ppc));
 	map(0x7d000000, 0x7d00ffff).r(FUNC(nwktr_state::sysreg_r));
@@ -496,7 +548,7 @@ void nwktr_state::sound_memmap(address_map &map)
 {
 	map(0x000000, 0x07ffff).rom();
 	map(0x100000, 0x10ffff).ram();
-	map(0x200000, 0x200fff).rw("rfsnd", FUNC(rf5c400_device::rf5c400_r), FUNC(rf5c400_device::rf5c400_w)); // Ricoh RF5C400
+	map(0x200000, 0x200fff).rw(m_rfsnd, FUNC(rf5c400_device::rf5c400_r), FUNC(rf5c400_device::rf5c400_w)); // Ricoh RF5C400
 	map(0x300000, 0x30001f).rw(m_k056800, FUNC(k056800_device::sound_r), FUNC(k056800_device::sound_w)).umask16(0x00ff);
 	map(0x500000, 0x500001).w(FUNC(nwktr_state::soundtimer_en_w)).nopr();
 	map(0x600000, 0x600001).w(FUNC(nwktr_state::soundtimer_ack_w)).nopr();
@@ -520,10 +572,16 @@ void nwktr_state::sharc_map(address_map &map)
 
 static INPUT_PORTS_START( nwktr_gq )
 	PORT_START("IN0")
-	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_START1 )
-	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_JOYSTICK_UP ) PORT_NAME("Gear Shift Up")
-	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN ) PORT_NAME("Gear Shift Down")
-	PORT_BIT( 0x1f, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_START1 ) PORT_NAME("Start / View Change")
+	PORT_BIT( 0x78, IP_ACTIVE_LOW, IPT_CUSTOM ) PORT_CUSTOM_MEMBER(FUNC(nwktr_state::gear_shift_r))
+	PORT_BIT( 0x07, IP_ACTIVE_LOW, IPT_UNKNOWN )
+
+	// The gear lever isn't on the same controls as the steering wheel, as these would change gears in bends
+	PORT_START("LEVER")
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_BUTTON6 ) PORT_NAME("Shift Up")
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("Shift Down")
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Test Menu Down") PORT_CODE(KEYCODE_DOWN)      // the lever, too
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Test Menu Up") PORT_CODE(KEYCODE_UP)
 
 	PORT_START("IN1")
 	PORT_BIT( 0xff, IP_ACTIVE_LOW, IPT_UNKNOWN )
@@ -588,23 +646,54 @@ static INPUT_PORTS_START( nwktr_gn )
 	PORT_INCLUDE(nwktr_gm)
 
 	PORT_MODIFY("IN0")
-	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT ) PORT_NAME("Gear Shift Left")
-	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_NAME("Gear Shift Right")
+	PORT_BIT( 0x78, IP_ACTIVE_LOW, IPT_CUSTOM ) PORT_CUSTOM_MEMBER(FUNC(nwktr_state::gear_lever_r))
 	PORT_BIT( 0x07, IP_ACTIVE_LOW, IPT_UNKNOWN )
+
+	PORT_MODIFY("IN2")
+	PORT_SERVICE_NO_TOGGLE( 0x10, IP_ACTIVE_LOW ) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nwktr_state::test_button), 0)
+
+	// The H-pattern gear lever: left and right select the column, up and down the gear (1-2, 3-4, 5-R).  The shift
+	// buttons move it from gear to gear, and leave it there.
+	PORT_MODIFY("LEVER")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_RIGHT ) PORT_NAME("Gear Lever Right")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_LEFT ) PORT_NAME("Gear Lever Left")
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_DOWN ) PORT_NAME("Gear Lever Down")
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_UP ) PORT_NAME("Gear Lever Up")
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_BUTTON6 ) PORT_NAME("Shift Up") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nwktr_state::shift_button), 1)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("Shift Down") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(nwktr_state::shift_button), -1)
 
 	PORT_MODIFY("ANALOG5")
 	PORT_BIT( 0xfff, 0x000, IPT_PEDAL ) PORT_NAME("Clutch Pedal") PORT_MINMAX(0x000, 0xfff) PORT_SENSITIVITY(100) PORT_KEYDELTA(60) PORT_PLAYER(2)
 INPUT_PORTS_END
 
-static INPUT_PORTS_START( thrillde )
+// Thrill Drive turns the front wheels further than Racing Jam: slower keys make up for it
+static INPUT_PORTS_START( thrilld )
+	PORT_INCLUDE(nwktr_gm)
+
+	PORT_MODIFY("ANALOG1")
+	PORT_BIT( 0xfff, 0x800, IPT_PADDLE ) PORT_NAME("Steering Wheel") PORT_MINMAX(0x000, 0xfff) PORT_SENSITIVITY(100) PORT_KEYDELTA(36)
+INPUT_PORTS_END
+
+static INPUT_PORTS_START( thrilldja )
 	PORT_INCLUDE(nwktr_gn)
 
-	PORT_MODIFY("IN0")
-	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_JOYSTICK_UP ) PORT_NAME("Gear Shift Up/1st")
-	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN ) PORT_NAME("Gear Shift Down/2nd")
-	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT ) PORT_NAME("Gear Shift Left/3rd")
-	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_NAME("Gear Shift Right/4th")
-	PORT_BIT( 0x07, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_MODIFY("ANALOG1")
+	PORT_BIT( 0xfff, 0x800, IPT_PADDLE ) PORT_NAME("Steering Wheel") PORT_MINMAX(0x000, 0xfff) PORT_SENSITIVITY(100) PORT_KEYDELTA(36)
+INPUT_PORTS_END
+
+static INPUT_PORTS_START( thrillde )
+	PORT_INCLUDE(thrilld)
+
+	// What the lever does depends on the type that is chosen when the game is set up: up/down, one direction for each of
+	// four gears (up, down, left, right), or an H-pattern
+	PORT_MODIFY("LEVER")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_RIGHT ) PORT_NAME("Gear Lever Right/4th")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_LEFT ) PORT_NAME("Gear Lever Left/3rd")
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_DOWN ) PORT_NAME("Gear Lever Down/2nd")
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_UP ) PORT_NAME("Gear Lever Up/1st")
+
+	PORT_MODIFY("ANALOG5")
+	PORT_BIT( 0xfff, 0x000, IPT_PEDAL ) PORT_NAME("Clutch Pedal") PORT_MINMAX(0x000, 0xfff) PORT_SENSITIVITY(100) PORT_KEYDELTA(60) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 double nwktr_state::adc12138_input_callback(uint8_t input)
@@ -628,6 +717,46 @@ void nwktr_state::machine_reset()
 	m_dsp[1]->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
 
 	m_sound_irq_enabled = false;
+	m_gear = 0;
+
+	if (m_clock_before_2000)
+	{
+		// Racing Jam sets the clock to December 11, 1997, 21:00 if the year is before 97, so from 2000 on.  Give it
+		// a year with the same days of the week, if there is one: 1998 for 2026.
+		system_time now;
+		machine().current_datetime(now);
+		system_time::full_time const &time = now.local_time;
+		if (time.year > 1999)
+			m_m48t58->set_time(true, 1997 + ((time.year - 1997) % 28 % 3), time.month + 1, time.mday, time.weekday + 1, time.hour, time.minute, time.second);
+	}
+}
+
+INPUT_CHANGED_MEMBER(nwktr_state::shift_button)
+{
+	if (newval)
+		m_gear = std::clamp(m_gear + int(param), -1, 5);
+}
+
+INPUT_CHANGED_MEMBER(nwktr_state::test_button)
+{
+	// the lever moves the cursor in the test menu: take it out of gear
+	m_gear = 0;
+}
+
+// The lever: bit 0 is right, 1 left, 2 down and 3 up.  Pulling it down shifts up, and pushing it up shifts down.
+ioport_value nwktr_state::gear_shift_r()
+{
+	uint8_t const controls = m_lever->read();
+	return (controls & 0x0f) | (BIT(controls, 4) << 2) | (BIT(controls, 5) << 3) | (BIT(controls, 6, 2) << 2);
+}
+
+ioport_value nwktr_state::gear_lever_r()
+{
+	static constexpr uint8_t positions[7] = { 0x05, 0x00, 0x0a, 0x06, 0x08, 0x04, 0x09 };
+
+	uint8_t const controls = m_lever->read();
+	uint8_t const lever = (controls & 0x0f) | (BIT(controls, 6, 2) << 2);
+	return lever ? lever : positions[m_gear + 1];
 }
 
 void nwktr_state::nwktr(machine_config &config)
@@ -643,14 +772,18 @@ void nwktr_state::nwktr(machine_config &config)
 	ADSP21062(config, m_dsp[0], 36_MHz_XTAL);
 	m_dsp[0]->set_boot_mode(adsp21062_device::BOOT_MODE_EPROM);
 	m_dsp[0]->set_addrmap(AS_DATA, &nwktr_state::sharc_map<0>);
+	m_dsp[0]->enable_recompiler();
+	m_dsp[0]->set_dma_at_start(true); // the program reads models while they are still being copied
 
 	ADSP21062(config, m_dsp[1], 36_MHz_XTAL);
 	m_dsp[1]->set_boot_mode(adsp21062_device::BOOT_MODE_EPROM);
 	m_dsp[1]->set_addrmap(AS_DATA, &nwktr_state::sharc_map<1>);
+	m_dsp[1]->enable_recompiler();
+	m_dsp[1]->set_dma_at_start(true); // the program reads models while they are still being copied
 
 	config.set_maximum_quantum(attotime::from_hz(9000));
 
-	M48T58(config, "m48t58");
+	M48T58(config, m_m48t58);
 
 	ADC12138(config, m_adc12138);
 	m_adc12138->set_ipt_convert_callback(FUNC(nwktr_state::adc12138_input_callback));
@@ -662,7 +795,8 @@ void nwktr_state::nwktr(machine_config &config)
 	VOODOO_1(config, m_voodoo[0], 50_MHz_XTAL);
 	m_voodoo[0]->set_fbmem(2);
 	m_voodoo[0]->set_tmumem(2,2);
-	m_voodoo[0]->set_status_cycles(1000); // optimization to consume extra cycles when polling status
+	m_voodoo[0]->set_status_cycles(50); // roughly a read across the PCI bridge; with 1000, Thrill Drive's vehicle select ran at half speed
+	m_voodoo[0]->set_fixed_screen_timing(true);
 	m_voodoo[0]->set_screen("screen");
 	m_voodoo[0]->set_cpu(m_dsp[0]);
 	m_voodoo[0]->vblank_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ0);
@@ -671,34 +805,38 @@ void nwktr_state::nwktr(machine_config &config)
 	VOODOO_1(config, m_voodoo[1], 50_MHz_XTAL);
 	m_voodoo[1]->set_fbmem(2);
 	m_voodoo[1]->set_tmumem(2,2);
-	m_voodoo[1]->set_status_cycles(1000); // optimization to consume extra cycles when polling status
+	m_voodoo[1]->set_status_cycles(50); // roughly a read across the PCI bridge; with 1000, Thrill Drive's vehicle select ran at half speed
+	m_voodoo[1]->set_fixed_screen_timing(true);
 	m_voodoo[1]->set_screen("screen");
 	m_voodoo[1]->set_cpu(m_dsp[1]);
 	m_voodoo[1]->vblank_callback().set_inputline(m_maincpu, INPUT_LINE_IRQ1);
 	m_voodoo[1]->stall_callback().set(m_dsp[1], FUNC(adsp21062_device::write_stall));
 
-	screen_device &screen(SCREEN(config, "screen", SCREEN_TYPE_RASTER));
-	// default 24KHz parameter in both 001604 and voodoo, input clock correct? (58~Hz Vsync, 50MHz/3 or 64MHz/4?)
-	screen.set_raw(64_MHz_XTAL / 4, 644, 44, 44 + 512, 450, 31, 31 + 400);
-	screen.set_screen_update(FUNC(nwktr_state::screen_update));
+	// Both the 001604 and the Voodoo are set to 644 by 450.  It must be the 001604 that generates the timing, as the picture
+	// stays when the power-on test changes the Voodoo's registers.  55.21 Hz: a race clock in a recording of a real board
+	// runs at 55.20 Hz.  The Voodoo's picture has 400 lines, but the 001604 only shows the last 384: its register 0x48 is 47.
+	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
+	m_screen->set_raw(64_MHz_XTAL / 4, 644, 44, 44 + 512, 450, 47, 47 + 384);
+	m_screen->set_screen_update(FUNC(nwktr_state::screen_update));
 
 	PALETTE(config, m_palette[0]).set_format(4, raw_to_rgb_converter::standard_rgb_decoder<5,5,5, 10,5,0>, 65536 / 4);
 	PALETTE(config, m_palette[1]).set_format(4, raw_to_rgb_converter::standard_rgb_decoder<5,5,5, 10,5,0>, 65536 / 4);
 
 	K001604(config, m_k001604[0]);
 	m_k001604[0]->set_palette(m_palette[0]);
+	m_k001604[0]->set_left_edge(40); // the Voodoo's picture starts at 44
 
 	K001604(config, m_k001604[1]);
 	m_k001604[1]->set_palette(m_palette[1]);
+	m_k001604[1]->set_left_edge(40); // the Voodoo's picture starts at 44
 
 	SPEAKER(config, "speaker", 2).front();
 
 	K056800(config, m_k056800, 16.9344_MHz_XTAL);
 	m_k056800->int_callback().set_inputline(m_audiocpu, M68K_IRQ_2);
 
-	rf5c400_device &rfsnd(RF5C400(config, "rfsnd", 16.9344_MHz_XTAL)); // as per Guru readme above
-	rfsnd.add_route(0, "speaker", 1.0, 0);
-	rfsnd.add_route(1, "speaker", 1.0, 1);
+	RF5C400(config, m_rfsnd, 16.9344_MHz_XTAL); // as per Guru readme above
+	m_rfsnd->set_detailed(true);
 
 	KONPPC(config, m_konppc);
 	m_konppc->set_dsp_tag(0, m_dsp[0]);
@@ -718,11 +856,46 @@ void nwktr_state::nwktr(machine_config &config)
 	m_jvs_host->output_callback().set([this](uint8_t c) { m_maincpu->ppc4xx_spu_receive_byte(c); });
 }
 
-void nwktr_state::nwktr_lan_b(machine_config &config)
+void nwktr_state::thrilld(machine_config &config)
 {
 	nwktr(config);
 
 	KONAMI_GN676B_LAN(config.replace(), m_gn676_lan, 0);
+
+	m_rfsnd->add_route(0, "speaker", 2.0, 0);
+	m_rfsnd->add_route(1, "speaker", 2.0, 1);
+}
+
+void nwktr_state::racingj_sound(machine_config &config, double gain)
+{
+	// The AN7395S Spatializer makes the difference between left and right stronger, and leaves sounds in the middle alone.
+	// A recording of a real board has the same sample on the left and, 16 ms later, on the right (the jingle with the logo).
+	// So the sum and the difference should be equally loud, but there is 11.5 dB more of the difference at 500 Hz, 6 dB
+	// at 70 Hz and 2400 Hz, and 2 dB at 6 kHz.  This filter follows that within 1 dB.
+	// Thrill Drive doesn't show the chip's logo, so it must have the jumpers to bypass it.
+	filter_biquad_device &spatializer(FILTER_BIQUAD(config, "spatializer"));
+	spatializer.setup(filter_biquad_device::biquad_type::BANDPASS, 491.0, 0.384, 1.0);
+	spatializer.add_route(0, "speaker", gain, 0);
+	spatializer.add_route(0, "speaker", -gain, 1);
+
+	m_rfsnd->add_route(0, "speaker", gain, 0);
+	m_rfsnd->add_route(1, "speaker", gain, 1);
+	m_rfsnd->add_route(0, "spatializer", 1.4);
+	m_rfsnd->add_route(1, "spatializer", -1.4);
+}
+
+void nwktr_state::racingj(machine_config &config)
+{
+	nwktr(config);
+
+	racingj_sound(config, 2.2); // it plays more quietly than Chapter II
+}
+
+void nwktr_state::racingj2(machine_config &config)
+{
+	nwktr(config);
+
+	racingj_sound(config, 1.2);
 }
 
 /*****************************************************************************/
@@ -744,6 +917,7 @@ void nwktr_state::init_nwktr()
 void nwktr_state::init_racingj()
 {
 	init_nwktr();
+	m_clock_before_2000 = true;
 	m_cgboard_bank[0]->configure_entries(0, 2, memregion("cgboard_0")->base(), 0x800000);
 	m_cgboard_bank[1]->configure_entries(0, 2, memregion("cgboard_1")->base(), 0x800000); // for some reason, additional CG roms are located on the slave CG board...
 }
@@ -1740,45 +1914,45 @@ ROM_END
 // GQxxx -> up/down gear shift, no clutch, no hand brake lever
 // Change the first two bytes in the NVRAM and fix the checksum at 0x0e-0x0f (calculated as the negated sum of 0x00-0x0e as 16-bit big endian values)
 // to generate new NVRAMs.
-GAME( 1998, racingj,    0,        nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676UAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingje,   racingj,  nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676EAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjj,   racingj,  nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676JAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingja,   racingj,  nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676AAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjm,   racingj,  nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676UAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjme,  racingj,  nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676EAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjmj,  racingj,  nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676JAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjma,  racingj,  nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676AAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjn,   racingj,  nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676UAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjne,  racingj,  nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676EAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjnj,  racingj,  nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676JAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingjna,  racingj,  nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676AAC)",               MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj,    0,        racingj,  nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676UAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingje,   racingj,  racingj,  nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676EAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjj,   racingj,  racingj,  nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676JAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingja,   racingj,  racingj,  nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GQ676AAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjm,   racingj,  racingj,  nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676UAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjme,  racingj,  racingj,  nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676EAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjmj,  racingj,  racingj,  nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676JAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjma,  racingj,  racingj,  nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GM676AAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjn,   racingj,  racingj,  nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676UAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjne,  racingj,  racingj,  nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676EAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjnj,  racingj,  racingj,  nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676JAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingjna,  racingj,  racingj,  nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam (GN676AAC)",                 MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 
-GAME( 1998, racingj2,   0,        nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888UAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2e,  racingj2, nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888EAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2j,  racingj2, nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888JAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2a,  racingj2, nwktr, nwktr_gq, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888AAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2m,  racingj2, nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888UAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2me, racingj2, nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888EAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2mj, racingj2, nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888JAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2ma, racingj2, nwktr, nwktr_gm, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888AAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2n,  racingj2, nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888UAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2ne, racingj2, nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888EAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2nj, racingj2, nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888JAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, racingj2na, racingj2, nwktr, nwktr_gn, nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888AAA)",   MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2,   0,        racingj2, nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888UAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2e,  racingj2, racingj2, nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888EAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2j,  racingj2, racingj2, nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888JAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2a,  racingj2, racingj2, nwktr_gq,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GQ888AAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2m,  racingj2, racingj2, nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888UAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2me, racingj2, racingj2, nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888EAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2mj, racingj2, racingj2, nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888JAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2ma, racingj2, racingj2, nwktr_gm,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GM888AAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2n,  racingj2, racingj2, nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888UAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2ne, racingj2, racingj2, nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888EAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2nj, racingj2, racingj2, nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888JAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, racingj2na, racingj2, racingj2, nwktr_gn,  nwktr_state, init_racingj, ROT0, "Konami", "Racing Jam: Chapter II (GN888AAA)",     MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 
 // JAx, ABx --> 5+R gear shift (8-way joystick), clutch pedal, hand brake lever
 // JCx, ACx, UDx --> up/down gear shift, no clutch, hand brake lever
 // EDx --> prompts you to select if you have a hand brake lever installed, a clutch pedal installed,
 // gear shifter type (up/down, 4 pos, or 5+R), and gear shifter's display position.
-GAME( 1998, thrilld,    0,       nwktr_lan_b, nwktr_gm, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (UDE)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldj,   thrilld, nwktr_lan_b, nwktr_gm, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JCE)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldja,  thrilld, nwktr_lan_b, nwktr_gn, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JAE)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrillde,   thrilld, nwktr_lan_b, thrillde, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (EDE)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrillda,   thrilld, nwktr_lan_b, nwktr_gm, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ACE)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldab,  thrilld, nwktr_lan_b, nwktr_gn, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ABE)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldb,   thrilld, nwktr_lan_b, nwktr_gm, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (UDB)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldbj,  thrilld, nwktr_lan_b, nwktr_gm, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JCB)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldbja, thrilld, nwktr_lan_b, nwktr_gn, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JAB)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldbe,  thrilld, nwktr_lan_b, thrillde, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (EDB)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldba,  thrilld, nwktr_lan_b, nwktr_gm, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ACB)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
-GAME( 1998, thrilldbab, thrilld, nwktr_lan_b, nwktr_gn, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ABB)",             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilld,    0,        thrilld,  thrilld,   nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (UDE)",                    MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldj,   thrilld,  thrilld,  thrilld,   nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JCE)",                    MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldja,  thrilld,  thrilld,  thrilldja, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JAE)",                    MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrillde,   thrilld,  thrilld,  thrillde,  nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (EDE)",                    MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrillda,   thrilld,  thrilld,  thrilld,   nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ACE)",                    MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldab,  thrilld,  thrilld,  thrilldja, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ABE)",                    MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldb,   thrilld,  thrilld,  thrilld,   nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (UDB)",                    MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldbj,  thrilld,  thrilld,  thrilld,   nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JCB)",                    MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldbja, thrilld,  thrilld,  thrilldja, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (JAB)",                    MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldbe,  thrilld,  thrilld,  thrillde,  nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (EDB)",                    MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldba,  thrilld,  thrilld,  thrilld,   nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ACB)",                    MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1998, thrilldbab, thrilld,  thrilld,  thrilldja, nwktr_state, init_thrilld, ROT0, "Konami", "Thrill Drive (ABB)",                    MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )

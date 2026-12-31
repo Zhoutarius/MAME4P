@@ -1243,6 +1243,8 @@ voodoo_renderer::voodoo_renderer(running_machine &machine, u16 tmu_config, const
 	m_bilinear_mask(0xf0),
 	m_tmu_config(tmu_config),
 	m_rowpixels(0),
+	m_fbram(nullptr),
+	m_fbram_pixels(0),
 	m_yorigin(0),
 	m_fbi_reg(fbi_regs),
 	m_tmu0_reg(tmu0_regs),
@@ -1377,11 +1379,13 @@ u32 voodoo_renderer::enqueue_triangle(poly_data &poly, vertex_t const *vert)
 
 inline bool ATTR_FORCE_INLINE voodoo_renderer::stipple_test(thread_stats_block &threadstats, reg_fbz_mode const fbzmode, s32 x, s32 scry, u32 &stipple)
 {
-	// rotate mode
+	// rotate mode: the top bit decides, then the register moves on to the left; it goes on from
+	// pixel to pixel, also into the next line and the next triangle
 	if (fbzmode.stipple_pattern() == 0)
 	{
-		stipple = rotr_32(stipple, 1);
-		if (s32(stipple) >= 0)
+		bool const visible = BIT(stipple, 31);
+		stipple = rotl_32(stipple, 1);
+		if (!visible)
 		{
 			threadstats.stipple_count++;
 			return false;
@@ -2168,7 +2172,10 @@ void voodoo_renderer::pixel_pipeline(thread_stats_block &threadstats, u16 *dest,
 	if (fbzmode.enable_stipple())
 	{
 		u32 stipple = m_fbi_reg.stipple();
-		if (!stipple_test(threadstats, fbzmode, x, scry, stipple))
+		bool const visible = stipple_test(threadstats, fbzmode, x, scry, stipple);
+		if (!fbzmode.stipple_pattern())
+			m_fbi_reg.write(voodoo_regs::reg_stipple, stipple);
+		if (!visible)
 			return;
 	}
 
@@ -2236,10 +2243,10 @@ void voodoo_renderer::rasterizer(s32 y, const voodoo_renderer::extent_t &extent,
 	double deltas0, deltat0, deltaw0, deltas1, deltat1, deltaw1;
 	u32 stipple = poly.stipple;
 
-	// determine the screen Y
+	// determine the screen Y; it has 10 bits and wraps around
 	s32 scry = y;
 	if (fbzmode.y_origin())
-		scry = m_yorigin - y;
+		scry = (m_yorigin - y) & 0x3ff;
 
 	// pre-increment the pixels_in unconditionally
 	s32 startx = extent.startx;
@@ -2249,8 +2256,9 @@ void voodoo_renderer::rasterizer(s32 y, const voodoo_renderer::extent_t &extent,
 	// apply clipping
 	if (fbzmode.enable_clipping())
 	{
-		// Y clipping buys us the whole scanline
-		if (scry < poly.cliptop || scry >= poly.clipbottom)
+		// Y clipping buys us the whole scanline; the window has the same Y origin as the
+		// triangles, as in fast fills (the rear view mirrors in Konami's NWK-TR games)
+		if (y < poly.cliptop || y >= poly.clipbottom)
 		{
 			threadstats.clip_fail += stopx - startx;
 			return;
@@ -2284,7 +2292,16 @@ void voodoo_renderer::rasterizer(s32 y, const voodoo_renderer::extent_t &extent,
 
 	// get pointers to the target buffer and depth buffer
 	u16 *dest = poly.destbase + scry * m_rowpixels;
-	u16 *depth = poly.depthbase + scry * m_rowpixels;
+	u16 *depth = poly.depthbase ? (poly.depthbase + scry * m_rowpixels) : nullptr;
+	wrap_span(dest, startx, stopx);
+	if (depth)
+		wrap_span(depth, startx, stopx);
+	if (startx >= stopx)
+		return;
+
+	// a rotating stipple has moved on with every pixel of the triangle so far
+	if (fbzmode.enable_stipple() && !fbzmode.stipple_pattern())
+		stipple = rotl_32(stipple, (extent.previous + (startx - extent.startx)) & 31);
 
 	// compute the starting parameters
 	s32 dx = startx - (poly.ax >> 4);
@@ -2342,7 +2359,7 @@ void voodoo_renderer::rasterizer(s32 y, const voodoo_renderer::extent_t &extent,
 			s32 depthval = compute_depthval(poly, fbzmode, fbzcp, wfloat, iterz);
 
 			// depth testing
-			if (fbzmode.enable_depthbuf() && !depth_test(threadstats, fbzmode, depth[x], (fbzmode.depth_source_compare() == 0) ? depthval : u16(poly.zacolor)))
+			if (fbzmode.enable_depthbuf() && !depth_test(threadstats, fbzmode, depth[x], (fbzmode.depth_source_compare() == 0) ? (depthval - poly.depthtolerance) : u16(poly.zacolor)))
 				break;
 
 			// run the texture pipeline on TMU1 to produce a value in texel
@@ -2430,10 +2447,10 @@ void voodoo_renderer::rasterizer_fastfill(s32 y, const voodoo_renderer::extent_t
 	s32 stopx = extent.stopx;
 	int x;
 
-	// determine the screen Y
+	// determine the screen Y; it has 10 bits and wraps around
 	s32 scry = y;
 	if (fbzmode.y_origin())
-		scry = m_yorigin - y;
+		scry = (m_yorigin - y) & 0x3ff;
 
 	// fill this RGB row
 	if (fbzmode.rgb_buffer_mask())
@@ -2441,6 +2458,9 @@ void voodoo_renderer::rasterizer_fastfill(s32 y, const voodoo_renderer::extent_t
 		const u16 *ditherow = &poly.dither[(y & 3) * 4];
 		u64 expanded = *(u64 *)ditherow;
 		u16 *dest = poly.destbase + scry * m_rowpixels;
+		wrap_span(dest, startx, stopx);
+		if (startx >= stopx)
+			return;
 
 		for (x = startx; x < stopx && (x & 3) != 0; x++)
 			dest[x] = ditherow[x & 3];
@@ -2457,6 +2477,7 @@ void voodoo_renderer::rasterizer_fastfill(s32 y, const voodoo_renderer::extent_t
 		u16 depth = poly.zacolor;
 		u64 expanded = (u64(depth) << 48) | (u64(depth) << 32) | (u64(depth) << 16) | u64(depth);
 		u16 *dest = poly.depthbase + scry * m_rowpixels;
+		wrap_span(dest, startx, stopx);
 
 		for (x = startx; x < stopx && (x & 3) != 0; x++)
 			dest[x] = depth;
@@ -2894,6 +2915,27 @@ static_rasterizer_info s_predef_raster_table[] =
 
 	// gtfore06
 	RASTERIZER( 0x05, 0x00482405, 0x00045119, 0x000000C1, 0x00010FF9, 0x00000ACD, 0xFFFFFFFF ) //    51144    2582597
+
+	// hangplt
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x000000C7, 0xFFFFFFFF ) // 26550955  344962187
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000021, 0x00030F7B, 0x00000007, 0xFFFFFFFF ) // 14258408  266053433
+	RASTERIZER( 0x0B, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x00000007, 0x00000007 ) //  3983876  192225884
+	RASTERIZER( 0x0B, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x000000C7, 0x000000C7 ) //  5978448  146302842
+	RASTERIZER( 0x00, 0x02422C12, 0x00000000, 0x00000000, 0x00030F7B, 0xFFFFFFFF, 0xFFFFFFFF ) //  6306400  141843669
+	RASTERIZER( 0x0B, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x00000087, 0x00000087 ) //  2257338   97013613
+	RASTERIZER( 0x0B, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x00000047, 0x00000047 ) //  2434223   62687797
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000000, 0x00030F7B, 0x000000C7, 0xFFFFFFFF ) //  4776853   52603695
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x00000087, 0xFFFFFFFF ) //  4297919   24368268
+	RASTERIZER( 0x05, 0x02000019, 0x00001510, 0x00000001, 0x00030F7B, 0x000000C1, 0xFFFFFFFF ) //   203402   16482055
+	RASTERIZER( 0x0B, 0x02426E11, 0x00000000, 0x00000021, 0x00030F7B, 0x000000C7, 0x000000C7 ) //    84840   15826833
+	RASTERIZER( 0x00, 0x02422C12, 0x00000000, 0x00000001, 0x00030F7B, 0xFFFFFFFF, 0xFFFFFFFF ) //   919275   10574989
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000000, 0x00030F7B, 0x00000007, 0xFFFFFFFF ) //    58652   10114722
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x00000007, 0xFFFFFFFF ) //   206701    9604338
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000021, 0x00030F7B, 0x000000C7, 0xFFFFFFFF ) //   176122    8775679
+	RASTERIZER( 0x05, 0x02000019, 0x00001510, 0x00000001, 0x00030FFB, 0x000000C7, 0xFFFFFFFF ) //   149385    6269729
+	RASTERIZER( 0x05, 0x02426E11, 0x00000000, 0x00000001, 0x00030F7B, 0x00000047, 0xFFFFFFFF ) //   192629    4704328
+	RASTERIZER( 0x0B, 0x02000019, 0x00001510, 0x00000001, 0x00030F7B, 0x00000087, 0x00000087 ) //    97624    2232664
+	RASTERIZER( 0x05, 0x02000019, 0x00001510, 0x00000001, 0x00030F7B, 0x000000C7, 0xFFFFFFFF ) //   222877    1847509
 
 	{ nullptr, rasterizer_params(0xffffffff) }
 };

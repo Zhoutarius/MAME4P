@@ -147,14 +147,12 @@ void taito_en_device::en_otis_map(address_map &map)
 
 void taito_en_device::mb87078_gain_changed(offs_t offset, uint8_t data)
 {
+	// The volume control sits behind the DAC, so it must not affect what the ES5510 gets.
+	// The callback's data is the gain in percent.
 	if (offset >= 2)
 	{
-		// TODO: ES5505 Volume control is correct?
-		for (int i = 0; i < 4; i++)
-			m_ensoniq->set_output_gain((offset & 1) | (i * 2), data / 32.0);
-
 		for (int i = 0; i < 2; i++)
-			m_pump->set_output_gain((offset & 1) | (i * 2), data / 32.0);
+			m_pump->set_output_gain((offset & 1) | (i * 2), data / 100.0);
 	}
 }
 
@@ -241,22 +239,24 @@ void taito_en_device::device_add_mconfig(machine_config &config)
 	// sound hardware
 	ESQ_5505_5510_PUMP(config, m_pump, 30.47618_MHz_XTAL / (2 * 16 * 32));
 	m_pump->set_esp(m_esp);
-	m_pump->add_route(0, *this, 0.5, 0);
-	m_pump->add_route(1, *this, 0.5, 1);
-	m_pump->add_route(2, *this, 0.5, 0);
-	m_pump->add_route(3, *this, 0.5, 1);
+	// overall level: F3 games are as loud as before at their factory volume (42%)
+	m_pump->add_route(0, *this, 0.369, 0);
+	m_pump->add_route(1, *this, 0.369, 1);
+	m_pump->add_route(2, *this, 0.369, 0);
+	m_pump->add_route(3, *this, 0.369, 1);
 
 	ES5505(config, m_ensoniq, 30.47618_MHz_XTAL / 2);
 	m_ensoniq->sample_rate_changed().set(FUNC(taito_en_device::es5505_clock_changed));
 	m_ensoniq->set_addrmap(0, &taito_en_device::en_otis_map);
 	m_ensoniq->set_addrmap(1, &taito_en_device::en_otis_map);
 	m_ensoniq->set_channels(4);
-	m_ensoniq->add_route(0, "pump", 0.18, 0);
-	m_ensoniq->add_route(1, "pump", 0.18, 1);
-	m_ensoniq->add_route(2, "pump", 0.18, 2);
-	m_ensoniq->add_route(3, "pump", 0.18, 3);
-	m_ensoniq->add_route(4, "pump", 0.18, 4);
-	m_ensoniq->add_route(5, "pump", 0.18, 5);
-	m_ensoniq->add_route(6, "pump", 0.18, 6);
-	m_ensoniq->add_route(7, "pump", 0.18, 7);
+	// the ES5510 gets the ES5505's full 16-bit output (raw level checked against a digital recording of RayForce)
+	m_ensoniq->add_route(0, "pump", 1.0, 0);
+	m_ensoniq->add_route(1, "pump", 1.0, 1);
+	m_ensoniq->add_route(2, "pump", 1.0, 2);
+	m_ensoniq->add_route(3, "pump", 1.0, 3);
+	m_ensoniq->add_route(4, "pump", 1.0, 4);
+	m_ensoniq->add_route(5, "pump", 1.0, 5);
+	m_ensoniq->add_route(6, "pump", 1.0, 6);
+	m_ensoniq->add_route(7, "pump", 1.0, 7);
 }

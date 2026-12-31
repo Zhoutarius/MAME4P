@@ -439,6 +439,8 @@ int sound_coreaudio::init(osd_interface &osd, const osd_options &options)
 {
 	m_sample_rate = options.sample_rate();
 	m_audio_latency = options.audio_latency();
+	if (m_audio_latency == 0.0f)
+		m_audio_latency = 1.5f; // 30 ms, like the modules for Windows: without a reserve, every late frame interrupts the sound
 
 	// build the list of available CoreAudio devices
 	build_device_list();

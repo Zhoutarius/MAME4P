@@ -30,6 +30,9 @@
 #if defined(SDLMAME_LINUX) || defined(SDLMAME_BSD) || defined(SDLMAME_HAIKU) || defined(SDLMAME_EMSCRIPTEN) || defined(SDLMAME_MACOSX)
 #include <pthread.h>
 #endif
+#if defined(SDLMAME_MACOSX)
+#include <pthread/qos.h>
+#endif
 
 //============================================================
 //  DEBUGGING
@@ -165,6 +168,9 @@ struct osd_work_queue
 	std::atomic<int32_t>  exiting;        // should the threads exit on their next opportunity?
 	uint32_t              threads;        // number of threads in this queue
 	uint32_t              flags;          // creation flags
+#if defined(SDLMAME_MACOSX)
+	qos_class_t           qos;            // class of the threads, decides who gets the processor first
+#endif
 	std::vector<work_thread_info *>  thread;         // array of thread information
 	osd_event           doneevent;      // event signalled when work is complete
 
@@ -228,7 +234,8 @@ int thread_adjust_priority(std::thread *thread, int adjust)
 	else
 		SetThreadPriority((HANDLE)thread->native_handle(), GetThreadPriority(GetCurrentThread()));
 #endif
-#if defined(SDLMAME_LINUX) || defined(SDLMAME_BSD) || defined(SDLMAME_HAIKU) || defined(SDLMAME_DARWIN)
+	// not for macOS: it would take the thread out of the class that worker_thread_entry sets
+#if defined(SDLMAME_LINUX) || defined(SDLMAME_BSD) || defined(SDLMAME_HAIKU)
 	struct sched_param  sched;
 	int                 policy;
 
@@ -263,6 +270,10 @@ osd_work_queue *osd_work_queue_alloc(int flags)
 	// initialize basic queue members
 	queue->tailptr = (osd_work_item **)&queue->list;
 	queue->flags = flags;
+#if defined(SDLMAME_MACOSX)
+	// chdman's long jobs shouldn't come before the programs in use
+	queue->qos = (flags & (WORK_QUEUE_FLAG_IO | WORK_QUEUE_FLAG_HIGH_FREQ)) ? qos_class_self() : QOS_CLASS_DEFAULT;
+#endif
 
 	// determine how many threads to create...
 	// on a single-CPU system, create 1 thread for I/O queues, and 0 threads for everything else
@@ -671,6 +682,12 @@ static void *worker_thread_entry(void *param)
 {
 	auto *thread = (work_thread_info *)param;
 	osd_work_queue &queue = thread->queue;
+
+#if defined(SDLMAME_MACOSX)
+	// New threads get a lower class than the main thread. When other programs are busy, they are held up for up to
+	// 100 ms, and the main thread has to wait for them.
+	pthread_set_qos_class_self_np(queue.qos, 0);
+#endif
 
 	// loop until we exit
 	for ( ;; )

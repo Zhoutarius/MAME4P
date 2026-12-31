@@ -28,6 +28,9 @@ public:
 	}
 	i82443bx_host_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 
+	// strapping option: bus clock of processor and memory, 66 MHz instead of 100
+	void set_bus_66mhz(bool state) { m_bus_66mhz = state; }
+
 protected:
 	i82443bx_host_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock);
 
@@ -43,6 +46,8 @@ protected:
 private:
 	virtual std::tuple<bool, bool> read_memory_holes() override;
 
+	bool m_bus_66mhz = false;
+	u32 m_nbxcfg = 0;
 	u8 m_fdhc = 0;
 	u8 m_bspad[8]{};
 

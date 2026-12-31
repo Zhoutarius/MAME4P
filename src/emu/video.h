@@ -48,11 +48,30 @@ public:
 	// getters
 	running_machine &machine() const { return m_machine; }
 	bool skip_this_frame() const { return m_skipping_this_frame; }
+	// draw: the screens are drawn, but not shown
+	void set_resimulating(bool resim, bool draw = false)
+	{
+		if (resim && !m_resimulating)
+			m_resim_saved_skip = m_skipping_this_frame;
+		else if (!resim && m_resimulating)
+			m_skipping_this_frame = m_resim_saved_skip;
+		if (resim)
+			m_skipping_this_frame = !draw;
+		m_resimulating = resim;
+	}
 	int speed_factor() const { return m_speed; }
 	int frameskip() const { return m_auto_frameskip ? -1 : m_frameskip_level; }
 	bool throttled() const { return m_throttled; }
 	float throttle_rate() const { return m_throttle_rate; }
 	bool fastforward() const { return m_fastforward; }
+	bool vector_presenting() const { return m_vector_presenting; }
+	u32 vector_present_rate() const { return m_vector_present_rate; }
+	// One host presentation interval expressed in emulated time (m_speed applied). Public because
+	// the beam-time-window presentation model in the renderer uses it as its window width, so slow
+	// motion and other speed settings stay consistent for free.
+	attotime vector_present_period() const;
+	// waiting for real time to catch up, in all: what a frame leaves to spare (rollback netplay)
+	osd_ticks_t idle_ticks() const { return m_idle_ticks; }
 
 	// setters
 	void set_frameskip(int frameskip);
@@ -92,15 +111,19 @@ private:
 	// internal helpers
 	void exit();
 	void screenless_update_callback(s32 param);
+	void vector_present_update_callback(s32 param);
 	void postload();
 
 	// effective value helpers
 	bool effective_autoframeskip() const;
 	bool effective_throttle() const;
+	bool vector_present_active() const;
+	void update_vector_present_rate();
 
 	// speed and throttling helpers
 	int original_speed_setting() const;
 	bool finish_screen_updates();
+	void present_update(attotime current_time);
 	void update_throttle(attotime emutime);
 	osd_ticks_t throttle_until_ticks(osd_ticks_t target_ticks);
 	void update_frameskip();
@@ -119,6 +142,12 @@ private:
 
 	// screenless systems
 	emu_timer *         m_screenless_frame_timer;   // timer to signal VBLANK start
+	emu_timer *         m_vector_present_timer;     // optional host-rate vector presentation timer
+	u32                 m_vector_present_rate;      // requested presentation rate in whole Hz (0 = disabled)
+	double              m_vector_present_hz;        // exact presentation rate the timer runs at
+	bool                m_vector_present_auto;      // resolve presentation rate from the active monitor
+	bool                m_vector_presenting;        // current OSD update is a presentation-only vector refresh
+	bool                m_vector_list_sync;         // publish a new vector beam list at the presentation rate
 	bool                m_output_changed;           // did an output element change?
 
 	// throttling calculations
@@ -154,7 +183,10 @@ private:
 	u8                  m_frameskip_counter;        // counter that counts through the frameskip steps
 	s8                  m_frameskip_adjust;
 	bool                m_skipping_this_frame;      // flag: true if we are skipping the current frame
+	bool                m_resimulating = false;     // rollback resimulation: no draw, UI, OSD, throttle
+	bool                m_resim_saved_skip = false;
 	osd_ticks_t         m_average_oversleep;        // average number of ticks the OSD oversleeps
+	osd_ticks_t         m_idle_ticks = 0;
 
 	// snapshot stuff
 	render_target *     m_snap_target;              // screen shapshot target

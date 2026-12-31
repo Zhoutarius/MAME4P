@@ -77,6 +77,10 @@ void konppc_device::device_start()
 	}
 	save_item(NAME(m_cgboard_id));
 
+	// Hang Pilot doesn't use it
+	if (m_cgboard_type != CGBOARD_TYPE_HANGPLT)
+		save_item(NAME(m_enable_3d));
+
 	if (m_cgboard_type == CGBOARD_TYPE_NWKTR)
 	{
 		m_nwk_fifo_half_full_r = 0x100;
@@ -177,7 +181,8 @@ void konppc_device::cgboard_dsp_comm_w_ppc(offs_t offset, uint32_t data, uint32_
 
 			if (ACCESSING_BITS_16_23)
 			{
-				m_enable_3d[m_cgboard_id] = BIT(data, 22) ? true : false;
+				// Hornet: only Gradius IV and NBA Play By Play use it, when their self-test is over
+				m_enable_3d[m_cgboard_id] = BIT(data, (m_cgboard_type == CGBOARD_TYPE_HORNET) ? 20 : 22) ? true : false;
 			}
 
 			if (ACCESSING_BITS_0_7)

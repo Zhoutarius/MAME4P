@@ -68,6 +68,7 @@
 #include "wavwrite.h"
 #include "interface/audio.h"
 
+#include <atomic>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -166,12 +167,17 @@ namespace emu::detail {
 		const S *ptrs(u32 channel, s32 index) const { return &m_buffer[channel][m_sync_position + index]; }
 
 	private:
+		void compact();
+		void presave();
+
 		std::vector<std::vector<S>> m_buffer;
 		u64 m_sync_sample;
 		u32 m_write_position;
 		u32 m_sync_position;
 		u32 m_history;
 		u32 m_channels;
+		u32 m_save_size;
+		u32 m_dirty_end;  // past it, up to m_save_size, the buffer is clear
 	};
 }
 
@@ -358,17 +364,24 @@ private:
 class sound_manager
 {
 	friend class sound_stream;
+	struct vector_wave_state;
 
 	// reasons for muting
 	static constexpr u8 MUTE_REASON_PAUSE = 0x01;
 	static constexpr u8 MUTE_REASON_UI = 0x02;
 	static constexpr u8 MUTE_REASON_DEBUGGER = 0x04;
 	static constexpr u8 MUTE_REASON_SYSTEM = 0x08;
+	static constexpr u8 MUTE_REASON_VECTOR_PLAYBACK = 0x10;
 
 	// stream updates
 	static const attotime STREAMS_UPDATE_ATTOTIME;
 
 public:
+	void set_discard_output(bool discard) { m_discard_output = discard; }
+	// rollback netplay: the speakers' samples reach the OSD and the recordings this much later; until
+	// then a resimulation of their time replaces them with the corrected ones
+	void set_output_delay(const attotime &delay);
+
 	using sample_t = sound_stream::sample_t;
 
 	enum {
@@ -439,9 +452,12 @@ public:
 	bool ui_mute() const { return bool(m_muted & MUTE_REASON_UI); }
 	bool debugger_mute() const { return bool(m_muted & MUTE_REASON_DEBUGGER); }
 	bool system_mute() const { return bool(m_muted & MUTE_REASON_SYSTEM); }
+	bool vector_playback_mute() const { return bool(m_muted & MUTE_REASON_VECTOR_PLAYBACK); }
 	void ui_mute(bool turn_off) { mute(turn_off, MUTE_REASON_UI); }
 	void debugger_mute(bool turn_off) { mute(turn_off, MUTE_REASON_DEBUGGER); }
 	void system_mute(bool turn_off) { mute(turn_off, MUTE_REASON_SYSTEM); }
+	void vector_playback_mute(bool turn_off) { mute(turn_off, MUTE_REASON_VECTOR_PLAYBACK); }
+	void vector_playback_sync(double time_seconds, bool paused, bool discontinuity);
 
 	// master gain
 	float master_gain() const { return m_master_gain; }
@@ -481,6 +497,9 @@ public:
 	void set_resampler_hq_phases(u32 phases);
 
 private:
+	bool m_discard_output = false;                  // rollback resimulation: drop samples sent to the OSD
+	attotime m_output_delay = attotime::zero;
+
 	struct effect_step {
 		std::unique_ptr<audio_effect> m_effect;
 		emu::detail::output_buffer_flat<sample_t> m_buffer;
@@ -508,6 +527,11 @@ private:
 		emu::detail::output_buffer_flat<sample_t> m_effects_buffer;
 
 		std::vector<effect_step> m_effects;
+
+		// the samples of this update period, and of the earlier ones not output yet (with an output
+		// delay), by the time of the update that ends them
+		std::vector<std::vector<sample_t>> m_pending;
+		std::vector<std::pair<attotime, std::vector<std::vector<sample_t>>>> m_delayed;   // (vector: a deque would make speaker_info copied, not moved)
 
 		speaker_info(speaker_device &dev, u32 rate, u32 first_output);
 	};
@@ -594,6 +618,7 @@ private:
 	static std::vector<u32> find_channel_mapping(const osd::channel_position &pos, const osd::audio_info::node_info *node);
 	void startup_cleanups();
 	void streams_update();
+	bool output_speakers(attotime now);
 	template<bool is_output, typename S> void apply_osd_changes(std::vector<S> &streams);
 	void osd_information_update();
 	void generate_mapping();
@@ -603,6 +628,8 @@ private:
 	void rebuild_all_resamplers();
 	void rebuild_all_stream_resamplers();
 	void run_effects();
+	void start_vector_audio();
+	void inject_vector_audio();
 
 	u64 rate_and_time_to_index(attotime time, u32 sample_rate) const;
 	u64 rate_and_last_sync_to_index(u32 sample_rate) const { return rate_and_time_to_index(m_last_sync_time, sample_rate); }
@@ -658,6 +685,8 @@ private:
 	bool m_nosound_mode;                   // true if we're in "nosound" mode
 	int m_unique_id;                       // unique ID used for stream identification
 	util::wav_file_ptr m_wavfile;          // WAV file for streaming
+	util::wav_file_ptr m_vector_wavfile;   // MVEC companion WAV recording
+	std::unique_ptr<vector_wave_state> m_vector_wave; // MVEC companion WAV playback
 
 	// streams data
 	std::vector<std::unique_ptr<sound_stream>> m_stream_list; // list of streams

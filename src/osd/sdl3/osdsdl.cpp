@@ -12,6 +12,8 @@
 
 // TODO: reduce dependence on concrete emu classes
 #include "emu.h"
+#include "input.h"
+#include "inputdev.h"
 #include "main.h"
 #include "render.h"
 #include "uiinput.h"
@@ -472,7 +474,10 @@ bool sdl_osd_interface::should_hide_mouse()
 		return false;
 
 	// if neither mice nor lightguns are enabled in the core, then no
-	if (!options().mouse() && !options().lightgun())
+	// (the <control>_device options can enable them for a system, too)
+	if (!options().mouse() && !options().lightgun() &&
+			!machine().input().device_class(DEVICE_CLASS_MOUSE).enabled() &&
+			!machine().input().device_class(DEVICE_CLASS_LIGHTGUN).enabled())
 		return false;
 
 	if (!mouse_over_window())
@@ -524,6 +529,12 @@ void sdl_osd_interface::process_events()
 			case SDL_EVENT_WINDOW_DESTROYED:
 			case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
 			process_window_event(event);
+			break;
+
+		case SDL_EVENT_QUIT:
+			// SIGTERM or SIGINT, e.g. Steam closing the game, or Cmd+Q on a Mac: quit as from the menu,
+			// which saves the NVRAM and, online, tells the other players
+			machine().schedule_exit();
 			break;
 
 		case SDL_EVENT_KEY_DOWN:

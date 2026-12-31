@@ -68,6 +68,7 @@ void i82371sb_isa_device::device_add_mconfig(machine_config &config)
 	m_pit8254->out_handler<0>().set(FUNC(i82371sb_isa_device::at_pit8254_out0_changed));
 	m_pit8254->set_clk<1>(4772720 / 4); // DRAM refresh
 	m_pit8254->out_handler<1>().set(FUNC(i82371sb_isa_device::at_pit8254_out1_changed));
+	m_pit8254->set_polled_output<1>(); // see at_portb_r
 	m_pit8254->set_clk<2>(4772720 / 4); // PIO port C pin 4, and speaker polling enough
 	m_pit8254->out_handler<2>().set(FUNC(i82371sb_isa_device::at_pit8254_out2_changed));
 
@@ -186,6 +187,40 @@ void i82371sb_isa_device::device_start()
 	pci_device::device_start();
 	m_pci_root->set_pin_mapper(pci_pin_mapper(*this, FUNC(i82371sb_isa_device::pin_mapper)));
 	m_pci_root->set_irq_handler(pci_irq_handler(*this, FUNC(i82371sb_isa_device::irq_handler)));
+
+	save_item(NAME(see));
+	save_item(NAME(xbcs));
+	save_item(NAME(mstat));
+	save_item(NAME(pcsc));
+	save_item(NAME(smien));
+	save_item(NAME(smireq));
+	save_item(NAME(apmc));
+	save_item(NAME(apms));
+	save_item(NAME(iort));
+	save_item(NAME(pirqrc));
+	save_item(NAME(tom));
+	save_item(NAME(mbirq0));
+	save_item(NAME(mbirq1));
+	save_item(NAME(mbdma));
+	save_item(NAME(apicbase));
+	save_item(NAME(dlc));
+	save_item(NAME(smicntl));
+	save_item(NAME(ftmr));
+	save_item(NAME(ctlmtr));
+	save_item(NAME(cthmtr));
+	save_item(NAME(reset_control));
+	save_item(NAME(m_at_spkrdata));
+	save_item(NAME(m_pit_out2));
+	save_item(NAME(m_dma_channel));
+	save_item(NAME(m_cur_eop));
+	save_item(NAME(m_dma_high_byte));
+	save_item(NAME(m_at_speaker));
+	save_item(NAME(m_refresh));
+	save_item(NAME(m_channel_check));
+	save_item(NAME(m_nmi_enabled));
+	save_item(NAME(m_eisa_irq_mode));
+	save_item(NAME(m_dma_offset));
+	save_item(NAME(m_at_pages));
 }
 
 void i82371sb_isa_device::device_reset()
@@ -261,9 +296,12 @@ uint16_t i82371sb_isa_device::xbcs_r()
 
 void i82371sb_isa_device::xbcs_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
+	uint16_t const old = xbcs;
 	COMBINE_DATA(&xbcs);
 	logerror("xbcs = %04x\n", xbcs);
-	// TODO: likely needs a remap_cb
+	// the BIOS switches its lower half off before it starts the operating system
+	if (BIT(old ^ xbcs, 6))
+		remap_cb();
 }
 
 uint8_t i82371sb_isa_device::pirqrc_r(offs_t offset)
@@ -445,6 +483,11 @@ void i82371sb_isa_device::cthtmr_w(uint8_t data)
 	logerror("cthmtr = %02x\n", cthmtr);
 }
 
+uint32_t i82371sb_isa_device::bios_size() const
+{
+	return m_region->bytes();
+}
+
 void i82371sb_isa_device::map_bios(address_space *memory_space, uint32_t start, uint32_t end)
 {
 	uint32_t mask = m_region->bytes() - 1;
@@ -463,8 +506,8 @@ void i82371sb_isa_device::map_extra(
 {
 	// assume that map_extra of the southbridge is called before the one of the northbridge
 	m_isabus->remap(AS_PROGRAM, 0, 1 << 24);
-	map_bios(memory_space, 0xffffffff - m_region->bytes() + 1, 0xffffffff);
-	map_bios(memory_space, 0x000e0000, 0x000fffff);
+	map_bios(memory_space, 0xffffffff - bios_size() + 1, 0xffffffff);
+	map_bios(memory_space, BIT(xbcs, 6) ? 0x000e0000 : 0x000f0000, 0x000fffff);
 	m_isabus->remap(AS_IO, 0, 0xffff);
 	io_space->install_device(0, 0xffff, *this, &i82371sb_isa_device::internal_io_map);
 
@@ -866,6 +909,15 @@ void i82371sb_isa_device::pc_irq15_w(int state)  { m_pic8259_slave->ir7_w(state)
 uint8_t i82371sb_isa_device::at_portb_r()
 {
 	uint8_t data = m_at_speaker;
+
+	if (!machine().side_effects_disabled())
+	{
+		m_pit8254->update_output(1); // brings m_refresh up to date
+
+		// A port on the ISA bus takes about a microsecond. Programs measure time by watching the refresh bit,
+		// and would read it hundreds of times too often otherwise.
+		m_maincpu->eat_cycles(m_maincpu->attotime_to_cycles(attotime::from_usec(1)));
+	}
 
 	data &= ~0xd0; /* AT BIOS don't likes this being set */
 	/* 0x10 is the dram refresh line bit on the 5170, just a timer here, 15.085us. */

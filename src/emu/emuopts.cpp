@@ -20,6 +20,7 @@
 #include "corestr.h"
 #include "path.h"
 
+#include <cstdlib>
 #include <stack>
 
 
@@ -95,6 +96,8 @@ const options_entry emu_options::s_option_entries[] =
 	{ OPTION_SPEED "(0.1-100)",                          "1.0",       core_options::option_type::FLOAT,      "controls the speed of gameplay, relative to realtime; smaller numbers are slower" },
 	{ OPTION_REFRESHSPEED ";rs",                         "0",         core_options::option_type::BOOLEAN,    "automatically adjust emulation speed to keep the emulated refresh rate slower than the host screen" },
 	{ OPTION_LOWLATENCY ";lolat",                        "0",         core_options::option_type::BOOLEAN,    "draws new frame before throttling to reduce input latency" },
+	{ OPTION_RUN_AHEAD "(0-4)",                           "0",         core_options::option_type::INTEGER,    "frames to run ahead of the display, hiding a system's own input lag; each one costs another emulated frame" },
+	{ OPTION_SUPERSAMPLE "(1-4)",                         "1",         core_options::option_type::INTEGER,    "draw 3D at this many times the original resolution and average it down, for smoother edges (Konami M2 up to 2, Hyper Neo Geo 64 up to 4)" },
 
 	// render options
 	{ nullptr,                                           nullptr,     core_options::option_type::HEADER,     "CORE RENDER OPTIONS" },
@@ -139,6 +142,34 @@ const options_entry emu_options::s_option_entries[] =
 	{ OPTION_BEAM_DOT_SIZE,                              "1.0",       core_options::option_type::FLOAT,      "set vector beam size for dots" },
 	{ OPTION_BEAM_INTENSITY_WEIGHT,                      "0",         core_options::option_type::FLOAT,      "set vector beam intensity weight " },
 	{ OPTION_FLICKER,                                    "0",         core_options::option_type::FLOAT,      "set vector flicker effect" },
+	{ OPTION_VECTOR_OVERSCAN_X,                          "1.0",       core_options::option_type::FLOAT,      "set vector overscan zoom factor (X), < 1.0 reveals off-screen beams" },
+	{ OPTION_VECTOR_OVERSCAN_Y,                          "1.0",       core_options::option_type::FLOAT,      "set vector overscan zoom factor (Y), < 1.0 reveals off-screen beams" },
+	{ OPTION_VECTOR_BLANK_LEAK,                          "0.0",       core_options::option_type::FLOAT,      "set vector blanked-beam leak level (0 = off), faintly draws blanked retrace/move paths" },
+	{ OPTION_VECTOR_COLOR_BLEED ";vecbleed",             "1",         core_options::option_type::BOOLEAN,    "reproduce the colour leak of generators whose dark guns are not fully cut off (Quantum): its ColorRAM pull-downs only divide the Z reference rather than ground it, so a dark gun still passes a share of it and bright vectors wash towards white. Off clamps a dark gun to black, which is what MAME did before" },
+	{ OPTION_VECTOR_CLOCK_STRETCH ";vecstretch",         "1.0",       core_options::option_type::FLOAT,      "CPU clock cycles a board's vector-memory access costs the CPU, for the machines that stretch it (Major Havoc holds F0a high for one period whenever the alpha addresses vector RAM, so the circuit value is 1.0). 0 turns it off, which is what MAME did before. Fractional values accumulate, so 1.5 stretches every other access twice" },
+	{ OPTION_VECTOR_VG_STALL ";vecvgstall",              "1.0",       core_options::option_type::FLOAT,      "CPU-clock periods the VECTOR GENERATOR loses per CPU vector-memory access, on the boards that arbitrate that memory. The other half of vector_clock_stretch: on Major Havoc the same STRETCHa that stretches the alpha also raises VMEMEN, which hands the address multiplexer to the alpha AND inhibits the generator's state-machine clock (SP-252 sheet 6B, 5C LS27 pin 11), so the real sweep is lengthened by the CPU's traffic while MAME's runs at a constant rate. The default 1.0 is the circuit value, one such period per access; 0 turns it off, which is what MAME did before. Fractional values accumulate" },
+	{ OPTION_VECTOR_CCPU_DWELL ";ccpudwell",              "21.0",      core_options::option_type::FLOAT,      "microseconds a Cinematronics CCPU draw-vector holds the beam before it starts moving. It is what makes a degenerate vector a bright parked dot, and it is set where the renderer's two energy branches meet, so a one-pixel stroke comes out as bright as the dot beside it instead of falling off a cliff" },
+	{ OPTION_VECTOR_CCPU_RATE ";ccpurate",                "1.62",      core_options::option_type::FLOAT,      "screen pixels per microsecond a Cinematronics CCPU beam sweeps once it is moving. Sets how bright a long stroke is: raise it and long strokes are swept faster and come out dimmer, lower it and they brighten. Without a length term at all a long vector is drawn in the same time as a short one and fades out" },
+	{ OPTION_VECTOR_BEAM_WINDOW ";beamwin",              "1",         core_options::option_type::BOOLEAN,    "deposit only the slice of the beam sweep each present covers, letting the phosphor hold the rest; turns the vector presentation timer on by itself" },
+	{ OPTION_VECTOR_BEAM_IDLE_MS ";vecidle",             "auto",      core_options::option_type::STRING,     "stop depositing after the beam has been parked this many ms with no new list, so a halted AVG/DVG (a self-test, for example) fades out instead of leaving the last picture's scattered light on screen (auto = the phosphor's own decay time, 0 = off)" },
+	{ OPTION_VECTOR_LIST_SYNC ";veclistsync",             "1",         core_options::option_type::BOOLEAN,    "hand a new vector beam list to the renderer at the presentation rate instead of at the next emulated screen refresh, so a pass is presented for as long as it really lived" },
+	{ OPTION_VECTOR_QUALITY ";vecq",                     nullptr,     core_options::option_type::STRING,     "vector rendering effort preset: high, medium or low - sets render scale, output scale and the beam time window together (unset = leave each as configured)" },
+	{ OPTION_VECTOR_WINDOW_SCATTER,                      "0",         core_options::option_type::BOOLEAN,    "clip-window scatter for the hardware that has the circuit (Major Havoc, Battlezone): the latched edge lands somewhere slightly different every frame, seen as the window wobbling. Off by default - on Battlezone all four edges are held, so the whole frame breathes. The other three imperfections (droop, dielectric absorption, offset) are always on" },
+	{ OPTION_VECTOR_WINDOW_DROOP,                        "5.0",       core_options::option_type::FLOAT,      "clip-window sample-and-hold droop, percent of screen height per second (0 = off, ideal hold)" },
+	{ OPTION_VECTOR_WINDOW_MEMORY,                       "0.005",       core_options::option_type::FLOAT,      "clip-window hold-capacitor dielectric absorption, 0..1 fraction pulled toward earlier samples (0 = off)" },
+	{ OPTION_VECTOR_WINDOW_JITTER,                       "1.0",       core_options::option_type::FLOAT,      "clip-window per-sample scatter, percent of screen height; constant until that edge is latched again. Needs -vector_window_scatter, which is what switches the scatter on" },
+	{ OPTION_VECTOR_WINDOW_BIAS,                         "0.5",       core_options::option_type::FLOAT,      "clip-window systematic offset (charge injection / comparator offset), percent of screen height" },
+	{ OPTION_VECTOR_EVENT_DUMP,                          nullptr,     core_options::option_type::PATH,       "debug: write timed beam events to this CSV file" },
+	{ OPTION_VECTOR_RECORD,                              nullptr,     core_options::option_type::PATH,       "record final vector beam events to an MVEC stream" },
+	{ OPTION_VECTOR_PLAYBACK,                            nullptr,     core_options::option_type::PATH,       "play back final vector beam events from an MVEC stream" },
+	{ OPTION_VECTOR_PLAYBACK_END ";vector_exit_after_playback(0-2)", "0", core_options::option_type::INTEGER, "what to do when vector playback reaches the end of the stream (0 = hold the last frame, 1 = close the program, 2 = loop back to the first frame)" },
+	{ OPTION_VECTOR_PLAYBACK_START ";vecstart",          "0",         core_options::option_type::INTEGER,    "seek to this frame when vector playback starts, counting from 1 as the overlay does (0 = the beginning), so a run can be reproduced without driving the goto tool by hand" },
+	{ OPTION_VECTOR_PLAYBACK_PAUSE ";vecpause",          "0",         core_options::option_type::BOOLEAN,    "start vector playback paused, so -vector_playback_start lands on a still frame that an external capture can be timed against" },
+	{ OPTION_VECTOR_PLAYBACK_ADVANCE ";vecadvance",     "0",         core_options::option_type::INTEGER,    "play this many frames after -vector_playback_start before pausing, so the phosphor pool is warm and carries the trails that frame really follows (0 = pause immediately)" },
+	{ OPTION_VECTOR_PLAYBACK_DECAY ";vecdecay",         "0",         core_options::option_type::INTEGER,    "after reaching the paused frame, advance display time by this many recorded frame periods while drawing NOTHING, so what remains is pure phosphor decay of that one frame (0 = off)" },
+	{ OPTION_VECTOR_PLAYBACK_OVERLAY,                    "1",         core_options::option_type::BOOLEAN,    "show the vector playback position overlay (use -novector_playback_overlay to start hidden; Alt+O still toggles it)" },
+	{ OPTION_VECTOR_PRESENT_RATE ";vecpresent",          "0",         core_options::option_type::STRING,     "present vector video at this rate without changing emulation timing (0 = off, auto = monitor rate)" },
+	{ OPTION_VECTOR_PHOSPHOR_RATE ";vecphosphor(0-360)", "0",         core_options::option_type::INTEGER,    "limit vector phosphor/monitor chain updates per second during high-rate presentation (0 = unlimited)" },
 
 	// sound options
 	{ nullptr,                                           nullptr,     core_options::option_type::HEADER,     "CORE SOUND OPTIONS" },
@@ -172,7 +203,7 @@ const options_entry emu_options::s_option_entries[] =
 	{ OPTION_PEDAL_DEVICE ";pedal",                      "keyboard",  core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a pedal control is present" },
 	{ OPTION_DIAL_DEVICE ";dial",                        "keyboard",  core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a dial control is present" },
 	{ OPTION_TRACKBALL_DEVICE ";trackball",              "keyboard",  core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a trackball control is present" },
-	{ OPTION_LIGHTGUN_DEVICE,                            "keyboard",  core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a lightgun control is present" },
+	{ OPTION_LIGHTGUN_DEVICE,                            "mouse",     core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a lightgun control is present" },
 	{ OPTION_POSITIONAL_DEVICE,                          "keyboard",  core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a positional control is present" },
 	{ OPTION_MOUSE_DEVICE,                               "mouse",     core_options::option_type::STRING,     "enable (none|keyboard|mouse|lightgun|joystick) if a mouse control is present" },
 
@@ -187,6 +218,15 @@ const options_entry emu_options::s_option_entries[] =
 	{ OPTION_DEBUGLOG,                                   "0",         core_options::option_type::BOOLEAN,    "write debug console output to debug.log" },
 
 	// comm options
+	{ nullptr,                                           nullptr,     core_options::option_type::HEADER,     "CORE NETPLAY OPTIONS" },
+	{ OPTION_NETPLAY_HOST,                               "0",         core_options::option_type::INTEGER,    "host a rollback netplay session on this UDP port" },
+	{ OPTION_NETPLAY_JOIN,                               "",          core_options::option_type::STRING,     "join a rollback netplay session: its room code, or host:port" },
+	{ OPTION_NETPLAY_PLAYERS,                            "0",         core_options::option_type::INTEGER,    "start by itself when this many players have joined (host; 0: as many as the system has); Start starts earlier" },
+	{ OPTION_NETPLAY_HASH_EVERY,                         "30",        core_options::option_type::INTEGER,    "frames between desync checks (host)" },
+	{ OPTION_NETPLAY_TRACKERS,                           "tracker.opentrackr.org:1337;open.stealth.si:80;tracker-udp.gbitt.info:80;tracker.qu.ax:6969;tracker.nyaa.vc:6969", core_options::option_type::STRING, "UDP BitTorrent trackers where the room's players find each other, separated by ; (empty: only at home)" },
+	{ OPTION_NETPLAY_STUN,                               "stun.l.google.com:19302;stun.cloudflare.com:3478;stun.nextcloud.com:3478", core_options::option_type::STRING, "STUN servers that tell the public address, separated by ; (empty: the local port is announced)" },
+	{ OPTION_NETPLAY_LOGS,                               "",          core_options::option_type::PATH,       "write the log of every session, with the other players' logs, in this folder (empty: none)" },
+
 	{ nullptr,                                           nullptr,     core_options::option_type::HEADER,     "CORE COMM OPTIONS" },
 	{ OPTION_COMM_LOCAL_HOST,                            "0.0.0.0",   core_options::option_type::STRING,     "local address to bind to" },
 	{ OPTION_COMM_LOCAL_PORT,                            "15112",     core_options::option_type::STRING,     "local port to bind to" },
@@ -421,6 +461,54 @@ namespace
 }
 
 
+//-------------------------------------------------
+//  vector_quality_preset - the four settings
+//  -vector_quality stands for
+//-------------------------------------------------
+
+bool emu_options::vector_quality_preset(float &render_scale, float &output_scale, bool &beam_window, int &present_rate, bool &rgb_spot) const
+{
+	const char *const name = vector_quality();
+	if (!name || !*name)
+		return false;
+	// The scales are what actually costs: the beam time window is a presentation choice on top, and it
+	// is the first thing to go on a machine that cannot afford it.
+	//
+	// The present rate matters because the window promotes it to auto, and auto on a 144 Hz panel runs
+	// the phosphor and monitor chain 144 times a second - the one cap for that, vector_phosphor_rate,
+	// cannot help while the window is on, since every present carries a different slice of the sweep.
+	// So medium pins the rate at 60 rather than letting the monitor decide how much work to ask for.
+	// low leaves it at 0: with the window off nothing promotes it, and the present loop does not run
+	// at all, which is the cheapest the renderer gets. Naming a rate there would build that loop back.
+	//
+	// The per-channel beam spot is the one setting here that resolution cannot reach. It evaluates the
+	// analytic line's coverage once per gun instead of once, in the heaviest fragment shader in the
+	// chain, and the widest of the three scales also inflates every quad - so its cost is ALU and fill
+	// per stroke, unchanged by how small the target is. Measured on an Intel HD 520 it is the whole
+	// gap between the colour chains running full speed and not: low turns it off, and the tuned scales
+	// stay where they are for the moment quality goes back up.
+	if (!core_stricmp(name, "high"))
+	{
+		render_scale = 1.0f; output_scale = 1.0f; beam_window = true; present_rate = -1; rgb_spot = true;
+	}
+	else if (!core_stricmp(name, "medium") || !core_stricmp(name, "middle"))
+	{
+		render_scale = 0.75f; output_scale = 0.75f; beam_window = true; present_rate = 60; rgb_spot = true;
+	}
+	else if (!core_stricmp(name, "low"))
+	{
+		render_scale = 0.5f; output_scale = 0.5f; beam_window = false; present_rate = 0; rgb_spot = false;
+	}
+	else
+	{
+		osd_printf_warning("Unknown -%s '%s'; expected high, medium or low. Ignoring.\n",
+				OPTION_VECTOR_QUALITY, name);
+		return false;
+	}
+	return true;
+}
+
+
 //**************************************************************************
 //  EMU OPTIONS
 //**************************************************************************
@@ -472,6 +560,40 @@ emu_options::~emu_options()
 //-------------------------------------------------
 //  system_name
 //-------------------------------------------------
+
+//-------------------------------------------------
+//  vector_beam_idle_ms - how long the beam may
+//  stay parked before deposits stop
+//-------------------------------------------------
+
+double emu_options::vector_beam_idle_ms() const
+{
+	const char *const setting = value(OPTION_VECTOR_BEAM_IDLE_MS);
+	// "auto" (and an empty setting) means "as long as the phosphor keeps light": the renderer
+	// substitutes the active chain's phosphor_total_ms, because once the pool has fully decayed
+	// there is nothing left on the tube face for the retained list to scatter.
+	if (!setting || !*setting || !core_stricmp(setting, "auto"))
+		return -1.0;
+	if (!core_stricmp(setting, "off") || !core_stricmp(setting, "none"))
+		return 0.0;
+
+	char *end = nullptr;
+	const double ms = std::strtod(setting, &end);
+	return (end && !*end && ms >= 0.0) ? ms : -1.0;
+}
+
+
+int emu_options::vector_present_rate() const
+{
+	const char *const setting = value(OPTION_VECTOR_PRESENT_RATE);
+	if (setting && !core_stricmp(setting, "auto"))
+		return -1;
+
+	char *end = nullptr;
+	const long rate = setting ? std::strtol(setting, &end, 10) : 0;
+	return (end && !*end) ? std::clamp(int(rate), 0, 360) : 0;
+}
+
 
 const char *emu_options::system_name() const
 {

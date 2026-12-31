@@ -5,6 +5,9 @@
 
 #include "multibyte.h"
 
+#include <algorithm>
+#include <cmath>
+
 //#define VERBOSE (LOG_GENERAL)
 //#define LOG_OUTPUT_FUNC osd_printf_info
 #include "logmacro.h"
@@ -31,7 +34,12 @@ ata_mass_storage_device_base::ata_mass_storage_device_base(const machine_config 
 	m_num_heads(0), m_cur_lba(0), m_block_count(0), m_sectors_until_int(0), m_master_password_enable(0), m_user_password_enable(0),
 	m_master_password(nullptr),
 	m_user_password(nullptr),
-	m_dma_transfer_time(attotime::zero)
+	m_dma_transfer_time(attotime::zero),
+	m_mechanics{ 0, 0, 0, attotime::zero, attotime::zero },
+	m_read_first(0),
+	m_read_lba(0),
+	m_read_time(attotime::zero),
+	m_read_host(0)
 {
 }
 
@@ -213,6 +221,14 @@ void ata_mass_storage_device_base::device_start()
 	save_item(NAME(m_master_password_enable));
 	save_item(NAME(m_user_password_enable));
 	save_item(NAME(m_block_count));
+
+	if (m_mechanics.sectors_per_second)
+	{
+		save_item(NAME(m_read_first));
+		save_item(NAME(m_read_lba));
+		save_item(NAME(m_read_time));
+		save_item(NAME(m_read_host));
+	}
 }
 
 void ata_mass_storage_device_base::soft_reset()
@@ -401,6 +417,50 @@ attotime ata_mass_storage_device_base::seek_time()
 	return seek_time + TIME_AVERAGE_ROTATIONAL_LATENCY;
 }
 
+// The time until a real drive has this sector in its buffer. If it isn't reading there already, the heads move.
+attotime ata_mass_storage_device_base::time_until_read(uint32_t lba)
+{
+	attotime const now = machine().time();
+
+	// It has read on since then, until its buffer was full.
+	if (now > m_read_time)
+	{
+		uint64_t const passed = (now - m_read_time).as_ticks(m_mechanics.sectors_per_second);
+		uint32_t const full = std::max(m_read_host + m_mechanics.buffer_sectors, m_read_lba);
+		if (m_read_lba + passed >= full)
+		{
+			m_read_lba = full;
+			m_read_time = now;
+		}
+		else
+		{
+			m_read_lba += passed;
+			m_read_time += attotime::from_ticks(passed, m_mechanics.sectors_per_second);
+		}
+	}
+
+	uint32_t const oldest = std::max(m_read_first, m_read_lba - std::min(m_read_lba, m_mechanics.buffer_sectors));
+	uint32_t const track = m_mechanics.revolutions ? (m_mechanics.sectors_per_second * 60 / m_mechanics.revolutions) : 1;
+	if (lba < oldest || lba >= m_read_lba + track)
+	{
+		// The time grows with the square root of the distance as long as the heads don't reach their full speed. On average,
+		// the sector arrives after half a revolution.
+		double const total = std::max(double(m_num_cylinders) * m_num_heads * m_num_sectors, 1.0);
+		double const distance = std::min(std::abs(double(lba) - double(m_read_lba)) / total, 1.0);
+		attotime const seek = m_mechanics.track_seek + attotime::from_double((m_mechanics.full_seek - m_mechanics.track_seek).as_double() * std::sqrt(distance));
+		m_read_first = m_read_lba = lba;
+		m_read_time = now + seek;
+		if (m_mechanics.revolutions)
+			m_read_time += attotime::from_seconds(30) / m_mechanics.revolutions;
+	}
+	m_read_host = lba + 1;
+
+	if (lba < m_read_lba)
+		return attotime::zero;
+	attotime const done = m_read_time + attotime::from_ticks(lba + 1 - m_read_lba, m_mechanics.sectors_per_second);
+	return (done > now) ? (done - now) : attotime::zero;
+}
+
 void ata_mass_storage_device_base::fill_buffer()
 {
 	switch (m_command)
@@ -415,6 +475,18 @@ void ata_mass_storage_device_base::fill_buffer()
 
 		if (m_sector_count > 0)
 		{
+			// A block starts as soon as all of it is in the buffer of the drive.
+			attotime wait = attotime::zero;
+			if (m_mechanics.sectors_per_second && m_sectors_until_int == 1)
+				wait = time_until_read(m_cur_lba + next_block() - 1);
+			if (wait != attotime::zero)
+			{
+				set_irq(CLEAR_LINE);
+				set_dasp(ASSERT_LINE);
+				start_busy(wait, PARAM_COMMAND);
+				break;
+			}
+
 			// Read the next sector with no delay
 			finished_read();
 		}
@@ -433,10 +505,12 @@ void ata_mass_storage_device_base::fill_buffer()
 		{
 			set_irq(CLEAR_LINE);
 			set_dasp(ASSERT_LINE);
+			attotime delay = TIME_BETWEEN_SECTORS;
 			if (m_command == IDE_COMMAND_READ_DMA)
-				start_busy(TIME_BETWEEN_SECTORS + m_dma_transfer_time, PARAM_COMMAND);
-			else
-				start_busy(TIME_BETWEEN_SECTORS, PARAM_COMMAND);
+				delay += m_dma_transfer_time;
+			if (m_mechanics.sectors_per_second)
+				delay = std::max(delay, time_until_read(m_cur_lba));
+			start_busy(delay, PARAM_COMMAND);
 		}
 		break;
 	}
@@ -511,11 +585,19 @@ void ata_mass_storage_device_base::read_first_sector()
 	else
 	{
 		set_dasp(ASSERT_LINE);
+		if (m_command != IDE_COMMAND_READ_BUFFER)
+			prefetch(lba_address(), m_sector_count);
 
 		if (m_command == IDE_COMMAND_READ_BUFFER)
 		{
 			// don't call seek_time() here (that will trash m_cur_lba), just give a nominal delay
 			start_busy(TIME_BETWEEN_SECTORS, PARAM_COMMAND);
+		}
+		else if (m_mechanics.sectors_per_second)
+		{
+			m_cur_lba = lba_address();
+			uint32_t const last = m_cur_lba + ((m_command == IDE_COMMAND_READ_MULTIPLE) ? (next_block() - 1) : 0);
+			start_busy(MINIMUM_COMMAND_TIME + time_until_read(last), PARAM_COMMAND);
 		}
 		else
 		{
@@ -906,6 +988,12 @@ void ide_hdd_device_base::device_reset()
 			m_num_cylinders = hdinfo.cylinders;
 			m_num_sectors = hdinfo.sectors;
 			m_num_heads = hdinfo.heads;
+			if (m_native_geometry && hdinfo.heads > 16)
+			{
+				m_num_cylinders = std::min<uint32_t>(hdinfo.cylinders * hdinfo.heads * hdinfo.sectors / (16 * 63), 65535);
+				m_num_sectors = 63;
+				m_num_heads = 16;
+			}
 			osd_printf_verbose("%s: Mounted disk image CHS: %u %u %u\n",
 					tag(),
 					m_num_cylinders,
@@ -927,6 +1015,9 @@ void ide_hdd_device_base::device_reset()
 		}
 
 		m_can_identify_device = 1;
+
+		// the boot sector, and the image gets into the memory of the computer meanwhile
+		prefetch(0, 1);
 	}
 
 	ata_mass_storage_device_base::device_reset();

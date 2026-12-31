@@ -91,7 +91,7 @@ private:
 
 	struct YMF271Group
 	{
-		uint8_t sync, pfm;
+		uint8_t sync = 0, pfm = 0;
 	};
 
 	void init_state();

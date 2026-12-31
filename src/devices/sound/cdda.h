@@ -13,6 +13,19 @@ class cdda_device : public device_t, public device_sound_interface
 public:
 	cdda_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 44100);
 
+	// Sectors that are empty because the disc could not be read there when it was dumped.  If they are
+	// indeed empty, the same bars of the music from another place of the track are played instead.
+	struct gap_fill
+	{
+		uint8_t  track;     // number on the disc, from 1
+		uint32_t start;     // first empty sector, from the start of the track
+		uint32_t sectors;
+		int32_t  offset;    // distance to the replacement, in samples
+		uint8_t  level_start = 100; // percent, for music that fades
+		uint8_t  level_end = 100;
+	};
+	template <size_t N> void set_gap_fills(const gap_fill (&fills)[N]) { m_gap_fills = fills; m_num_gap_fills = N; }
+
 	template<typename T> void set_cdrom_tag(T &&tag) { m_disc.set_tag(std::forward<T>(tag)); }
 
 	void start_audio(uint32_t startlba, uint32_t numblocks);
@@ -41,6 +54,8 @@ protected:
 
 private:
 	void get_audio_data(sound_stream &stream);
+	bool sector_is_empty(uint32_t lba);
+	void fill_gap(uint32_t lba, uint8_t *data);
 
 	required_device<cdrom_image_device> m_disc;
 
@@ -58,6 +73,9 @@ private:
 	uint32_t              m_sequence_counter;
 
 	devcb_write_line m_audio_end_cb;
+
+	const gap_fill *      m_gap_fills;
+	size_t                m_num_gap_fills;
 };
 
 DECLARE_DEVICE_TYPE(CDDA, cdda_device)

@@ -110,7 +110,7 @@ private:
 	struct Regs
 	{
 		uint16_t pc;          //program counter
-		uint16_t stack[16];   //LIFO
+		uint16_t stack[16] = { };   //LIFO
 		uint16_t rp;          //ROM pointer
 		uint16_t dp;          //data pointer
 		uint8_t  sp;          //stack pointer

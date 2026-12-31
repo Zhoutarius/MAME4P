@@ -86,6 +86,7 @@ private:
 	bool                    m_firstrun;
 
 	emu_timer *                        m_autoboot_timer;    // auto-boot timer
+	bool                               m_autoboot_done = false; // run since the last reset: a loaded state can fire the timer again
 	std::unique_ptr<sol::load_result>  m_autoboot_script;   // auto-boot script
 	std::unique_ptr<mame_ui_manager>   m_ui;                // internal data from ui.cpp
 	std::unique_ptr<cheat_manager>     m_cheat;             // internal data from cheat.cpp

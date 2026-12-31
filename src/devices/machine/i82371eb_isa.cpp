@@ -31,7 +31,13 @@ DEFINE_DEVICE_TYPE(I82371EB_ISA, i82371eb_isa_device, "i82371eb_isa", "Intel 823
 i82371eb_isa_device::i82371eb_isa_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: i82371sb_isa_device(mconfig, I82371EB_ISA, tag, owner, clock)
 	, m_rtc(*this, "rtc")
+	, m_flash(*this, finder_base::DUMMY_TAG)
 	, m_a20m_callback(*this)
+	, m_apmc_callback(*this)
+	, m_rtc_index{ 0, 0 }
+	, m_ext_gatea20(0)
+	, m_fast_gatea20(0)
+	, m_port92(0)
 {
 	// 0x060100 - Bridge device, PCI-to-ISA bridge
 	// TODO: above can change to 0x068000 if positive decode is used.
@@ -45,9 +51,8 @@ void i82371eb_isa_device::device_add_mconfig(machine_config &config)
 {
 	i82371sb_isa_device::device_add_mconfig(config);
 
-	// TODO: bump to DS12885EXT
-//  DS12885EXT(config, m_rtc, XTAL(32'768));
-	MC146818(config, m_rtc, XTAL(32'768));
+	// two banks of 128 bytes
+	DS12885EXT(config, m_rtc, XTAL(32'768));
 	m_rtc->irq().set(m_pic8259_slave, FUNC(pic8259_device::ir0_w));
 	m_rtc->set_century_index(0x32);
 }
@@ -62,6 +67,10 @@ void i82371eb_isa_device::device_start()
 	save_item(NAME(m_ddmabp));
 	save_item(NAME(m_gencfg));
 	save_item(NAME(m_rtccfg));
+	save_item(NAME(m_rtc_index));
+	save_item(NAME(m_ext_gatea20));
+	save_item(NAME(m_fast_gatea20));
+	save_item(NAME(m_port92));
 }
 
 void i82371eb_isa_device::device_reset()
@@ -74,6 +83,8 @@ void i82371eb_isa_device::device_reset()
 	std::fill(std::begin(m_ddmabp), std::end(m_ddmabp), 0);
 	std::fill(std::begin(m_gencfg), std::end(m_gencfg), 0);
 	m_rtccfg = 0x21;
+	m_fast_gatea20 = 0;
+	m_port92 = 0;
 }
 
 
@@ -218,7 +229,7 @@ void i82371eb_isa_device::pdmacfg_w(offs_t offset, u8 data)
 // cfr. Specification Update section 17 "RTC Index Register Read"
 template <unsigned E> u8 i82371eb_isa_device::rtc_index_r(offs_t offset)
 {
-	u8 res = m_rtc_index;
+	u8 res = m_rtc_index[E];
 	if (!E)
 		res |= (m_nmi_enabled << 7);
 	return res;
@@ -226,7 +237,7 @@ template <unsigned E> u8 i82371eb_isa_device::rtc_index_r(offs_t offset)
 
 template <unsigned E> void i82371eb_isa_device::rtc_index_w(offs_t offset, u8 data)
 {
-	m_rtc_index = data & 0x7f;
+	m_rtc_index[E] = data & 0x7f;
 	// TODO: documentation claims reversed meaning compared to any other southbridge
 	// i.e. NMI enable with bit 7 = 0, mistake or really the way it is?
 	if (!E)
@@ -235,13 +246,13 @@ template <unsigned E> void i82371eb_isa_device::rtc_index_w(offs_t offset, u8 da
 
 template <unsigned E> u8 i82371eb_isa_device::rtc_data_r(offs_t offset)
 {
-	const u8 rtc_address = m_rtc_index | (E << 7);
+	const u8 rtc_address = m_rtc_index[E] | (E << 7);
 	return m_rtc->read_direct(rtc_address);
 }
 
 template <unsigned E> void i82371eb_isa_device::rtc_data_w(offs_t offset, u8 data)
 {
-	const u8 rtc_address = m_rtc_index | (E << 7);
+	const u8 rtc_address = m_rtc_index[E] | (E << 7);
 	m_rtc->write_direct(rtc_address, data);
 }
 
@@ -286,17 +297,17 @@ void i82371eb_isa_device::map_extra(
 			);
 		}
 
-		// TODO: as above
+		// the upper bank
 		if (BIT(m_rtccfg, 2))
 		{
-			//io_space->install_readwrite_handler(0x72, 0x72,
-			//  read8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_index_r<1>)),
-			//  write8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_index_w<1>))
-			//);
-			//io_space->install_readwrite_handler(0x73, 0x73,
-			//  read8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_data_r<1>)),
-			//  write8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_data_w<1>))
-			//);
+			io_space->install_readwrite_handler(0x72, 0x72,
+				read8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_index_r<1>)),
+				write8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_index_w<1>))
+			);
+			io_space->install_readwrite_handler(0x73, 0x73,
+				read8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_data_r<1>)),
+				write8sm_delegate(*this, FUNC(i82371eb_isa_device::rtc_data_w<1>))
+			);
 		}
 		else if (base_rtc)
 		{
@@ -314,6 +325,33 @@ void i82371eb_isa_device::map_extra(
 			}
 		}
 	}
+}
+
+uint32_t i82371eb_isa_device::bios_size() const
+{
+	return m_flash ? m_flash->size() : i82371sb_isa_device::bios_size();
+}
+
+void i82371eb_isa_device::map_bios(address_space *memory_space, uint32_t start, uint32_t end)
+{
+	if (!m_flash)
+	{
+		i82371sb_isa_device::map_bios(memory_space, start, end);
+		return;
+	}
+
+	// writes only reach the chip while XBCS allows them
+	const u32 base = start & (m_flash->size() - 1);
+	memory_space->install_readwrite_handler(start, end,
+		read8sm_delegate(*this, [this, base] (offs_t offset) { return m_flash->read(base + offset); }, "flash_r"),
+		write8sm_delegate(*this, [this, base] (offs_t offset, u8 data) { if (bios_write_enabled()) m_flash->write(base + offset, data); }, "flash_w"));
+}
+
+void i82371eb_isa_device::write_apmcapms(offs_t offset, uint8_t data)
+{
+	i82371sb_isa_device::write_apmcapms(offset, data);
+	if (offset == 0)
+		m_apmc_callback(data);
 }
 
 // standard system control

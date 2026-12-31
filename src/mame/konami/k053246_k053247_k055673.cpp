@@ -487,9 +487,38 @@ void k053247_device::zdrawgfxzoom32GP(
 	const int z_buffer_offset = (dst_rect.top() - cliprect.top()) * GX_ZBUFW + (dst_rect.left() - cliprect.left());
 	u8 *ozbuf_ptr = gx_objzbuf + z_buffer_offset;
 
+	// see k053247_set_gx_topmost
+	u8 *const top_ptr = m_gx_topmost ? &m_gx_topmost->pix(dst_rect.top(), dst_rect.left()) : nullptr;
+	const int top_pitch = m_gx_topmost ? m_gx_topmost->rowpixels() : 0;
+
 	const u8 z8 = (u8)zcode;
 
-	if (zcode < 0)
+	if (m_gx_shadow_marks)
+	{
+		// Only note where shadows are visible: the shadow buffer gets the Z-value of the nearest pen
+		// of any kind and, if that is a shadow pen, its shadow code (passed as the priority)
+		u8 *const mark_ptr = gx_shdzbuf + z_buffer_offset * 2;
+		const bool shadow_pens = drawmode >= 4;
+		const bool solid_pens_only = BIT(drawmode, 0);
+
+		for (int y = 0; y < dst_rect.height(); ++y)
+		{
+			for (int x = 0; x < dst_rect.width(); ++x)
+			{
+				const int x_off = (src_base_x + x * src_stride_x) >> FP;
+				const int y_off = (src_base_y + y * src_stride_y) >> FP;
+				const u8 pal_idx = src_base[(x_off + y_off * 16) ^ flip_mask];
+				if (shadow_pens ? (pal_idx < shdpen) : (!pal_idx || (solid_pens_only && pal_idx >= shdpen))) continue;
+				u8 *const mark = &mark_ptr[(x + y * GX_ZBUFW) * 2];
+				if (z8 <= mark[0])
+				{
+					mark[0] = z8;
+					mark[1] = shadow_pens ? pri : 0xff;
+				}
+			}
+		}
+	}
+	else if (zcode < 0)
 	{
 		// no shadow and z-buffering
 
@@ -503,6 +532,10 @@ void k053247_device::zdrawgfxzoom32GP(
 				if (!pal_idx || pal_idx >= shdpen) continue;
 				ozbuf_ptr[x + y * GX_ZBUFW] = z8;
 				dst_ptr[x + y * dst_pitch] = pal_base[pal_idx];
+				if (top_ptr)
+				{
+					top_ptr[x + y * top_pitch] = pri;
+				}
 			}
 		}
 	}
@@ -520,8 +553,12 @@ void k053247_device::zdrawgfxzoom32GP(
 				const int x_off = (src_base_x + x * src_stride_x) >> FP;
 				const int y_off = (src_base_y + y * src_stride_y) >> FP;
 				const u8 pal_idx = src_base[(x_off + y_off * 16) ^ flip_mask];
-				if (!pal_idx || (drawmode & 3 && pal_idx >= shdpen) || ozbuf_ptr[x + y * GX_ZBUFW] < z8) continue;
+				if (!pal_idx || (BIT(drawmode, 0) && pal_idx >= shdpen) || ozbuf_ptr[x + y * GX_ZBUFW] < z8) continue;
 				ozbuf_ptr[x + y * GX_ZBUFW] = z8;
+				if (top_ptr)
+				{
+					top_ptr[x + y * top_pitch] = pri;
+				}
 
 				if (!BIT(drawmode, 1)) // solid sprite
 				{
@@ -541,7 +578,7 @@ void k053247_device::zdrawgfxzoom32GP(
 					if (additive_mode)
 					{
 						// todo: improve additive blend calculation
-						const u32 temp = alpha_blend_r32(src, 0, alpha_level);
+						const u32 temp = alpha_blend_r32(0, src, alpha_level);
 						dst_ptr[x + y * dst_pitch] = add_blend_r32(dst, temp);
 					}
 					else
@@ -556,7 +593,6 @@ void k053247_device::zdrawgfxzoom32GP(
 	{
 		// 4: shadow pens only
 
-		const pen_t *shd_base = palette().shadow_table();
 		u8 *szbuf_ptr = gx_shdzbuf + z_buffer_offset * 2;
 
 		for (int y = 0; y < dst_rect.height(); ++y)
@@ -568,13 +604,15 @@ void k053247_device::zdrawgfxzoom32GP(
 				const u8 pal_idx = src_base[(x_off + y_off * 16) ^ flip_mask];
 				const int szbuf_offset = x * 2 + y * GX_ZBUFW * 2;
 				if (pal_idx < shdpen || szbuf_ptr[szbuf_offset] < z8 || szbuf_ptr[szbuf_offset + 1] <= pri) continue;
+				if (top_ptr && m_gx_topmost_shadow && !m_gx_topmost_shadow[top_ptr[x + y * top_pitch]])
+				{
+					continue;
+				}
 				szbuf_ptr[szbuf_offset] = z8;
 				szbuf_ptr[szbuf_offset + 1] = pri;
 
-				rgb_t pix = dst_ptr[x + y * dst_pitch];
-				// the shadow tables are 15-bit lookup tables which accept RGB15... lossy, nasty, yuck!
-				dst_ptr[x + y * dst_pitch] = shd_base[pix.as_rgb15()];
-				//dst_ptr[ecx] =(eax>>3&0x001f);lend_r32(eax, 0x00000000, 128);
+				const u32 pix = dst_ptr[x + y * dst_pitch];
+				dst_ptr[x + y * dst_pitch] = m_gx_shadow_table[0][(pix >> 16) & 0xff] | m_gx_shadow_table[1][(pix >> 8) & 0xff] | m_gx_shadow_table[2][pix & 0xff];
 			}
 		}
 	}
@@ -768,6 +806,10 @@ k053247_device::k053247_device(const machine_config &mconfig, device_type type, 
 	, m_dy(0)
 	, m_objcha_line(0)
 	, m_z_rejection(0)
+	, m_gx_topmost(nullptr)
+	, m_gx_topmost_shadow(nullptr)
+	, m_gx_shadow{ 0x1000, 0, 0, 0 } // not a valid level, so that the first call makes the table
+	, m_gx_shadow_marks(false)
 	, m_k053247_cb(*this)
 	, m_gfxrom(*this, DEVICE_SELF)
 	, m_gfx_num(0)
@@ -874,4 +916,38 @@ void k053247_device::device_reset()
 void k053247_device::k053247_set_z_rejection(s32 zcode)
 {
 	m_z_rejection = zcode;
+}
+
+// What the shadow pens add to the red, green and blue of the pixels under them. The K054338 does
+// this with 8 bits per channel.
+void k053247_device::k053247_set_gx_shadow(int dr, int dg, int db, bool noclip)
+{
+	const int delta[4] = { dr, dg, db, noclip };
+	if (std::equal(std::begin(delta), std::end(delta), std::begin(m_gx_shadow)))
+		return;
+
+	std::copy(std::begin(delta), std::end(delta), std::begin(m_gx_shadow));
+	for (int c = 0; c < 3; c++)
+	{
+		for (int i = 0; i < 256; i++)
+		{
+			const int v = i + delta[c];
+			m_gx_shadow_table[c][i] = u32(noclip ? (v & 0xff) : std::clamp(v, 0, 0xff)) << (16 - c * 8);
+		}
+	}
+}
+
+/*
+    The 55555 decides whether a shadow applies by comparing the
+    shadow's priority with the priority of the topmost screen at each pixel.
+    While topmost is set, zdrawgfxzoom32GP writes the priority of every solid
+    pen it draws into it, and when shadow_enable is also set, shadow pens only
+    shade pixels whose topmost priority p has shadow_enable[p] true.
+    Pass nullptr for both to go back to the default behavior.
+*/
+
+void k053247_device::k053247_set_gx_topmost(bitmap_ind8 *topmost, const bool *shadow_enable)
+{
+	m_gx_topmost = topmost;
+	m_gx_topmost_shadow = shadow_enable;
 }

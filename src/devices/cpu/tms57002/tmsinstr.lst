@@ -63,6 +63,9 @@ bgz  3  50 3 n cb
 
 bioz 3  70 3 n cb
 	bioz %i
+	if(!m_bio_callback()) {
+	%b(%i);
+	}
 
 blz  3  58 3 n cb
 	blz %i
@@ -85,6 +88,7 @@ bv   3  78 3 n cb
 
 cmpl 1  13 1 n
 	cmpl
+	aacc = ~%a;
 
 dimh 2a 14 1 n
 	dimh si0_l
@@ -542,9 +546,11 @@ xor  1  1c 1 n
 
 zacc 1  10 1 n
 	zacc
+	aacc = 0;
 
 zmac 1  30 1 n
 	zmac
+	macc_write = macc = 0;
 
 raom 2b 3c 1 n f
 	raom

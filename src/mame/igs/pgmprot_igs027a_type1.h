@@ -98,6 +98,7 @@ private:
 	void command_handler_ddp3(int pc);
 	void command_handler_puzzli2(int pc);
 	void command_handler_py2k2(int pc);
+	void command_handler_pgm3in1(int pc);
 	void command_handler_pstars(int pc);
 	void command_handler_kov(int pc);
 	void command_handler_oldsplus(int pc);

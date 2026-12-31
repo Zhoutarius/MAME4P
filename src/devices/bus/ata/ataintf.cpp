@@ -138,6 +138,18 @@ uint16_t abstract_ata_interface_device::read_dma()
 	return result;
 }
 
+uint32_t abstract_ata_interface_device::read_dma_block(uint8_t *buffer, uint32_t bytes)
+{
+	for (auto &elem : m_slot)
+	{
+		uint32_t const result = elem->dev() ? elem->dev()->read_dma_block(buffer, bytes) : 0;
+		if (result)
+			return result;
+	}
+
+	return 0;
+}
+
 uint16_t abstract_ata_interface_device::internal_read_cs0(offs_t offset, uint16_t mem_mask)
 {
 	uint16_t result = mem_mask;

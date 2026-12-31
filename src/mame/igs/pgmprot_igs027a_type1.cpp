@@ -64,6 +64,9 @@
 
 #include "endianness.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 #define LOG_PROT    (1U << 1)
 #define LOG_ALL     (LOG_PROT)
 
@@ -1034,6 +1037,14 @@ static u32 py2k2_sprite_offset(u16 base, u16 pos)
 	return ret;
 }
 
+static const u16 py2k2_ba[0x2d] = { // seconds per stage, nine for each of five levels; from Photo Y2k's internal ROM (0x1888)
+	0x2a, 0x28, 0x26, 0x24, 0x22, 0x1e, 0x1c, 0x1a, 0x16,
+	0x26, 0x24, 0x22, 0x20, 0x1e, 0x1a, 0x18, 0x16, 0x14,
+	0x22, 0x21, 0x20, 0x1e, 0x1c, 0x1a, 0x16, 0x14, 0x14,
+	0x1e, 0x1e, 0x1e, 0x1c, 0x1a, 0x18, 0x16, 0x14, 0x14,
+	0x1e, 0x1e, 0x1c, 0x1a, 0x18, 0x16, 0x14, 0x14, 0x14
+};
+
 /* preliminary */
 void pgm_arm_type1_state::command_handler_py2k2(int pc)
 {
@@ -1047,18 +1058,16 @@ void pgm_arm_type1_state::command_handler_py2k2(int pc)
 			m_py2k2_sprite_pos = 0;
 			m_valueresponse = py2k2_sprite_offset(m_py2k2_sprite_base, m_py2k2_sprite_pos++);
 		break;
-		case 0xba:
-			m_valueresponse = m_py2k2_prev_base;
-			m_py2k2_prev_base = m_value0;
+		case 0xba: // time limit
+			m_valueresponse = (m_value0 < std::size(py2k2_ba)) ? py2k2_ba[m_value0] : 0;
 		break;
 		case 0x99: // reset?
-			m_py2k2_prev_base = m_value0;
 			m_simregion = m_region->read();
 			m_valuekey = 0x100;
 			m_valueresponse = 0x00880000 | m_simregion<<8;
 		break;
-		case 0xc0:
-			puzzli2_printf("%06x command %02x | %04x\n", pc, m_ddp3lastcommand, m_value0);
+		case 0xc0: // Text layer 'x' select
+			m_extra_ram[0xc0] = m_value0;
 			m_valueresponse = 0x880000;
 			break;
 		case 0xc3:
@@ -1074,6 +1083,7 @@ void pgm_arm_type1_state::command_handler_py2k2(int pc)
 			m_valueresponse = 0xa00000 + ((m_value0 & 0x1f) * 0x40);
 		break;
 		case 0xcb: // Background layer 'x' select (pgm3in1, same as kov)
+			m_extra_ram[0xcb] = m_value0;
 			m_valueresponse = 0x880000;
 		break;
 		case 0xcc: // Background layer offset (pgm3in1, same as kov)
@@ -1092,6 +1102,177 @@ void pgm_arm_type1_state::command_handler_py2k2(int pc)
 			puzzli2_printf("%06x command %02x | %04x\n", pc, m_ddp3lastcommand, m_value0);
 			m_valueresponse = 0x880000;
 			break;
+	}
+}
+
+/*
+    Flash 3-in-1 (pgm3in1)
+
+    The internal ROM of this game's IGS027A isn't dumped. The commands were worked out from three programs by IGS:
+
+    - Photo Y2k's internal ROM, which is dumped, belongs to the same family and has the same command numbers: the
+      slot commands (3a, c5, d6, e5, e7, f8) and table ba come from there. Its other tables are empty.
+    - Happy 6-in-1 has the same two card games, but keeps the tables in its external ROM, in the order of the command
+      numbers and used by the same functions (0x6a4bc: b0 ae a0 9d 90 8c 80, 0x6e340: 7b, one unused here, 70 6a 60
+      5e 50 4d).
+    - cf, c7 and c1 stand in for a function that Happy 6-in-1 calls at the same places, and which is still in this
+      game's program (0x113428), partly unused: one step along a straight line, Bresenham style.
+
+    Only table 40 (places of the four games in the selection) has no source.
+*/
+
+static const u16 pgm3in1_40[0x08] = { // selection: x, y; the first one is in front
+	0x00e0, 0x00a8, 0x0080, 0x0080, 0x0100, 0x0080, 0x0180, 0x0080
+};
+
+static const u16 pgm3in1_4d[0x0f] = { // Dou Di Zhu: order of the card values
+	0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x00, 0x01, 0x0d, 0x0e
+};
+
+static const u16 pgm3in1_50[0x0c] = { // tables 50 to 7b: x, y, x step, y step for three players
+	0x006c, 0x00a8, 0x0000, 0x0000, 0x0154, 0x0044, 0x0000, 0x0000, 0x006c, 0x0044, 0x0000, 0x0000
+};
+
+static const u16 pgm3in1_5e[0x0c] = {
+	0x00e3, 0x00b6, 0x0012, 0x0000, 0x01a0, 0x006c, 0x0000, 0x0008, 0x0020, 0x006c, 0x0000, 0x0008
+};
+
+static const u16 pgm3in1_60[0x0c] = {
+	0x0064, 0x00c0, 0x0000, 0x0000, 0x01a0, 0x003c, 0x0000, 0x0000, 0x0020, 0x003c, 0x0000, 0x0000
+};
+
+static const u16 pgm3in1_6a[0x0c] = {
+	0x00e0, 0x008d, 0x0012, 0x0000, 0x0160, 0x0069, 0x0000, 0x000a, 0x005c, 0x0069, 0x0000, 0x000a
+};
+
+static const u16 pgm3in1_70[0x0c] = {
+	0x00e0, 0x009c, 0x004a, 0x0000, 0x014a, 0x0069, 0x0000, 0x001e, 0x0076, 0x0069, 0x0000, 0x001e
+};
+
+static const u16 pgm3in1_7b[0x0c] = {
+	0x00e3, 0x00b6, 0x0012, 0x0000, 0x01a0, 0x0064, 0x0000, 0x0006, 0x0020, 0x0064, 0x0000, 0x0006
+};
+
+static const u16 pgm3in1_80[0x0f] = { // Big Two: order of the card values
+	0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x00, 0x01, 0x0d, 0x0e
+};
+
+static const u16 pgm3in1_8c[0x10] = { // tables 8c to b0: x, y, x step, y step for four players
+	0x00e2, 0x00b6, 0x0016, 0x0000, 0x019a, 0x0079, 0x0000, 0x000a, 0x00e2, 0x003a, 0x0016, 0x0000, 0x002b, 0x0079, 0x0000, 0x000a
+};
+
+static const u16 pgm3in1_90[0x10] = {
+	0x0135, 0x00c5, 0x0000, 0x0000, 0x017d, 0x0089, 0x0000, 0x0000, 0x0135, 0x004c, 0x0000, 0x0000, 0x0046, 0x0089, 0x0000, 0x0000
+};
+
+static const u16 pgm3in1_9d[0x10] = {
+	0x00e2, 0x00a2, 0x0016, 0x0000, 0x017a, 0x007d, 0x0000, 0x0006, 0x00e2, 0x004e, 0x0016, 0x0000, 0x0032, 0x007d, 0x0000, 0x0006
+};
+
+static const u16 pgm3in1_a0[0x10] = {
+	0x0019, 0x00c5, 0x0016, 0x0000, 0x01ac, 0x00c5, 0x0016, 0x0000, 0x01ac, 0x0046, 0x0016, 0x0000, 0x0019, 0x0046, 0x0016, 0x0000
+};
+
+static const u16 pgm3in1_ae[0x10] = {
+	0x00e2, 0x008e, 0x0010, 0x0000, 0x014d, 0x0079, 0x0010, 0x0000, 0x00e2, 0x0065, 0x0010, 0x0000, 0x0078, 0x0079, 0x0010, 0x0000
+};
+
+static const u16 pgm3in1_b0[0x10] = {
+	0x00e2, 0x00b6, 0x0016, 0x0000, 0x019a, 0x0079, 0x0000, 0x0006, 0x00e2, 0x003c, 0x0016, 0x0000, 0x002b, 0x0079, 0x0000, 0x0006
+};
+
+// One step from (0, 0) towards (dx, dy). Mostly sideways moves are twice as fast as mostly vertical ones.
+static u16 pgm3in1_step(s16 dx, s16 dy, u8 speed)
+{
+	const bool sideways = std::abs(dx) > std::abs(dy);
+	const int major = sideways ? std::abs(dx) : std::abs(dy);
+	const int minor = sideways ? std::abs(dy) : std::abs(dx);
+	const int steps = std::min(major, sideways ? (speed * 2) & 0xff : int(speed));
+
+	int moved = 0;
+	int error = 2 * minor - major;
+	for (int i = 0; i < steps; i++)
+	{
+		if (error >= 0)
+		{
+			error += 2 * (minor - major);
+			moved++;
+		}
+		else
+			error += 2 * minor;
+	}
+
+	const int x = sideways ? steps : moved;
+	const int y = sideways ? moved : steps;
+	return (u8((dx < 0) ? -x : x) << 8) | u8((dy < 0) ? -y : y);
+}
+
+void pgm_arm_type1_state::command_handler_pgm3in1(int pc)
+{
+	const auto table = [this] (const auto &data) { return (m_value0 < std::size(data)) ? u32(data[m_value0]) : 0U; };
+
+	switch (m_ddp3lastcommand)
+	{
+		case 0x3a: // clear slot
+			m_slots[m_value0 & 0x0f] = 0;
+			m_valueresponse = 0x880000;
+		break;
+
+		case 0x40: m_valueresponse = table(pgm3in1_40); break;
+		case 0x4d: m_valueresponse = table(pgm3in1_4d); break;
+		case 0x50: m_valueresponse = table(pgm3in1_50); break;
+		case 0x5e: m_valueresponse = table(pgm3in1_5e); break;
+		case 0x60: m_valueresponse = table(pgm3in1_60); break;
+		case 0x6a: m_valueresponse = table(pgm3in1_6a); break;
+		case 0x70: m_valueresponse = table(pgm3in1_70); break;
+		case 0x7b: m_valueresponse = table(pgm3in1_7b); break;
+		case 0x80: m_valueresponse = table(pgm3in1_80); break;
+		case 0x8c: m_valueresponse = table(pgm3in1_8c); break;
+		case 0x90: m_valueresponse = table(pgm3in1_90); break;
+		case 0x9d: m_valueresponse = table(pgm3in1_9d); break;
+		case 0xa0: m_valueresponse = table(pgm3in1_a0); break;
+		case 0xae: m_valueresponse = table(pgm3in1_ae); break;
+		case 0xb0: m_valueresponse = table(pgm3in1_b0); break;
+
+		case 0xc1: // step towards a target, value = speed; signed x in bits 8-15, signed y in bits 0-7
+			m_valueresponse = pgm3in1_step(m_extra_ram[0xcf], m_extra_ram[0xc7], m_value0 & 0xff);
+		break;
+
+		case 0xc7: // vertical distance to the target
+		case 0xcf: // horizontal distance to the target
+			m_extra_ram[m_ddp3lastcommand] = m_value0;
+			m_valueresponse = 0x880000;
+		break;
+
+		case 0xc5: // decrement slot
+			m_slots[m_value0 & 0x0f] = (m_slots[m_value0 & 0x0f] - 1) & 0x00ffffff;
+			m_valueresponse = 0x880000;
+		break;
+
+		case 0xd6: // increment slot
+			m_slots[m_value0 & 0x0f] = (m_slots[m_value0 & 0x0f] + 1) & 0x00ffffff;
+			m_valueresponse = 0x880000;
+		break;
+
+		case 0xe5: // write slot, low word
+			m_slots[(m_curslots >> 12) & 0x0f] |= m_value0;
+			m_valueresponse = 0x880000;
+		break;
+
+		case 0xe7: // select slot and write its high byte
+			m_curslots = m_value0;
+			m_slots[(m_curslots >> 12) & 0x0f] = (m_value0 & 0x00ff) << 16;
+			m_valueresponse = 0x880000;
+		break;
+
+		case 0xf8: // read slot
+			m_valueresponse = m_slots[m_value0 & 0x0f] & 0x00ffffff;
+		break;
+
+		// 33 to 38 report the state of the spot the difference game, nothing is read back
+		default:
+			command_handler_py2k2(pc);
+		break;
 	}
 }
 
@@ -1313,7 +1494,6 @@ void pgm_arm_type1_state::command_handler_kov(int pc)
 		case 0xa3:
 		case 0x33: // kovsgqyz (a3)
 		case 0x3a: // kovplus
-		case 0xc5: // kovplus
 			m_valueresponse = 0x880000;
 		break;
 
@@ -1331,14 +1511,17 @@ void pgm_arm_type1_state::command_handler_kov(int pc)
 			m_valueresponse = kov_B0TABLE[m_value0 & 0x0f];
 		break;
 
-		case 0xb4: // Copy slot 'a' to slot 'b'
+		// The slot arithmetic below can be read off kovplus itself: the character select takes a pointer
+		// down ten times (c5), adds it to the empty slot 0 (b4), counts it up ten times (d6) and uses it.
+		case 0xb4: // Add two slots
 		case 0xb7: // kovsgqyz (b4)
 		{
 			m_valueresponse = 0x880000;
 
-			if (m_value0 == 0x0102) m_value0 = 0x0100; // why?
-
-			m_slots[(m_value0 >> 8) & 0x0f] = m_slots[(m_value0 >> 0) & 0x0f];
+			const unsigned destination = (m_value0 >> 8) & 0x0f;
+			const unsigned left = (m_value0 >> 4) & 0x0f;
+			const unsigned right = m_value0 & 0x0f;
+			m_slots[destination] = (m_slots[left] + m_slots[right]) & 0x00ffffff;
 		}
 		break;
 
@@ -1373,9 +1556,14 @@ void pgm_arm_type1_state::command_handler_kov(int pc)
 			m_valueresponse = 0xa01000 + (m_value0 * 0x20);
 		break;
 
-		case 0xd6: // Copy slot to slot 0
+		case 0xc5: // Decrement slot (kovplus)
 			m_valueresponse = 0x880000;
-			m_slots[0] = m_slots[m_value0 & 0x0f];
+			m_slots[m_value0 & 0x0f] = (m_slots[m_value0 & 0x0f] - 1) & 0x00ffffff;
+		break;
+
+		case 0xd6: // Increment slot (counts the attempts to pick up the fire sword in kovplus)
+			m_valueresponse = 0x880000;
+			m_slots[m_value0 & 0x0f] = (m_slots[m_value0 & 0x0f] + 1) & 0x00ffffff;
 		break;
 
 		case 0xdc: // Background palette offset
@@ -1800,6 +1988,12 @@ u16 pgm_arm_type1_state::arm7_type1_sim_protram_r(offs_t offset)
 {
 	if (offset == 4)
 		return m_simregion;
+
+	// "IGSPGM": kovplus feeds these letters to the slot arithmetic at the start of a game and gets
+	// the positions of two exits in stage 2 from the result
+	static constexpr u16 signature[] = { 0x4947, 0x5350, 0x474d };
+	if ((arm_sim_handler == &pgm_arm_type1_state::command_handler_kov) && (offset < std::size(signature)))
+		return signature[offset];
 
 	return 0x0000;
 }
@@ -2265,17 +2459,24 @@ void pgm_arm_type1_state::init_py2k2()
 	m_py2k2_prev_base = 0;
 	save_item(NAME(m_py2k2_sprite_pos));
 	save_item(NAME(m_py2k2_sprite_base));
-	save_item(NAME(m_py2k2_prev_base));
+	save_item(NAME(m_py2k2_prev_base)); // not used any more, kept for older save states
 }
 
 void pgm_arm_type1_state::init_pgm3in1()
 {
 	pgm_basic_init();
 	pgm_decrypt_pgm3in1(machine());
-	arm_sim_handler = &pgm_arm_type1_state::command_handler_py2k2;
+	arm_sim_handler = &pgm_arm_type1_state::command_handler_pgm3in1;
 	m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x500000, 0x500005,read16sm_delegate(*this, FUNC(pgm_arm_type1_state::arm7_type1_sim_r)), write16sm_delegate(*this, FUNC(pgm_arm_type1_state::arm7_type1_sim_w)));
 	m_maincpu->space(AS_PROGRAM).install_read_handler(0x4f0000, 0x4f003f, read16sm_delegate(*this, FUNC(pgm_arm_type1_state::arm7_type1_sim_protram_r)));
-	m_irq4_disabled = 1; // // doesn't like this irq??
+
+	m_py2k2_sprite_pos = 0;
+	m_py2k2_sprite_base = 0;
+	save_item(NAME(m_py2k2_sprite_pos));
+	save_item(NAME(m_py2k2_sprite_base));
+	save_item(NAME(m_extra_ram));
+
+	m_irq4_disabled = 1; // the game never sets the enable bit of this interrupt (bit 2 of b0e000)
 }
 
 void pgm_arm_type1_state::init_pstar()

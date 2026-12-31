@@ -11,6 +11,8 @@
 #include "emu.h"
 #include "idectrl.h"
 
+#include <algorithm>
+
 
 /***************************************************************************
     DEBUGGING
@@ -222,6 +224,7 @@ DEFINE_DEVICE_TYPE(BUS_MASTER_IDE_CONTROLLER, bus_master_ide_controller_device, 
 
 bus_master_ide_controller_device::bus_master_ide_controller_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
 	ide_controller_32_device(mconfig, BUS_MASTER_IDE_CONTROLLER, tag, owner, clock),
+	m_memory_written_cb(*this),
 	m_dma_space(*this, finder_base::DUMMY_TAG, -1, 32),
 	m_dma_address(0),
 	m_dma_bytes_left(0),
@@ -376,21 +379,48 @@ void bus_master_ide_controller_device::bmdma_w(offs_t offset, uint32_t data, uin
 	}
 }
 
+// If the target of the transfer is nothing but memory: a pointer to it, and the number of bytes that fit there
+uint8_t *bus_master_ide_controller_device::dma_memory(uint32_t &bytes)
+{
+	if (m_dma_space->endianness() != ENDIANNESS_LITTLE || ENDIANNESS_NATIVE != ENDIANNESS_LITTLE)
+		return nullptr;
+
+	uint32_t const unit = std::max<uint32_t>(m_dma_space->data_width() / 8, 1);
+	bytes = std::min<uint32_t>(m_dma_bytes_left, 0x1000 - (m_dma_address & 0xfff));
+	if ((m_dma_address | bytes) & (unit - 1))
+		return nullptr;
+
+	uint8_t *const first = reinterpret_cast<uint8_t *>(m_dma_space->get_write_ptr(m_dma_address));
+	uint8_t *const last = reinterpret_cast<uint8_t *>(m_dma_space->get_write_ptr(m_dma_address + bytes - unit));
+	return (first && last == first + bytes - unit) ? first : nullptr;
+}
+
 void bus_master_ide_controller_device::execute_dma()
 {
 	write_dmack(ASSERT_LINE);
+
+	offs_t first = m_dma_address;
+	auto const written =
+			[this, &first] ()
+			{
+				if ((m_bus_master_command & 8) && m_dma_address != first)
+					m_memory_written_cb(first, m_dma_address - first);
+			};
 
 	while (m_dmarq && (m_bus_master_status & IDE_BUSMASTER_STATUS_ACTIVE))
 	{
 		/* if we're out of space, grab the next Physical Region Descriptor */
 		if (m_dma_bytes_left == 0)
 		{
+			written();
+
 			/* fetch the address */
 			m_dma_address = m_dma_space->read_byte(m_dma_descriptor++ ^ m_dma_address_xor);
 			m_dma_address |= m_dma_space->read_byte(m_dma_descriptor++ ^ m_dma_address_xor) << 8;
 			m_dma_address |= m_dma_space->read_byte(m_dma_descriptor++ ^ m_dma_address_xor) << 16;
 			m_dma_address |= m_dma_space->read_byte(m_dma_descriptor++ ^ m_dma_address_xor) << 24;
 			m_dma_address &= 0xfffffffe;
+			first = m_dma_address;
 
 			/* fetch the length */
 			m_dma_bytes_left = m_dma_space->read_byte(m_dma_descriptor++ ^ m_dma_address_xor);
@@ -406,12 +436,25 @@ void bus_master_ide_controller_device::execute_dma()
 
 		if (m_bus_master_command & 8)
 		{
-			// read from ata bus
-			uint16_t data = read_dma();
+			// as much as possible at once
+			uint32_t bytes = 0;
+			uint8_t *const memory = dma_memory(bytes);
+			if (memory)
+				bytes = read_dma_block(memory, bytes);
+			if (memory && bytes)
+			{
+				m_dma_address += bytes;
+				m_dma_bytes_left -= bytes - 2; // the rest is subtracted below
+			}
+			else
+			{
+				// read from ata bus
+				uint16_t data = read_dma();
 
-			// write to memory
-			m_dma_space->write_byte(m_dma_address++, data & 0xff);
-			m_dma_space->write_byte(m_dma_address++, data >> 8);
+				// write to memory
+				m_dma_space->write_byte(m_dma_address++, data & 0xff);
+				m_dma_space->write_byte(m_dma_address++, data >> 8);
+			}
 		}
 		else
 		{
@@ -435,6 +478,7 @@ void bus_master_ide_controller_device::execute_dma()
 			}
 		}
 	}
+	written();
 
 	write_dmack(CLEAR_LINE);
 }

@@ -446,6 +446,7 @@ struct poly_data
 	rgb_t fogcolor;             // fogcolor
 	u32 zacolor;                // depth/alpha value consumed by the rasterizer
 	u32 stipple;                // stipple pattern
+	s32 depthtolerance;         // depth steps that are still taken for the same plane
 	u32 alpharef;               // reference alpha value
 
 	u16 dither[16];             // dither matrix, for fastfill
@@ -515,6 +516,7 @@ public:
 	void set_tmu_config(u16 value) { m_tmu_config = value; }
 	void set_fogdelta_mask(u8 value) { m_fogdelta_mask = value; }
 	void set_bilinear_mask(u8 value) { m_bilinear_mask = value; }
+	void set_fbram(u16 *base, u32 pixels) { m_fbram = base; m_fbram_pixels = pixels; }
 
 	// allocate a new poly_data and fill in the rasterizer_params
 	poly_data &alloc_poly();
@@ -526,6 +528,19 @@ public:
 	// core triangle rasterizer
 	template<u32 GenericFlags, u32 FbzCp, u32 FbzMode, u32 AlphaMode, u32 FogMode, u32 TexMode0, u32 TexMode1>
 	void rasterizer(s32 y, const voodoo::voodoo_renderer::extent_t &extent, const voodoo::poly_data &extra, int threadid);
+
+	// keep a span of pixels within the frame buffer memory, whose addresses wrap around
+	void wrap_span(u16 *&row, s32 &startx, s32 &stopx) const
+	{
+		s64 offset = row - m_fbram;
+		if ((offset + startx) < 0 || (offset + stopx) > m_fbram_pixels)
+		{
+			offset &= m_fbram_pixels - 1;
+			row = m_fbram + offset;
+			startx = std::max<s64>(startx, -offset);
+			stopx = std::min<s64>(stopx, m_fbram_pixels - offset);
+		}
+	}
 
 	// run the pixel pipeline for LFB writes
 	void pixel_pipeline(thread_stats_block &threadstats, u16 *dest, u16 *depth, s32 x, s32 scry, rgb_t color, u16 sz);
@@ -595,6 +610,8 @@ private:
 	u8 m_bilinear_mask;         // mask for bilinear resolution (0xf0 for V1, 0xff for V2)
 	u16 m_tmu_config;           // TMU configuration
 	u32 m_rowpixels;            // current pixels per row
+	u16 *m_fbram;               // frame buffer memory
+	u32 m_fbram_pixels;         // its size in pixels, a power of 2
 	s32 m_yorigin;              // current Y origin
 	voodoo_regs &m_fbi_reg;     // FBI registers
 	voodoo_regs *m_tmu0_reg;    // TMU #0 registers

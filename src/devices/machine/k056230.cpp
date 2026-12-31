@@ -35,6 +35,7 @@ TODO:
 
 DEFINE_DEVICE_TYPE(K056230, k056230_device, "k056230", "Konami 056230 LANC")
 DEFINE_DEVICE_TYPE(K056230_VIPER, k056230_viper_device, "k056230_viper", "Konami Viper LANC")
+DEFINE_DEVICE_TYPE(K056230_LINKED, k056230_linked_device, "k056230_linked", "Konami 056230 LANC (linked)")
 
 k056230_device::k056230_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock)
 	: device_t(mconfig, type, tag, owner, clock)
@@ -196,3 +197,104 @@ void k056230_viper_device::regs_map(address_map &map)
 	);
 }
 
+/****************************************
+ *
+ * two linked chips (Operation Thunder Hurricane)
+ *
+ * The RAM has a slot of 0x100 bytes for each node. In a cycle, every node sends its own slot to the
+ * same place in the RAM of the others.
+ *
+ * Control register, as far as Operation Thunder Hurricane shows it: bit 5 = take part, bit 0 = start a
+ * cycle (only node 0 does). When a cycle is over, both get an interrupt. They write 0x04, then 0x00
+ * while they use the RAM, and 0x26 when they are ready for the next cycle.
+ *
+ ***************************************/
+
+k056230_linked_device::k056230_linked_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: k056230_device(mconfig, K056230_LINKED, tag, owner, clock)
+	, m_peer(*this, finder_base::DUMMY_TAG)
+{
+}
+
+void k056230_linked_device::device_start()
+{
+	k056230_device::device_start();
+
+	m_cycle_timer = timer_alloc(FUNC(k056230_linked_device::cycle_done), this);
+
+	save_item(NAME(m_ctrl_reg));
+	save_item(NAME(m_node_id));
+}
+
+void k056230_linked_device::device_reset()
+{
+	k056230_device::device_reset();
+
+	m_ctrl_reg = 0;
+	m_node_id = 0;
+	m_cycle_timer->adjust(attotime::never);
+	m_irq_cb(CLEAR_LINE);
+}
+
+void k056230_linked_device::regs_map(address_map &map)
+{
+	map(0x00, 0x00).lrw8(
+		NAME([this] (offs_t offset) { return m_status; }),
+		NAME([this] (offs_t offset, u8 data) { m_node_id = data & 0x07; })
+	);
+	map(0x01, 0x01).lrw8(
+		NAME([] (offs_t offset) { return 0x00; }), // CRC errors, a bit for each node
+		NAME([this] (offs_t offset, u8 data) { control_w(data); })
+	);
+	map(0x02, 0x02).lw8(NAME([] (offs_t offset, u8 data) { })); // sub ID
+}
+
+u8 k056230_linked_device::ram8_r(offs_t offset)
+{
+	return util::big_endian_cast<const u8>(m_ram.target())[offset & 0x1fff];
+}
+
+void k056230_linked_device::ram8_w(offs_t offset, u8 data)
+{
+	util::big_endian_cast<u8>(m_ram.target())[offset & 0x1fff] = data;
+}
+
+void k056230_linked_device::set_irq(int state)
+{
+	if (m_irq_state != state)
+	{
+		m_irq_state = state;
+		m_irq_cb(state);
+	}
+}
+
+void k056230_linked_device::control_w(u8 data)
+{
+	m_ctrl_reg = data;
+
+	if (!BIT(data, 5))
+		set_irq(CLEAR_LINE);
+	else if (BIT(data, 0) && m_cycle_timer->expire().is_never())
+		m_cycle_timer->adjust(attotime::from_usec(500)); // guess: 64 bytes at 1 Mbit/s
+}
+
+void k056230_linked_device::send_slot()
+{
+	offs_t const base = m_node_id * SLOT_SIZE;
+	for (offs_t i = 0; i < SLOT_SIZE; i++)
+		m_peer->ram8_w(base + i, ram8_r(base + i));
+}
+
+TIMER_CALLBACK_MEMBER(k056230_linked_device::cycle_done)
+{
+	if (!BIT(m_ctrl_reg, 5))
+		return;
+
+	if (BIT(m_peer->m_ctrl_reg, 5) && (m_peer->m_node_id != m_node_id))
+	{
+		send_slot();
+		m_peer->send_slot();
+		m_peer->set_irq(ASSERT_LINE);
+	}
+	set_irq(ASSERT_LINE);
+}

@@ -37,6 +37,7 @@ enum mn10200_flag
 
 
 DEFINE_DEVICE_TYPE(MN1020012A, mn1020012a_device, "mn1020012a", "Panasonic MN1020012A")
+DEFINE_DEVICE_TYPE(MN1020019, mn1020019_device, "mn1020019", "Panasonic MN1020019")
 
 // internal memory maps
 void mn10200_device::mn1020012a_internal_map(address_map &map)
@@ -44,20 +45,43 @@ void mn10200_device::mn1020012a_internal_map(address_map &map)
 	map(0x00fc00, 0x00ffff).rw(FUNC(mn10200_device::io_control_r), FUNC(mn10200_device::io_control_w));
 }
 
+void mn10200_device::mn1020019_internal_map(address_map &map)
+{
+	mn1020012a_internal_map(map);
+	map(0x00f000, 0x00fbff).ram(); // holds the stack, the size is assumed
+}
 
-mn10200_device::mn10200_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, address_map_constructor program)
+
+mn10200_device::mn10200_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, address_map_constructor program, unsigned ports, const irq_sources &sources)
 	: cpu_device(mconfig, type, tag, owner, clock)
 	, m_program_config("program", ENDIANNESS_LITTLE, 16, 24, 0, program), m_program(nullptr)
 	, m_read_port(*this, 0xff)
 	, m_write_port(*this)
-	, m_cycles(0), m_pc(0), m_psw(0), m_mdr(0), m_nmicr(0), m_iagr(0)
+	, m_cycles(0), m_pc(0), m_psw(0), m_mdr(0), m_irq_sources(sources), m_nmicr(0), m_iagr(0)
 	, m_extmdl(0), m_extmdh(0), m_possible_irq(false), m_pplul(0), m_ppluh(0), m_p3md(0), m_p4(0)
+	, m_num_ports(ports)
 { }
 
 // device definitions
+
+// timers in groups 1-3, external interrupts in group 8
 mn1020012a_device::mn1020012a_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
-	: mn10200_device(mconfig, MN1020012A, tag, owner, clock, address_map_constructor(FUNC(mn1020012a_device::mn1020012a_internal_map), this))
+	: mn10200_device(mconfig, MN1020012A, tag, owner, clock, address_map_constructor(FUNC(mn1020012a_device::mn1020012a_internal_map), this), 4,
+			{ { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 }, { 32, 33, 34, 35 } })
 { }
+
+// Worked out from the sound program of Psychic Force 2012 (Taito Wolf): the 1 kHz tick of timers 0 and 1
+// is source 1 of group 2, sending and receiving on serial port 1 are sources 2 and 3 of the same group
+// (not emulated), and ports 4 to 6 have their registers next to those of ports 0 to 3. The tick and the
+// 250 kHz of timer 3 (8 x 31250 baud) both need an input clock of 12.5 MHz.
+// The MN1020819 of Taito's Type Zero has the same interrupt groups; what they imply for the other timers
+// and for the external interrupts is an assumption.
+mn1020019_device::mn1020019_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: mn10200_device(mconfig, MN1020019, tag, owner, clock, address_map_constructor(FUNC(mn1020019_device::mn1020019_internal_map), this), 7,
+			{ { 5, 9, 13, 17, -1, -1, -1, -1, -1, -1 }, { 4, 8, 12, 16 } })
+{
+	m_lazy_timers = true;
+}
 
 
 device_memory_interface::space_config_vector mn10200_device::memory_space_config() const
@@ -148,6 +172,9 @@ void mn10200_device::device_start()
 	{
 		m_timer_timers[tmr] = timer_alloc(FUNC(mn10200_device::simple_timer_cb), this);
 		m_timer_timers[tmr]->adjust(attotime::never, tmr);
+		m_timer_start[tmr] = attotime::zero;
+		if (m_lazy_timers)
+			save_item(NAME(m_timer_start[tmr]), tmr);
 	}
 
 	for (int i = 0; i < MN10200_NUM_TIMERS_8BIT; i++)
@@ -212,13 +239,16 @@ void mn10200_device::device_start()
 	save_item(NAME(m_p3md));
 	save_item(NAME(m_p4));
 
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < MN10200_MAX_PORTS; i++)
 	{
 		m_port[i].out = 0;
 		m_port[i].dir = 0;
 
-		save_item(NAME(m_port[i].out), i);
-		save_item(NAME(m_port[i].dir), i);
+		if (i < m_num_ports)
+		{
+			save_item(NAME(m_port[i].out), i);
+			save_item(NAME(m_port[i].dir), i);
+		}
 	}
 
 	// registering reads the value, so clear it before
@@ -336,10 +366,19 @@ void mn10200_device::check_ext_irq()
 	{
 		// active irq at low or high? (not edge triggered)
 		if ((m_p4 >> i & 1) == (m_extmdl >> (i * 2) & 3))
-			m_icrl[8] |= (1 << (4 + i));
+			request_irq(m_irq_sources.ext[i]);
 	}
 
 	m_possible_irq = true;
+}
+
+void mn10200_device::request_irq(int source)
+{
+	if (source >= 0)
+	{
+		m_icrl[source >> 2] |= 1 << (4 + (source & 3));
+		m_possible_irq = true;
+	}
 }
 
 void mn10200_device::execute_set_input(int irqnum, int state)
@@ -378,10 +417,7 @@ void mn10200_device::execute_set_input(int irqnum, int state)
 	m_p4 |= pin << irqnum;
 
 	if (active)
-	{
-		m_icrl[8] |= (1 << (4 + irqnum));
-		m_possible_irq = true;
-	}
+		request_irq(m_irq_sources.ext[irqnum]);
 }
 
 
@@ -413,15 +449,99 @@ int mn10200_device::timer_tick_simple(int tmr)
 	else
 	{
 		// trigger irq
-		m_icrl[1 + (tmr >> 2)] |= (1 << (4 + (tmr & 3)));
-		m_possible_irq = true;
+		request_irq(m_irq_sources.timer[tmr]);
 
 		return 0;
 	}
 }
 
+// Lazy timers: the counters are brought up to date when a register is accessed, and the scheduler
+// only has to wait for those that cause an interrupt. Otherwise the 250 kHz of timer 3 and the lower
+// half of the 1 kHz tick alone would interrupt all processors of the Taito Wolf 300000 times a second.
+
+bool mn10200_device::timer_running(int tmr) const
+{
+	return (m_simple_timer[tmr].mode & 0x82) == 0x82 && BIT(m_prescaler[m_simple_timer[tmr].mode & 1].mode, 7);
+}
+
+// cascaded timers are one long counter: which one is the last?
+int mn10200_device::timer_last(int tmr) const
+{
+	while (tmr + 1 < MN10200_NUM_TIMERS_8BIT && (m_simple_timer[tmr + 1].mode & 0x83) == 0x81)
+		tmr++;
+	return tmr;
+}
+
+attotime mn10200_device::timer_tick(int tmr) const
+{
+	return m_sysclock_base * (m_prescaler[m_simple_timer[tmr].mode & 1].base + 1);
+}
+
+void mn10200_device::timer_sync()
+{
+	attotime const now = machine().time();
+	for (int tmr = 0; tmr < MN10200_NUM_TIMERS_8BIT; tmr++)
+	{
+		if (!timer_running(tmr))
+		{
+			m_timer_start[tmr] = now;
+			continue;
+		}
+
+		attotime const tick = timer_tick(tmr);
+		attotime delta = now - m_timer_start[tmr];
+		if (delta < tick)
+			continue;
+		u64 ticks = 0;
+		while (delta >= tick)
+		{
+			u32 const n = (delta.seconds() ? ATTOSECONDS_PER_SECOND : delta.attoseconds()) / tick.as_attoseconds();
+			delta -= tick * n;
+			ticks += n;
+		}
+		m_timer_start[tmr] = now - delta;
+
+		int const last = timer_last(tmr);
+		u64 count = 1, reload = 1;
+		for (int n = tmr; n <= last; n++)
+		{
+			count += u64(m_simple_timer[n].cur) << ((n - tmr) * 8);
+			reload += u64(m_simple_timer[n].base) << ((n - tmr) * 8);
+		}
+		if (ticks >= count)
+		{
+			ticks = (ticks - count) % reload;
+			count = reload;
+			request_irq(m_irq_sources.timer[last]);
+		}
+		count -= ticks + 1;
+		for (int n = tmr; n <= last; n++)
+			m_simple_timer[n].cur = count >> ((n - tmr) * 8);
+	}
+}
+
 void mn10200_device::refresh_timer(int tmr)
 {
+	if (m_lazy_timers)
+	{
+		// the counters are up to date
+		attotime period = attotime::never;
+		if (timer_running(tmr))
+		{
+			int const last = timer_last(tmr);
+			int const source = m_irq_sources.timer[last];
+			if (source >= 0 && BIT(m_icrh[source >> 2], source & 3))
+			{
+				u32 count = 1;
+				for (int n = tmr; n <= last; n++)
+					count += u32(m_simple_timer[n].cur) << ((n - tmr) * 8);
+				period = m_timer_start[tmr] + timer_tick(tmr) * count - machine().time();
+			}
+		}
+		m_timer_timers[tmr]->adjust(period, tmr);
+		return;
+	}
+
 	// 0: external pin
 	// 1: cascaded (handled elsewhere)
 	// 2: prescaler 0
@@ -449,6 +569,13 @@ void mn10200_device::refresh_all_timers()
 TIMER_CALLBACK_MEMBER( mn10200_device::simple_timer_cb )
 {
 	int tmr = param;
+
+	if (m_lazy_timers)
+	{
+		timer_sync();
+		refresh_timer(tmr);
+		return;
+	}
 
 	// handle our expiring and also tick our cascaded children
 	if (timer_tick_simple(tmr) == 2)
@@ -1712,6 +1839,11 @@ void mn10200_device::execute_run()
 //  internal i/o
 //-------------------------------------------------
 
+void mn10200_device::update_high_port(int port)
+{
+	m_write_port[port](port, m_port[port].out | (m_port[port].dir ^ 0xff), 0xff);
+}
+
 void mn10200_device::io_control_w(offs_t offset, uint8_t data)
 {
 	switch (offset)
@@ -1747,17 +1879,29 @@ void mn10200_device::io_control_w(offs_t offset, uint8_t data)
 		// group 1-10, maskable irq control
 		case 0x042: case 0x044: case 0x046: case 0x048: case 0x04a:
 		case 0x04c: case 0x04e: case 0x050: case 0x052: case 0x054:
+			if (m_lazy_timers)
+				timer_sync();
 			m_icrl[(offset & 0x3f) >> 1] &= data; // irq ack
 
-			// group 8, external irqs might still be active
-			if (offset == 0x050)
-				check_ext_irq();
+			// external irqs might still be active
+			for (int8_t source : m_irq_sources.ext)
+			{
+				if ((source >> 2) == ((offset & 0x3f) >> 1))
+				{
+					check_ext_irq();
+					break;
+				}
+			}
 			break;
 
 		case 0x043: case 0x045: case 0x047: case 0x049: case 0x04b:
 		case 0x04d: case 0x04f: case 0x051: case 0x053: case 0x055:
+			if (m_lazy_timers)
+				timer_sync();
 			m_icrh[(offset & 0x3f) >> 1] = data;
 			m_possible_irq = true;
+			if (m_lazy_timers)
+				refresh_all_timers();
 			break;
 
 		// external irq control
@@ -1821,28 +1965,41 @@ void mn10200_device::io_control_w(offs_t offset, uint8_t data)
 		// timer base
 		case 0x210: case 0x211: case 0x212: case 0x213: case 0x214:
 		case 0x215: case 0x216: case 0x217: case 0x218: case 0x219:
+			if (m_lazy_timers)
+				timer_sync();
 			m_simple_timer[offset & 0xf].base = data;
 			break;
 
 		// prescaler base
 		case 0x21a: case 0x21b:
+			if (m_lazy_timers)
+				timer_sync();
 			m_prescaler[offset & 1].base = data;
+			if (m_lazy_timers)
+				refresh_all_timers();
 			break;
 
 		// timer mode
 		case 0x220: case 0x221: case 0x222: case 0x223: case 0x224:
 		case 0x225: case 0x226: case 0x227: case 0x228: case 0x229:
+			if (m_lazy_timers)
+				timer_sync();
 			m_simple_timer[offset & 0xf].mode = data & 0xc3;
 
 			// reload
 			if (data & 0x40)
 				m_simple_timer[offset & 0xf].cur = m_simple_timer[offset & 0xf].base;
 
-			refresh_timer(offset & 0xf);
+			if (m_lazy_timers)
+				refresh_all_timers(); // others may be cascaded with it
+			else
+				refresh_timer(offset & 0xf);
 			break;
 
 		// prescaler mode
 		case 0x22a: case 0x22b:
+			if (m_lazy_timers)
+				timer_sync();
 			m_prescaler[offset & 1].mode = data & 0xc0;
 
 			// reload
@@ -2087,6 +2244,13 @@ void mn10200_device::io_control_w(offs_t offset, uint8_t data)
 			m_port[3].out = data & 0x1f;
 			m_write_port[3](MN10200_PORT3, m_port[3].out | (m_port[3].dir ^ 0x1f), 0xff);
 			break;
+		case 0x3c4: case 0x3c5: case 0x3c6:
+			if ((offset & 0xf) < m_num_ports)
+			{
+				m_port[offset & 0xf].out = data;
+				update_high_port(offset & 0xf);
+			}
+			break;
 
 		// directions (0=input, 1=output)
 		case 0x3e0:
@@ -2100,6 +2264,13 @@ void mn10200_device::io_control_w(offs_t offset, uint8_t data)
 			break;
 		case 0x3e3:
 			m_port[3].dir = data & 0x1f;
+			break;
+		case 0x3e4: case 0x3e5: case 0x3e6:
+			if ((offset & 0xf) < m_num_ports)
+			{
+				m_port[offset & 0xf].dir = data;
+				update_high_port(offset & 0xf);
+			}
 			break;
 
 		// port 3 output mode
@@ -2135,6 +2306,8 @@ uint8_t mn10200_device::io_control_r(offs_t offset)
 		// group 1-10, maskable irq control
 		case 0x042: case 0x044: case 0x046: case 0x048: case 0x04a:
 		case 0x04c: case 0x04e: case 0x050: case 0x052: case 0x054:
+			if (m_lazy_timers && !machine().side_effects_disabled())
+				timer_sync();
 			// low 4 bits are a mask of IEN and IRF
 			return (m_icrl[(offset & 0x3f) >> 1] & 0xf0) | (m_icrl[(offset & 0x3f) >> 1] >> 4 & m_icrh[(offset & 0x3f) >> 1]);
 
@@ -2167,6 +2340,8 @@ uint8_t mn10200_device::io_control_r(offs_t offset)
 		// timer counter (not accurate)
 		case 0x200: case 0x201: case 0x202: case 0x203: case 0x204:
 		case 0x205: case 0x206: case 0x207: case 0x208: case 0x209:
+			if (m_lazy_timers && !machine().side_effects_disabled())
+				timer_sync();
 			return m_simple_timer[offset & 0xf].cur;
 
 		// prescaler counter (not accurate)
@@ -2213,6 +2388,8 @@ uint8_t mn10200_device::io_control_r(offs_t offset)
 			return m_port[2].out;
 		case 0x3c3:
 			return m_port[3].out;
+		case 0x3c4: case 0x3c5: case 0x3c6:
+			return m_port[offset & 0xf].out;
 
 		// inputs
 		case 0x3d0:
@@ -2223,6 +2400,13 @@ uint8_t mn10200_device::io_control_r(offs_t offset)
 			return (m_read_port[2](MN10200_PORT2, 0xff) & 0x0f) | m_port[2].dir;
 		case 0x3d3:
 			return (m_read_port[3](MN10200_PORT3, 0xff) & 0x1f) | m_port[3].dir;
+		case 0x3d4: case 0x3d5: case 0x3d6:
+		{
+			int const port = offset & 0xf;
+			if (port >= m_num_ports)
+				return 0;
+			return (m_read_port[port](port, 0xff) & ~m_port[port].dir) | (m_port[port].out & m_port[port].dir);
+		}
 
 		// directions (0=input, 1=output)
 		case 0x3e0:
@@ -2233,6 +2417,8 @@ uint8_t mn10200_device::io_control_r(offs_t offset)
 			return m_port[2].dir;
 		case 0x3e3:
 			return m_port[3].dir;
+		case 0x3e4: case 0x3e5: case 0x3e6:
+			return m_port[offset & 0xf].dir;
 
 		// port 3 output mode
 		case 0x3f3:

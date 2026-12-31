@@ -76,10 +76,12 @@ protected:
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_post_load() override;
 
 	struct layer_info
 	{
 		bitmap_ind16 bitmap;
+		bitmap_ind8 blend;      // sprite layers: per pixel, 1 = drawn by a sprite with palette bit 15 clear
 		std::unique_ptr<uint8_t[]> transparent;
 		int num = 0;
 	};
@@ -87,7 +89,7 @@ protected:
 	struct extents_list
 	{
 		uint8_t                   scan_extent[256]{};
-		uint16_t                  extent[32][16]{};
+		uint16_t                  extent[256][16]{};
 	};
 
 

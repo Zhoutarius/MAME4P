@@ -202,8 +202,10 @@ void taito_zoom_device::device_add_mconfig(machine_config &config)
 	m_tms57002->add_route(3, *this, 1.0, 1);
 
 	ZSG2(config, m_zsg2, XTAL(25'000'000));
-	m_zsg2->add_route(0, *m_tms57002, 0.5, 0); // reverb effect
-	m_zsg2->add_route(1, *m_tms57002, 0.5, 1); // chorus effect
+	// The two effect sends were at half volume when the gain steps of the ZSG-2 were still assumed. With
+	// the real ones, full volume comes closest to the soundtracks of RayStorm and Psyvariar.
+	m_zsg2->add_route(0, *m_tms57002, 1.0, 0); // reverb effect
+	m_zsg2->add_route(1, *m_tms57002, 1.0, 1); // chorus effect
 	m_zsg2->add_route(2, *m_tms57002, 1.0, 2); // left direct
 	m_zsg2->add_route(3, *m_tms57002, 1.0, 3); // right direct
 }

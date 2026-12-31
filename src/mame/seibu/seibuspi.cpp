@@ -1803,7 +1803,8 @@ void seibuspi_tilemap_state::base_video(machine_config &config)
 void seibuspi_state::spi(machine_config &config)
 {
 	/* basic machine hardware */
-	I386(config, m_maincpu, 50_MHz_XTAL / 2); // AMD or Intel 386DX, 25MHz
+	i386_device &maincpu(I386(config, m_maincpu, 50_MHz_XTAL / 2)); // AMD or Intel 386DX, 25MHz
+	maincpu.set_direct_access(true);
 	m_maincpu->set_addrmap(AS_PROGRAM, &seibuspi_state::spi_map);
 	m_maincpu->set_vblank_int("screen", FUNC(seibuspi_state::interrupt));
 	m_maincpu->set_irq_acknowledge_callback(FUNC(seibuspi_state::irq_callback));
@@ -1860,7 +1861,8 @@ void seibuspi_state::rdft2(machine_config &config)
 void seibuspi_z80_state::sxx2e(machine_config &config)
 {
 	/* basic machine hardware */
-	I386(config, m_maincpu, 50_MHz_XTAL / 2); // AMD or Intel 386DX, 25MHz
+	i386_device &maincpu(I386(config, m_maincpu, 50_MHz_XTAL / 2)); // AMD or Intel 386DX, 25MHz
+	maincpu.set_direct_access(true);
 	m_maincpu->set_addrmap(AS_PROGRAM, &seibuspi_z80_state::sxx2e_map);
 	m_maincpu->set_vblank_int("screen", FUNC(seibuspi_z80_state::interrupt));
 	m_maincpu->set_irq_acknowledge_callback(FUNC(seibuspi_z80_state::irq_callback));
@@ -1924,7 +1926,8 @@ void seibuspi_z80_state::sxx2g(machine_config &config) // clocks differ, but oth
 void sys386i_state::sys386i(machine_config &config)
 {
 	/* basic machine hardware */
-	I386(config, m_maincpu, 40_MHz_XTAL); // AMD 386DX, 40MHz
+	i386_device &maincpu(I386(config, m_maincpu, 40_MHz_XTAL)); // AMD 386DX, 40MHz
+	maincpu.set_direct_access(true);
 	m_maincpu->set_addrmap(AS_PROGRAM, &sys386i_state::sys386i_map);
 	m_maincpu->set_vblank_int("screen", FUNC(sys386i_state::interrupt));
 	m_maincpu->set_irq_acknowledge_callback(FUNC(sys386i_state::irq_callback));
@@ -1967,7 +1970,8 @@ void sys386f_state::init_sys386f()
 void sys386f_state::sys386f(machine_config &config)
 {
 	/* basic machine hardware */
-	I386(config, m_maincpu, XTAL(50'000'000)/2); // Intel i386DX, 25MHz
+	i386_device &maincpu(I386(config, m_maincpu, XTAL(50'000'000)/2)); // Intel i386DX, 25MHz
+	maincpu.set_direct_access(true);
 	m_maincpu->set_addrmap(AS_PROGRAM, &sys386f_state::sys386f_map);
 	m_maincpu->set_vblank_int("screen", FUNC(sys386f_state::interrupt));
 	m_maincpu->set_irq_acknowledge_callback(FUNC(sys386f_state::irq_callback));

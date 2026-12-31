@@ -1104,7 +1104,7 @@ void pgm_decrypt_pgm3in1(running_machine &machine)
 		uint16_t x = src[i];
 
 		IGS27_CRYPT1
-		IGS27_CRYPT2
+		IGS27_CRYPT2_ALT3 // seen in the second megabyte only: header at 0x218754 has to be 0x2108c4, 0x1518
 		IGS27_CRYPT3_ALT
 		IGS27_CRYPT4_ALT
 		IGS27_CRYPT5

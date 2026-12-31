@@ -14,6 +14,10 @@
 
 #pragma once
 
+#include <deque>
+#include <memory>
+#include <vector>
+
 class tsb12lv01a_device : public device_t
 {
 public:
@@ -26,12 +30,15 @@ public:
 	auto phy_read() { return m_phy_read_cb.bind(); }
 	auto phy_write() { return m_phy_write_cb.bind(); }
 
+	virtual ~tsb12lv01a_device();
+
 	void phy_reset_w(int state);
 
 private:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 
 	void set_interrupt(uint32_t bit);
 	void check_interrupts();
@@ -42,6 +49,20 @@ private:
 	void clear_atf();
 	void clear_itf();
 	void clear_grf();
+
+	// The cable: packets go to another copy of MAME by UDP, see the comment in the source file
+	class cable;
+	TIMER_CALLBACK_MEMBER(cable_tick);
+	void transmit();
+	void receive(const uint32_t *packet, unsigned words);
+
+	std::unique_ptr<cable> m_cable;
+	emu_timer *m_cable_timer;
+	std::vector<uint32_t> m_atf;
+	std::deque<uint32_t> m_grf;     // token, packet, token, packet...
+	bool m_grf_start = true;
+	std::deque<std::vector<uint32_t>> m_waiting; // received, but there was no room yet
+	std::deque<unsigned> m_grf_left; // words left of each packet in m_grf, with the token
 
 	enum
 	{

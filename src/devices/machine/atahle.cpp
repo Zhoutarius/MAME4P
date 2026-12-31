@@ -3,6 +3,8 @@
 #include "emu.h"
 #include "atahle.h"
 
+#include <algorithm>
+
 #define LOG_COMMAND (1U << 1)
 #define LOG_READ (1U << 2)
 #define LOG_READDATA (1U << 3)
@@ -525,6 +527,27 @@ uint16_t ata_hle_device_base::dma_r()
 	}
 
 	return 0xffff;
+}
+
+// the same as repeated calls of dma_r, up to the end of the buffer
+uint32_t ata_hle_device_base::dma_block_r(uint8_t *buffer, uint32_t bytes)
+{
+	// in the single word modes, every word is requested on its own
+	if (!device_selected() || !m_dmack || !m_dmarq || single_word_dma_mode() >= 0 || m_8bit_data_transfers)
+		return 0;
+	if ((m_status & (IDE_STATUS_BSY | IDE_STATUS_DRQ)) != IDE_STATUS_DRQ || m_buffer_offset >= m_buffer_size)
+		return 0;
+
+	uint32_t const result = std::min<uint32_t>(bytes, m_buffer_size - m_buffer_offset) & ~uint32_t(1);
+	std::copy_n(&m_buffer[m_buffer_offset], result, buffer);
+	m_buffer_offset += result;
+	if (m_buffer_offset >= m_buffer_size)
+	{
+		LOGREADCOMPLETED("%s device %d dma_block_r() completed\n", machine().describe_context(), m_csel);
+		read_buffer_empty();
+	}
+
+	return result;
 }
 
 uint16_t ata_hle_device_base::command_r(offs_t offset)

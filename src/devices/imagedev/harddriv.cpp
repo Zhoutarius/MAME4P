@@ -168,6 +168,7 @@ std::pair<std::error_condition, std::string> harddisk_image_device::call_create(
 void harddisk_image_device::setup_current_preset_image()
 {
 	chd_file *chd = current_preset_image_chd();
+	m_hard_disk_handle.reset(); // it may still be reading ahead
 	m_hard_disk_handle.reset(new hard_disk_file(chd));
 }
 
@@ -361,6 +362,11 @@ bool harddisk_image_device::read(uint32_t lbasector, void *buffer)
 bool harddisk_image_device::write(uint32_t lbasector, const void *buffer)
 {
 	return m_hard_disk_handle->write(lbasector, buffer);
+}
+
+void harddisk_image_device::prefetch(uint32_t lbasector, uint32_t count)
+{
+	m_hard_disk_handle->prefetch(lbasector, count);
 }
 
 

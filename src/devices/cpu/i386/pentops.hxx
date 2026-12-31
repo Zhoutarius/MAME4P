@@ -103,11 +103,14 @@ void i386_device::pentium_wrmsr()          // Opcode 0x0f 30
 
 void i386_device::pentium_rdtsc()          // Opcode 0x0f 31
 {
-	uint64_t ts = m_tsc + (m_base_cycles - m_cycles);
+	uint64_t ts = read_tsc();
 	REG32(EAX) = (uint32_t)(ts);
 	REG32(EDX) = (uint32_t)(ts >> 32);
 
 	CYCLES(CYCLES_RDTSC);
+
+	if (!m_tsc_wait.isnull() && m_cycles > 0)
+		m_cycles -= std::min<uint32_t>(m_cycles, m_tsc_wait(ts, REG32(EBP)));
 }
 
 void i386_device::pentium_ud2()    // Opcode 0x0f 0b

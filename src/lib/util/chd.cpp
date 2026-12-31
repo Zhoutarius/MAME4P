@@ -1344,6 +1344,62 @@ std::error_condition chd_file::read_bytes(uint64_t offset, void *buffer, uint32_
 }
 
 /**
+ * @fn  bool chd_file::preload(uint64_t &position, void *buffer, uint32_t bytes)
+ *
+ * @brief   -------------------------------------------------
+ *            preload - get a part of the file, or of the files it is based on, into the
+ *            memory of the operating system
+ *          -------------------------------------------------.
+ *
+ * @param [in,out]  position    Position in all of the files together, starts at 0.
+ * @param [out]     buffer      For the data, which nobody needs.
+ * @param           bytes       Number of bytes to read.
+ *
+ * @return  False after the end of the last file or an error.
+ */
+
+bool chd_file::preload(uint64_t &position, void *buffer, uint32_t bytes) noexcept
+{
+	uint64_t offset = position;
+	for (chd_file *chd = this; chd && chd->m_file; chd = chd->m_parent.get())
+	{
+		uint64_t length;
+		if (chd->m_file->length(length))
+			return false;
+		if (offset < length)
+		{
+			auto const [err, actual] = read_at(*chd->m_file, offset, buffer, std::min<uint64_t>(bytes, length - offset));
+			position += actual;
+			return !err && actual;
+		}
+		offset -= length;
+	}
+	return false;
+}
+
+/**
+ * @fn  uint64_t chd_file::file_bytes() const
+ *
+ * @brief   -------------------------------------------------
+ *            file_bytes - size of the file and of the files it is based on
+ *          -------------------------------------------------.
+ *
+ * @return  The number of bytes.
+ */
+
+uint64_t chd_file::file_bytes() const noexcept
+{
+	uint64_t result = 0;
+	for (chd_file const *chd = this; chd && chd->m_file; chd = chd->m_parent.get())
+	{
+		uint64_t length;
+		if (!chd->m_file->length(length))
+			result += length;
+	}
+	return result;
+}
+
+/**
  * @fn  std::error_condition chd_file::write_bytes(uint64_t offset, const void *buffer, uint32_t bytes)
  *
  * @brief   -------------------------------------------------

@@ -17,6 +17,8 @@
 #include "emu.h"
 #include "adc1213x.h"
 
+#include <algorithm>
+
 
 /***************************************************************************
     TYPE DEFINITIONS
@@ -75,6 +77,7 @@ void adc12138_device::device_start()
 	m_input_shift_reg = 0;
 	m_output_shift_reg = 0;
 	m_end_conv = 0;
+	m_sclk = 0;
 
 	/* resolve callbacks */
 	m_ipt_read_cb.resolve();
@@ -91,6 +94,7 @@ void adc12138_device::device_start()
 	save_item(NAME(m_input_shift_reg));
 	save_item(NAME(m_output_shift_reg));
 	save_item(NAME(m_end_conv));
+	save_item(NAME(m_sclk));
 }
 
 //-------------------------------------------------
@@ -183,16 +187,13 @@ void adc12138_device::convert(int channel, int bits16, int lsbfirst)
 		}
 	}
 
-	input_value = (int)(input * 2047.0);
+	input_value = std::clamp(int(input * 4095.0), 0, 4095);
 
 	bits = 12;
 
-	// sign-extend if needed
+	// the sign is a bit of its own, and never set for single-ended inputs
 	if (m_data_out_sign)
-	{
-		input_value = input_value | ((input_value & 0x800) << 1);
 		bits++;
-	}
 
 	m_output_shift_reg = 0;
 
@@ -295,18 +296,23 @@ void adc12138_device::cs_w(u8 data)
 
 void adc12138_device::sclk_w(u8 data)
 {
-	if (data)
+	if (data && !m_sclk)
 	{
+		// the rising edge loads DI
 		//printf("ADC: cycle %d, DI = %d\n", adc1213x->cycle, adc1213x->data_in);
 
 		m_input_shift_reg <<= 1;
 		m_input_shift_reg |= m_data_in;
 
-		m_data_out = m_output_shift_reg & 1;
-		m_output_shift_reg >>= 1;
-
 		m_cycle++;
 	}
+	else if (!data && m_sclk)
+	{
+		// the falling edge shifts out the next bit on DO
+		m_data_out = m_output_shift_reg & 1;
+		m_output_shift_reg >>= 1;
+	}
+	m_sclk = data ? 1 : 0;
 }
 
 /*-------------------------------------------------

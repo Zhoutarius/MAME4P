@@ -273,9 +273,9 @@ void ins8250_uart_device::ins8250_w(offs_t offset, u8 data)
 			else
 			{
 				m_regs.thr = data;
-				m_regs.lsr &= ~INS8250_LSR_THRE;
 				if((m_device_type >= dev_type::NS16550) && (m_regs.fcr & 1))
 					push_tx(data);
+				m_regs.lsr &= ~INS8250_LSR_THRE;
 				clear_int(COM_INT_PENDING_TRANSMITTER_HOLDING_REGISTER_EMPTY);
 				if(m_regs.lsr & INS8250_LSR_TSRE)
 					tra_complete();
@@ -546,7 +546,8 @@ void ns16550_device::tra_complete()
 	if(!(m_regs.fcr & 1))
 		return ins8250_uart_device::tra_complete();
 
-	if(m_ttail != m_thead)
+	// THRE tells whether the FIFO is empty. The positions are also equal when it is full.
+	if(!(m_regs.lsr & INS8250_LSR_THRE))
 	{
 		transmit_register_setup(m_tfifo[m_ttail]);
 		++m_ttail &= 0x0f;
@@ -753,6 +754,10 @@ TIMER_CALLBACK_MEMBER(ns16550_device::timeout_expired)
 
 void ns16550_device::push_tx(u8 data)
 {
+	// full?
+	if(m_thead == m_ttail && !(m_regs.lsr & INS8250_LSR_THRE))
+		return;
+
 	m_tfifo[m_thead] = data;
 	++m_thead &= 0x0f;
 }

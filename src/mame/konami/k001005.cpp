@@ -17,13 +17,16 @@
 
 /*
     TODO:
-        - Winding Heat (and maybe others) have slight Z-fighting problems.
-        - Player car shadow not visible in Winding Heat. Hidden by road, needs polygon priority or something similar?
+        - Self-test hacks in the FIFO write handler.
+        - The second K001005 of GTI Club and Jet Wave isn't emulated.
+
+    Not a bug: single-pixel gaps between polygons. The games' vertices often differ by 1/16 pixel there, and a film of
+    Solar Assault on a real board shows the same gaps in the Konami logo.
 
 */
 
 k001005_renderer::k001005_renderer(device_t &parent, screen_device &screen, device_t *k001006)
-	: poly_manager<float, k001005_polydata, 10>(screen.machine())
+	: poly_manager<float, k001005_polydata, 8>(screen.machine())
 {
 	m_k001006 = k001006;
 
@@ -126,8 +129,8 @@ void k001005_renderer::swap_buffers()
 
 	m_fb[m_fb_page].fill(0, m_cliprect);
 
-	float const zvalue = 10000000000.0F;
-	m_zb.fill(*(int*)&zvalue, m_cliprect);
+	// the Z-buffer holds 1/Z, so zero is infinitely far away
+	m_zb.fill(0, m_cliprect);
 }
 
 bool k001005_renderer::fifo_filled()
@@ -144,22 +147,20 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 	uint32_t *const fb = &m_fb[m_fb_page].pix(scanline);
 	float *const zb = (float*)&m_zb.pix(scanline);
 
-	float z = extent.param[POLY_Z].start;
-	float const dz = extent.param[POLY_Z].dpdx;
+	// Z isn't linear in screen space but 1/Z is. A film of a real Winding Heat shows that the fog follows this too
+	// (white horizon and a clear road at the end of the intro).
+	float w = extent.param[POLY_W].start;
+	float const dw = extent.param[POLY_W].dpdx;
 	float diff = extent.param[POLY_DIFF].start;
 	float const ddiff = extent.param[POLY_DIFF].dpdx;
-	float fog = extent.param[POLY_FOG].start;
-	float const dfog = extent.param[POLY_FOG].dpdx;
 
-	float u, v, w, du, dv, dw;
+	float u, v, du, dv;
 	if (UseTexture)
 	{
 		u = extent.param[POLY_U].start;
 		v = extent.param[POLY_V].start;
-		w = extent.param[POLY_W].start;
 		du = extent.param[POLY_U].dpdx;
 		dv = extent.param[POLY_V].dpdx;
-		dw = extent.param[POLY_W].dpdx;
 	}
 
 	float r, g, b, a, dr, dg, db, da;
@@ -197,6 +198,7 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 	bool const UseZCompare = BIT(extradata.cmd, 2);
 	bool const UseFBBlend = BIT(~extradata.cmd, 1);
 	bool const UseFog = extradata.fog_enable;
+	bool const UsePolyZ = extradata.poly_ooz != 0.0f;
 
 	bool const WriteZ = true;
 	bool const UseBilinear = k001006->bilinear_enabled();
@@ -206,12 +208,14 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 
 	for (int x = extent.startx; x < extent.stopx; x++)
 	{
-		if (z <= zb[x] || !UseZCompare)
+		float const ooz = UsePolyZ ? extradata.poly_ooz : w;
+
+		if (ooz >= zb[x] || !UseZCompare)
 		{
+			float const oow = (UseTexture || UseFog) ? (1.0F / w) : 0.0F;
+
 			if (UseTexture)
 			{
-				float const oow = 1.0F / w;
-
 				int iu = int(u * oow);
 				int iv = int(v * oow);
 
@@ -225,10 +229,6 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 				}
 				else
 				{
-					// sub-texel bias to avoid seams
-					iu -= 7;
-					iv -= 7;
-
 					int const ufrac = iu & 0xf;
 					int const vfrac = iv & 0xf;
 					int const texel_u0 = texture_x + x_mirror_table[(iu >> 4) & 0x7f];
@@ -237,9 +237,25 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 					int const texel_v1 = texture_y + y_mirror_table[((iv >> 4) + 1) & 0x7f];
 
 					uint32_t const tex00 = k001006->fetch_texel(tex_page, palette_index, texel_u0, texel_v0);
-					uint32_t const tex01 = k001006->fetch_texel(tex_page, palette_index, texel_u1, texel_v0);
-					uint32_t const tex10 = k001006->fetch_texel(tex_page, palette_index, texel_u0, texel_v1);
-					uint32_t const tex11 = k001006->fetch_texel(tex_page, palette_index, texel_u1, texel_v1);
+					uint32_t tex01 = k001006->fetch_texel(tex_page, palette_index, texel_u1, texel_v0);
+					uint32_t tex10 = k001006->fetch_texel(tex_page, palette_index, texel_u0, texel_v1);
+					uint32_t tex11 = k001006->fetch_texel(tex_page, palette_index, texel_u1, texel_v1);
+
+					// The first texel decides about transparency, so cut-out edges are hard. Transparent neighbours don't darken
+					// the others: the chip filters in pairs along V, where one texel stands in for the other, and a pair that is
+					// transparent altogether is replaced by the other pair. Compared cell by cell with a film of Solar Assault
+					// on a real board (explosion in front of the camera in the forest demo).
+					if (!(tex10 >> 24))
+						tex10 = tex00;
+					if (!(tex01 >> 24))
+						tex01 = tex11;
+					else if (!(tex11 >> 24))
+						tex11 = tex01;
+					if (!(tex01 >> 24))
+					{
+						tex01 = tex00;
+						tex11 = tex10;
+					}
 
 					texel = rgbaint_t::bilinear_filter(tex00, tex01, tex10, tex11, ufrac * 16, vfrac * 16);
 					texel_alpha = tex00 >> 24;
@@ -247,7 +263,7 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 			}
 
 			int const idiff = std::clamp((int)(diff), 0, 255);
-			int const ifog = std::clamp((int)(fog), 0, 255);
+			int const ifog = UseFog ? int(std::clamp((extradata.fog_end_z - oow) * extradata.fog_scale, 0.0F, 255.0F)) : 0;
 
 			rgbaint_t light_color(extradata.diffuse_light);
 			light_color.scale_imm_and_clamp(idiff);
@@ -286,7 +302,7 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 
 					fb[x] = color.to_rgba();
 					if (WriteZ)
-						zb[x] = z;
+						zb[x] = ooz;
 				}
 			}
 			else
@@ -318,7 +334,7 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 
 						fb[x] = texel_color.to_rgba();
 						if (WriteZ)
-							zb[x] = z;
+							zb[x] = ooz;
 					}
 				}
 				else
@@ -342,16 +358,15 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 
 						fb[x] = color.to_rgba();
 						if (WriteZ)
-							zb[x] = z;
+							zb[x] = ooz;
 					}
 				}
 			}
 
 		}
 
-		z += dz;
+		w += dw;
 		diff += ddiff;
-		fog += dfog;
 
 		if (UseVertexColor)
 		{
@@ -365,7 +380,6 @@ void k001005_renderer::draw_scanline_generic(int32_t scanline, const extent_t& e
 		{
 			u += du;
 			v += dv;
-			w += dw;
 		}
 	}
 }
@@ -479,9 +493,8 @@ int k001005_renderer::parse_polygon(int index, uint32_t cmd)
 				int const diffuse = fifo[index] & 0xff;
 				index++;
 
-				m_vertexb[m_vertexb_ptr].p[POLY_Z] = u2f(z);
 				m_vertexb[m_vertexb_ptr].p[POLY_DIFF] = diffuse;
-				m_vertexb[m_vertexb_ptr].p[POLY_W] = 1.0f / m_vertexb[m_vertexb_ptr].p[POLY_Z];
+				m_vertexb[m_vertexb_ptr].p[POLY_W] = 1.0f / u2f(z);
 			}
 			else
 			{
@@ -532,18 +545,6 @@ int k001005_renderer::parse_polygon(int index, uint32_t cmd)
 				m_vertexb[m_vertexb_ptr].p[POLY_V] = float(tv) * m_vertexb[m_vertexb_ptr].p[POLY_W];
 			}
 
-			// fog
-			if (m_reg_fog_start == 0xffff)
-			{
-				// max fog start value means fog is off
-				m_vertexb[m_vertexb_ptr].p[POLY_FOG] = 0.0f;
-			}
-			else
-			{
-				float const fog_factor = (m_fog_end_z - m_vertexb[m_vertexb_ptr].p[POLY_Z]) / (m_fog_end_z - m_fog_start_z);
-				m_vertexb[m_vertexb_ptr].p[POLY_FOG] = fog_factor * 255.0f;
-			}
-
 			num_new_verts++;
 			m_vertexb_ptr = (m_vertexb_ptr + 1) & 3;
 		}
@@ -570,14 +571,11 @@ int k001005_renderer::parse_polygon(int index, uint32_t cmd)
 			}
 		}
 
-		// apply constant Z to all verts if needed
+		// apply constant diffuse to all verts if needed
 		if (!has_vertex_z)
 		{
 			for (auto j = 0; j < 4; j++)
-			{
-				m_vertexb[j].p[POLY_Z] = polygon_z;
 				m_vertexb[j].p[POLY_DIFF] = polygon_diffuse;
-			}
 		}
 
 		extra.texture_x = texture_x;
@@ -590,7 +588,10 @@ int k001005_renderer::parse_polygon(int index, uint32_t cmd)
 		extra.diffuse_light = rgb_t(m_light_r, m_light_g, m_light_b);
 		extra.ambient_light = rgb_t(m_ambient_r, m_ambient_g, m_ambient_b);
 		extra.fog_color = rgb_t(m_fog_r, m_fog_g, m_fog_b);
-		extra.fog_enable = (m_reg_fog_start != 0xffff) && !(cmd & 1);
+		extra.poly_ooz = has_vertex_z ? 0.0f : (1.0f / polygon_z);
+		extra.fog_enable = (m_reg_fog_start != 0xffff) && !(cmd & 1);   // max fog start value means fog is off
+		extra.fog_end_z = m_fog_end_z;
+		extra.fog_scale = (m_fog_end_z != m_fog_start_z) ? (255.0f / (m_fog_end_z - m_fog_start_z)) : FLT_MAX;
 		extra.cmd = cmd;
 
 		extra.poly_color = rgb_t((polygon_color >> 24) & 0xff, polygon_color & 0xff, (polygon_color >> 8) & 0xff, (polygon_color >> 16) & 0xff);
@@ -622,40 +623,40 @@ int k001005_renderer::parse_polygon(int index, uint32_t cmd)
 			m_vertexb[v2].p[POLY_DIFF] = last_diffuse;
 		}
 
-		// No texture, constant color:   Z, Fog, Diffuse
-		// Texture, constant color:      Z, Fog, Diffuse, U, V, W
-		// Per-vertex color:             Z, Fog, Diffuse, U, V, W, R, G, B, A
+		// No texture, constant color:   W, Diffuse
+		// Texture, constant color:      W, Diffuse, U, V
+		// Per-vertex color:             W, Diffuse, U, V, R, G, B, A
 		if (is_quad)
 		{
 			if (has_vertex_color)
 			{
-				render_triangle<10>(cliprect, has_texture ? rd_scan_vertex_color_tex : rd_scan_vertex_color, m_vertexb[v0], m_vertexb[v1], m_vertexb[v2]);
-				render_triangle<10>(cliprect, has_texture ? rd_scan_vertex_color_tex : rd_scan_vertex_color, m_vertexb[v2], m_vertexb[v3], m_vertexb[v0]);
+				render_triangle<8>(cliprect, has_texture ? rd_scan_vertex_color_tex : rd_scan_vertex_color, m_vertexb[v0], m_vertexb[v1], m_vertexb[v2]);
+				render_triangle<8>(cliprect, has_texture ? rd_scan_vertex_color_tex : rd_scan_vertex_color, m_vertexb[v2], m_vertexb[v3], m_vertexb[v0]);
 			}
 			else if (has_texture)
 			{
-				render_triangle<6>(cliprect, rd_scan_tex, m_vertexb[v0], m_vertexb[v1], m_vertexb[v2]);
-				render_triangle<6>(cliprect, rd_scan_tex, m_vertexb[v2], m_vertexb[v3], m_vertexb[v0]);
+				render_triangle<4>(cliprect, rd_scan_tex, m_vertexb[v0], m_vertexb[v1], m_vertexb[v2]);
+				render_triangle<4>(cliprect, rd_scan_tex, m_vertexb[v2], m_vertexb[v3], m_vertexb[v0]);
 			}
 			else
 			{
-				render_triangle<3>(cliprect, rd_scan_color, m_vertexb[v0], m_vertexb[v1], m_vertexb[v2]);
-				render_triangle<3>(cliprect, rd_scan_color, m_vertexb[v2], m_vertexb[v3], m_vertexb[v0]);
+				render_triangle<2>(cliprect, rd_scan_color, m_vertexb[v0], m_vertexb[v1], m_vertexb[v2]);
+				render_triangle<2>(cliprect, rd_scan_color, m_vertexb[v2], m_vertexb[v3], m_vertexb[v0]);
 			}
 		}
 		else
 		{
 			if (has_vertex_color)
 			{
-				render_triangle<10>(cliprect, has_texture ? rd_scan_vertex_color_tex : rd_scan_vertex_color, m_vertexb[v1], m_vertexb[v2], m_vertexb[v3]);
+				render_triangle<8>(cliprect, has_texture ? rd_scan_vertex_color_tex : rd_scan_vertex_color, m_vertexb[v1], m_vertexb[v2], m_vertexb[v3]);
 			}
 			else if (has_texture)
 			{
-				render_triangle<6>(cliprect, rd_scan_tex, m_vertexb[v1], m_vertexb[v2], m_vertexb[v3]);
+				render_triangle<4>(cliprect, rd_scan_tex, m_vertexb[v1], m_vertexb[v2], m_vertexb[v3]);
 			}
 			else
 			{
-				render_triangle<3>(cliprect, rd_scan_color, m_vertexb[v1], m_vertexb[v2], m_vertexb[v3]);
+				render_triangle<2>(cliprect, rd_scan_color, m_vertexb[v1], m_vertexb[v2], m_vertexb[v3]);
 			}
 		}
 	}
@@ -672,10 +673,11 @@ void k001005_renderer::render_polygons()
 	{
 		uint32_t const cmd = fifo[index++];
 
-		if (cmd == 0x80000000 || cmd == 0x80000018)
-		{
-		}
-		else if ((cmd & 0xffff0000) == 0x80000000)
+		// Commands without polygons only flush the pipeline. 0x80000000 is mostly used for that, but it also draws polygons
+		// (untextured, blended, no Z compare), such as the shadow of the player's car in Winding Heat.
+		bool const has_data = (index < m_3dfifo_ptr) && ((fifo[index] & 0xffff0000) != 0x80000000);
+
+		if (((cmd & 0xffff0000) == 0x80000000) && has_data)
 		{
 			index += parse_polygon(index, cmd);
 		}

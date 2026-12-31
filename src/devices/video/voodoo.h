@@ -214,6 +214,7 @@ public:
 
 	// configuration
 	void configure(u32 *base, u32 size);
+	void set_base(u32 *base) { m_base = base; } // after loading a state: keeps the contents
 
 	// state saving
 	void register_save(save_proxy &save);
@@ -397,10 +398,16 @@ public:
 	void set_fbmem(int value) { m_fbmem_in_mb = value; }
 	void set_tmumem(int value1, int value2) { m_tmumem0_in_mb = value1; m_tmumem1_in_mb = value2; }
 	void set_status_cycles(u32 value) { m_status_cycles = value; }
+	void set_fixed_screen_timing(bool state) { m_fixed_screen_timing = state; } // for boards where another chip generates it
+	void set_dot_clock(XTAL const &clock) { m_dot_clock = clock.value(); } // for the exact refresh rate
+	void set_texture_pieces(bool state) { m_texture_pieces = state; } // for programs that move the base address to load a texture in pieces
+	void set_decal_tolerance(s32 steps) { m_decal_tolerance = steps; } // for programs that put grilles and signs right into another surface
+	void set_nop_wait(bool state) { m_nop_wait = state; } // off for programs that send many NOPs without needing them (optimization)
 	template <typename T> void set_cpu(T &&tag) { m_cpu.set_tag(std::forward<T>(tag)); }
 	auto vblank_callback() { return m_vblank_cb.bind(); }
 	auto stall_callback() { return m_stall_cb.bind(); }
 	auto pciint_callback() { return m_pciint_cb.bind(); }
+	auto vgapass_callback() { return m_vgapass_cb.bind(); } // 0: the picture comes from the other video board
 
 	// getters
 	voodoo::voodoo_model model() const { return m_model; }
@@ -429,10 +436,16 @@ protected:
 	u8 m_tmumem0_in_mb;                      // TMU0 memory, in MB
 	u8 m_tmumem1_in_mb;                      // TMU1 memory, in MB
 	u32 m_status_cycles;                     // number of cycles to eat on status reads (optimization)
+	bool m_fixed_screen_timing;              // don't configure the screen
+	u32 m_dot_clock;                         // the board's dot clock, 0 if unknown
+	bool m_texture_pieces;                   // textures are loaded in pieces with different base addresses
+	s32 m_decal_tolerance;                   // depth steps a blended surface may lie behind another one and still be in front
+	bool m_nop_wait;                         // does a NOP wait until everything is drawn?
 	required_device<cpu_device> m_cpu;       // the CPU we interact with
 	devcb_write_line m_vblank_cb;            // VBLANK callback
 	devcb_write_line m_stall_cb;             // stalling callback
 	devcb_write_line m_pciint_cb;            // PCI interrupt callback
+	devcb_write_line m_vgapass_cb;           // VGA_PASS pin
 };
 
 
@@ -542,6 +555,7 @@ protected:
 	void internal_lfb_w(offs_t offset, u32 data, u32 mem_mask);
 	u32 expand_lfb_data(voodoo::reg_lfb_mode const lfbmode, u32 data, rgb_t src_color[2], u16 src_depth[2]);
 	virtual void internal_texture_w(offs_t offset, u32 data);
+	s32 texture_piece_offset(voodoo::voodoo_regs &regs, u32 bytes_per_texel);
 
 	// register read accessors
 	u32 reg_invalid_r(u32 chipmask, u32 regnum);
@@ -595,6 +609,7 @@ protected:
 	virtual void rotate_buffers();
 
 	// video timing and updates
+	bool video_changed(rectangle const &cliprect);
 	int update_common(bitmap_rgb32 &bitmap, const rectangle &cliprect, rgb_t const *pens);
 	void recompute_video_timing(u32 hsyncon, u32 hsyncoff, u32 hvis, u32 hbp, u32 vsyncon, u32 vsyncoff, u32 vvis, u32 vbp);
 	virtual void recompute_video_memory();
@@ -649,7 +664,13 @@ protected:
 	u32 m_auxoffs;                           // word offset to 1 aux buffer
 	u8 m_frontbuf;                           // front buffer index
 	u8 m_backbuf;                            // back buffer index
+
+	// textures that are loaded in pieces
+	u32 m_piece_base = 0;                    // base address of the first piece
+	u32 m_piece_addr = 0;                    // base address of the current piece
+	u32 m_piece = 0;                         // number of the current piece
 	bool m_video_changed;                    // did the frontbuffer video change?
+	bool m_video_partial = false;            // did it change below the top of the screen?
 
 	// linear frame buffer access configuration
 	u8 m_lfb_stride;                         // stride of LFB accesses in bits

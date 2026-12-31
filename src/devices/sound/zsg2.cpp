@@ -141,17 +141,18 @@ void zsg2_device::device_start()
 	m_full_samples = make_unique_clear<int16_t[]>(m_mem_blocks * 4 + 4); // +4 is for empty block
 
 	// register for savestates
-	save_pointer(NAME(m_mem_copy), m_mem_blocks / sizeof(uint32_t));
-	save_pointer(NAME(m_full_samples), (m_mem_blocks * 4 + 4) / sizeof(int16_t));
 	save_item(NAME(m_read_address));
 
-	// Generate the output gain table. Assuming -1dB per step for now.
-	for (int i = 1; i < 32; i++)
+	// Generate the output gain table: 3 bits of exponent and 2 bits of mantissa, 6 dB for every four steps.
+	// This follows from the sound programs of RayStorm, G-Darius Ver.2 and Psychic Force 2012. To keep the
+	// volume register in its best range, they lower the gain by 1, 2 or 3 steps, and multiply the volume by
+	// 7/6, 7/5 or 7/4 in return. Their table for the reverb sends agrees: the gains it picks for the lower
+	// half of the MIDI controller are just as large as the controller.
+	for (int i = 0; i < 32; i++)
 	{
-		double val = pow(10, -(31 - i) / 20.) * 65535.;
-		m_gain_tab[i] = val;
+		int const val = (i < 4) ? i : ((4 | (i & 3)) << ((i >> 2) - 1));
+		m_gain_tab[i] = val * 65535 / (7 << 6);
 	}
-	m_gain_tab[0] = 0;
 
 	for (int ch = 0; ch < 48; ch++)
 	{
@@ -474,10 +475,9 @@ uint16_t zsg2_device::chan_r(int ch, int reg)
 		case 0x9:
 			// pretty certain, though no games actually read from this.
 			return m_chan[ch].output_cutoff;
-		case 0xb: // Only later games (taitogn) read this register...
-			// GNet games use some of the flags to decide which channels to kill when
-			// all the channels are busy. (take raycris song #23 as an example)
-			return m_chan[ch].vol;
+		case 0xb:
+			// lower 13 bits contain the output volume (used by G-NET driver to allocate voices)
+			return m_chan[ch].vol >> 3;
 		default:
 			break;
 	}

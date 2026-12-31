@@ -44,11 +44,12 @@ menu_about::menu_about(mame_ui_manager &mui, render_target &target)
 					_("about-header", "%1$s %2$s (%3$s%4$sP%5$s)"),
 #endif
 					emulator_info::get_appname(),
-					bare_build_version,
+					emulator_info::get_release(),
 					(sizeof(int) == sizeof(void *)) ? "I" : "",
 					(sizeof(long) == sizeof(void *)) ? "L" : (sizeof(long long) == sizeof(void *)) ? "LL" : "",
 					sizeof(void *) * 8),
-			util::string_format(_("about-header", "Revision: %1$s"), bare_vcs_revision) }
+			util::string_format(_("about-header", "Revision: %1$s"), build_version),
+			emulator_info::get_fork_credits() }
 {
 	set_process_flags(PROCESS_CUSTOM_NAV);
 }

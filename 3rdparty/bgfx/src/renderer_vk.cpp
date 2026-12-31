@@ -342,7 +342,9 @@ VK_IMPORT_DEVICE
 			EXT_shader_viewport_index_layer,
 			EXT_custom_border_color,
 			KHR_draw_indirect_count,
-			
+			EXT_swapchain_colorspace,
+			EXT_hdr_metadata,
+
 #	if BX_PLATFORM_ANDROID
 			KHR_android_surface,
 #	elif BX_PLATFORM_LINUX
@@ -379,6 +381,8 @@ VK_IMPORT_DEVICE
 		{ "VK_EXT_shader_viewport_index_layer",     1, false, false, true                                                         , Layer::Count },
 		{ "VK_EXT_custom_border_color",             1, false, false, true                                                         , Layer::Count },
 		{ "VK_KHR_draw_indirect_count",             1, false, false, true                                                         , Layer::Count },
+		{ "VK_EXT_swapchain_colorspace",            1, false, false, true                                                         , Layer::Count },
+		{ "VK_EXT_hdr_metadata",                    1, false, false, true                                                         , Layer::Count },
 #	if BX_PLATFORM_ANDROID
 		{ VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,    1, false, false, true,                                                          Layer::Count },
 #	elif BX_PLATFORM_LINUX
@@ -1243,13 +1247,23 @@ VK_IMPORT
 						BX_TRACE("\t%s", layer.m_name);
 					}
 				}
-#if BX_PLATFORM_OSX || defined(WL_EGL_PLATFORM)
-				uint32_t numEnabledExtensions = headless ? 0 : 3;
-
-				const char* enabledExtension[Extension::Count + 3] =
+				// Count what the initialiser below actually fills, which is one entry everywhere and a
+				// second on macOS. It used to be three here because the list carried a platform surface
+				// extension as well; that was dropped when Wayland moved to the extension registry
+				// (upstream #3358, cherry-picked as ba6f5853e93), and only the non-Apple count came
+				// down with it. The leftover slots stay NULL, and the loader strcmps every name it is
+				// handed while scanning for direct drivers, so vkCreateInstance segfaults the moment a
+				// real ICD is installed - which is why this never showed up: with no MoltenVK present
+				// the dlopen of libvulkan.dylib fails first and bgfx falls back to Metal.
+#if BX_PLATFORM_OSX
+				uint32_t numEnabledExtensions = headless ? 0 : 2;
 #else
 				uint32_t numEnabledExtensions = headless ? 0 : 1;
+#endif
 
+#if BX_PLATFORM_OSX || defined(WL_EGL_PLATFORM)
+				const char* enabledExtension[Extension::Count + 3] =
+#else
 				const char* enabledExtension[Extension::Count + 1] =
 #endif
 				{
@@ -1417,7 +1431,14 @@ VK_IMPORT_INSTANCE
 					, physicalDevices
 					);
 
-				if (VK_SUCCESS != result)
+				// The count was just clamped to the size of physicalDevices[], so a machine with more
+				// devices than that answers VK_INCOMPLETE: the array was filled, there were simply more
+				// left over. That is the documented success-with-truncation code and it is the outcome
+				// this call asked for, not a failure. Treating it as one made Vulkan unusable on any
+				// Windows 11 install carrying the Vulkan-on-D3D12 mapping layers, which push the device
+				// count past four on their own.
+				if (VK_SUCCESS != result
+				&&  VK_INCOMPLETE != result)
 				{
 					BX_TRACE("Init error: vkEnumeratePhysicalDevices failed %d: %s.", result, getName(result) );
 					goto error;
@@ -1463,13 +1484,24 @@ VK_IMPORT_INSTANCE
 					}
 					else
 					{
+						// Nothing was requested, so this is auto-selection and the first device of a kind
+						// is the one to keep. Overwriting on every later match hands the choice to whatever
+						// enumerates last, which on Windows 11 is a Vulkan-on-D3D12 mapping layer - it
+						// reports itself as discrete, so it displaced the real GPU and then crashed inside
+						// its own ICD. Real drivers come first; translation layers are appended after them.
 						if (pdp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
 						{
-							fallbackPhysicalDeviceIdx = ii;
+							if (UINT32_MAX == fallbackPhysicalDeviceIdx)
+							{
+								fallbackPhysicalDeviceIdx = ii;
+							}
 						}
 						else if (pdp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
 						{
-							physicalDeviceIdx = ii;
+							if (UINT32_MAX == physicalDeviceIdx)
+							{
+								physicalDeviceIdx = ii;
+							}
 						}
 					}
 
@@ -1620,6 +1652,7 @@ VK_IMPORT_INSTANCE
 					| (s_extension[Extension::EXT_conservative_rasterization ].m_supported ? BGFX_CAPS_CONSERVATIVE_RASTER  : 0)
 					| (s_extension[Extension::EXT_shader_viewport_index_layer].m_supported ? BGFX_CAPS_VIEWPORT_LAYER_ARRAY : 0)
 					| (s_extension[Extension::KHR_draw_indirect_count        ].m_supported && indirectDrawSupport ? BGFX_CAPS_DRAW_INDIRECT_COUNT : 0)
+					| (s_extension[Extension::EXT_swapchain_colorspace       ].m_supported && !headless ? BGFX_CAPS_HDR10 : 0)
 					;
 
 				const uint32_t maxAttachments = bx::min<uint32_t>(m_deviceProperties.limits.maxFragmentOutputAttachments, m_deviceProperties.limits.maxColorAttachments);
@@ -6672,7 +6705,7 @@ VK_DESTROY
 		m_lastImageAcquiredSemaphore = VK_NULL_HANDLE;
 
 		const uint64_t recreateSurfaceMask     = BGFX_RESET_HIDPI;
-		const uint64_t recreateSwapchainMask   = BGFX_RESET_VSYNC | BGFX_RESET_SRGB_BACKBUFFER;
+		const uint64_t recreateSwapchainMask   = BGFX_RESET_VSYNC | BGFX_RESET_SRGB_BACKBUFFER | BGFX_RESET_HDR10;
 		const uint64_t recreateAttachmentsMask = BGFX_RESET_MSAA_MASK;
 
 		const bool recreateSurface = false
@@ -6936,10 +6969,62 @@ VK_DESTROY
 
 		const uint32_t swapBufferCount = bx::clamp<uint32_t>(m_resolution.numBackBuffers, minSwapBufferCount, maxSwapBufferCount);
 
-		const VkColorSpaceKHR surfaceColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		// HDR10: PQ / Rec.2020 in a 10-bit format. Needs VK_EXT_swapchain_colorspace, without it
+		// the driver only reports sRGB nonlinear. Falls back to SDR when the surface does not
+		// offer the (RGB10A2, HDR10_ST2084) pair.
+		const bool hdr10Requested = !!(m_resolution.reset & BGFX_RESET_HDR10)
+			&& s_extension[Extension::EXT_swapchain_colorspace].m_supported
+			;
 
-		const bool srgb = !!(m_resolution.reset & BGFX_RESET_SRGB_BACKBUFFER);
-		m_colorFormat = findSurfaceFormat(m_resolution.format, surfaceColorSpace, srgb);
+		VkColorSpaceKHR surfaceColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		m_colorFormat = TextureFormat::Count;
+		m_hdr10 = false;
+
+		if (hdr10Requested)
+		{
+			surfaceColorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+
+			// Channel order: bgfx's RGB10A2 maps to A2R10G10B10 (DRM AR30). NVIDIA's scanout
+			// planes only accept AB30/XB30 at 10 bits, so a Wayland compositor (Hyprland/
+			// aquamarine) cannot direct-scanout an AR30 buffer and falls back to compositing.
+			// Prefer A2B10G10R10 when the surface offers it: the shader writes RGBA, the
+			// driver packs the channels accordingly.
+			//
+			// This has to be asked before HDR10 is decided, not after: a surface may offer
+			// HDR10_ST2084 with the reversed packing alone, and then findSurfaceFormat() below
+			// finds nothing while the surface is perfectly capable of HDR10.
+			m_hdr10VkFormat = surfaceOffersFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32, surfaceColorSpace)
+				? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+				: VK_FORMAT_UNDEFINED
+				;
+
+			m_colorFormat = findSurfaceFormat(TextureFormat::RGB10A2, surfaceColorSpace, false);
+			m_hdr10 = TextureFormat::Count != m_colorFormat
+				|| VK_FORMAT_UNDEFINED != m_hdr10VkFormat
+				;
+
+			if (m_hdr10
+			&&  TextureFormat::Count == m_colorFormat)
+			{
+				// Reversed packing only. The swapchain uses m_hdr10VkFormat either way; name the
+				// format bgfx has for ten bits so the generic lookup below is skipped and the
+				// backbuffer is described as what it is.
+				m_colorFormat = TextureFormat::RGB10A2;
+			}
+
+			if (!m_hdr10)
+			{
+				BX_TRACE("Create swapchain: HDR10 requested but surface offers HDR10_ST2084 with neither ten-bit packing; falling back to SDR.");
+				surfaceColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+			}
+		}
+
+		const bool srgb = !!(m_resolution.reset & BGFX_RESET_SRGB_BACKBUFFER) && !m_hdr10;
+
+		if (TextureFormat::Count == m_colorFormat)
+		{
+			m_colorFormat = findSurfaceFormat(m_resolution.format, surfaceColorSpace, srgb);
+		}
 
 		if (TextureFormat::Count == m_colorFormat)
 		{
@@ -6947,9 +7032,16 @@ VK_DESTROY
 			return VK_ERROR_INITIALIZATION_FAILED;
 		}
 
-		const VkFormat surfaceFormat = srgb
-			? s_textureFormat[m_colorFormat].m_fmtSrgb
-			: s_textureFormat[m_colorFormat].m_fmt
+		BX_TRACE("Create swapchain: format %s, color space %s"
+			, bimg::getName(bimg::TextureFormat::Enum(m_colorFormat) )
+			, m_hdr10 ? "HDR10_ST2084" : "SRGB_NONLINEAR"
+			);
+
+		const VkFormat surfaceFormat = m_hdr10 && VK_FORMAT_UNDEFINED != m_hdr10VkFormat
+			? m_hdr10VkFormat
+			: srgb
+				? s_textureFormat[m_colorFormat].m_fmtSrgb
+				: s_textureFormat[m_colorFormat].m_fmt
 			;
 
 		const uint32_t width = bx::clamp<uint32_t>(
@@ -7024,6 +7116,26 @@ VK_DESTROY
 		}
 
 		m_sci.oldSwapchain = m_swapchain;
+
+		if (m_hdr10
+		&&  s_extension[Extension::EXT_hdr_metadata].m_supported
+		&&  NULL != vkSetHdrMetadataEXT)
+		{
+			// Rec.2020 primaries, D65. Mastering values are placeholders for a typical 1000-nit
+			// panel; the compositor makes its own tone-mapping decisions anyway.
+			VkHdrMetadataEXT metadata;
+			metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+			metadata.pNext = NULL;
+			metadata.displayPrimaryRed   = { 0.708f, 0.292f };
+			metadata.displayPrimaryGreen = { 0.170f, 0.797f };
+			metadata.displayPrimaryBlue  = { 0.131f, 0.046f };
+			metadata.whitePoint          = { 0.3127f, 0.3290f };
+			metadata.maxLuminance = 1000.0f;
+			metadata.minLuminance = 0.001f;
+			metadata.maxContentLightLevel = 1000.0f;
+			metadata.maxFrameAverageLightLevel = 400.0f;
+			vkSetHdrMetadataEXT(device, 1, &m_swapchain, &metadata);
+		}
 
 		result = vkGetSwapchainImagesKHR(device, m_swapchain, &m_numSwapchainImages, NULL);
 		if (VK_SUCCESS != result)
@@ -7336,6 +7448,35 @@ VK_DESTROY
 		}
 
 		return idx;
+	}
+
+
+	bool SwapChainVK::surfaceOffersFormat(VkFormat _format, VkColorSpaceKHR _colorSpace)
+	{
+		const VkPhysicalDevice physicalDevice = s_renderVK->m_physicalDevice;
+
+		uint32_t numSurfaceFormats;
+		if (VK_SUCCESS != vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &numSurfaceFormats, NULL)
+		||  0 == numSurfaceFormats)
+		{
+			return false;
+		}
+
+		VkSurfaceFormatKHR* surfaceFormats = (VkSurfaceFormatKHR*)BX_ALLOC(g_allocator, numSurfaceFormats * sizeof(VkSurfaceFormatKHR) );
+		bool found = false;
+
+		if (VK_SUCCESS == vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &numSurfaceFormats, surfaceFormats) )
+		{
+			for (uint32_t ii = 0; ii < numSurfaceFormats && !found; ++ii)
+			{
+				found = _format == surfaceFormats[ii].format
+					&& _colorSpace == surfaceFormats[ii].colorSpace
+					;
+			}
+		}
+
+		BX_FREE(g_allocator, surfaceFormats);
+		return found;
 	}
 
 	TextureFormat::Enum SwapChainVK::findSurfaceFormat(TextureFormat::Enum _format, VkColorSpaceKHR _colorSpace, bool _srgb)

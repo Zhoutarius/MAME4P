@@ -4,6 +4,7 @@
 #define MAME_MACHINE_PCI_SMBUS_H
 
 #include "pci.h"
+#include "smbustgt.h"
 
 class smbus_device : public pci_device {
 public:
@@ -16,11 +17,26 @@ public:
 
 	void map(address_map &map) ATTR_COLD;
 
+	// Contents of the serial EEPROM (SPD, 128 bytes) of the memory module in one of the slots 0 to 3, which answer
+	// at the bus addresses 0x50 to 0x53. Without any, there is a DDR module in slot 0.
+	void set_spd(unsigned slot, const uint8_t (&data)[128]) { m_spd[slot] = data; m_has_spd = true; }
+
+	// another device on the bus and its address (7 bits), only together with set_spd
+	template <typename T> void set_target(uint8_t address, T &&tag) { m_target_address = address; m_target.set_tag(std::forward<T>(tag)); }
+
 protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 
 private:
+	optional_device<device_smbus_target_interface> m_target;
+	uint8_t m_target_address = 0;
+
+	const uint8_t *m_spd[4] = { };
+	uint8_t m_spd_pointer[4] = { };
+	bool m_has_spd = false;
+
+	void start_transfer();
 
 	uint8_t hst_sts_r();
 	void hst_sts_w(uint8_t data);

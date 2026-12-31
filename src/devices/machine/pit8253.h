@@ -122,6 +122,11 @@ public:
 	template <unsigned N> void set_clk(const XTAL &xtal) { set_clk<N>(xtal.dvalue()); }
 	template <unsigned N> auto out_handler() { return m_out_handler[N].bind(); }
 
+	// For an output that is only polled: its handler is called late, by update_output, but then for each
+	// change in the time gone by. This saves two timer callbacks per period.
+	template <unsigned N> void set_polled_output() { m_polled_output[N] = true; }
+	void update_output(int timer) { m_counter[timer]->update(); }
+
 	uint8_t read(offs_t offset);
 	void write(offs_t offset, uint8_t data);
 
@@ -157,6 +162,7 @@ protected:
 
 	double m_clk[3];
 	devcb_write_line::array<3> m_out_handler;
+	bool m_polled_output[3] = { false, false, false };
 
 	required_device_array<pit_counter_device, 3> m_counter;
 

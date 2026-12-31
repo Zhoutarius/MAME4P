@@ -31,6 +31,7 @@
 
 #include "config.h"
 #include "emuopts.h"
+#include "rollback.h"
 #include "mameopts.h"
 #include "drivenum.h"
 #include "fileio.h"
@@ -661,7 +662,7 @@ void mame_ui_manager::display_startup_screens(bool first_time)
 
 	// disable everything if we are using -str for 300 or fewer seconds, or if we're the empty driver,
 	// or if we are debugging, or if there's no mame window to send inputs to
-	if (!first_time || (str > 0 && str < 60*5) || &machine().system() == &GAME_NAME(___empty) || (machine().debug_flags & DEBUG_FLAG_ENABLED) || video_none)
+	if (!first_time || (str > 0 && str < 60*5) || rollback_session::requested(machine().options()) || &machine().system() == &GAME_NAME(___empty) || (machine().debug_flags & DEBUG_FLAG_ENABLED) || video_none)
 		show_gameinfo = show_warnings = false;
 
 #if defined(__EMSCRIPTEN__)
@@ -963,6 +964,13 @@ bool mame_ui_manager::update_and_render(render_target &target)
 	// call the current UI handler
 	machine().ui_input().check_ui_inputs();
 	uint32_t const handler_result = m_handler_callback();
+
+	// MVEC playback controller: unlike popup messages this has its own retained text and is drawn
+	// every UI frame until Alt+O explicitly clears it, so unrelated MAME messages cannot erase it.
+	if (!m_vector_playback_text.empty())
+		draw_text_box(current_ui_target(), m_vector_playback_text, ui::text_layout::text_justify::CENTER, 0.5F, 0.9F, colors().background_color());
+
+	// bgfx HDR luminance diagnostic: retained independently from popups and the MVEC controller.
 
 	// display any popup messages
 	if (osd_ticks() < m_popup_text_end)
@@ -1753,7 +1761,7 @@ uint32_t mame_ui_manager::handler_ingame()
 	// handle a reset request
 	if (inp.pressed(IPT_UI_RESET_MACHINE))
 		machine().schedule_hard_reset();
-	if (inp.pressed(IPT_UI_SOFT_RESET))
+	if (inp.pressed(IPT_UI_SOFT_RESET) && !machine().in_netplay_session())
 		machine().schedule_soft_reset();
 
 	// handle a request to display graphics/palette
@@ -1875,12 +1883,12 @@ uint32_t mame_ui_manager::handler_ingame()
 	if (inp.pressed(IPT_UI_FRAMESKIP_DEC))
 		decrease_frameskip();
 
-	// toggle throttle
-	if (inp.pressed(IPT_UI_THROTTLE))
+	// toggle throttle; online the game goes at the others' pace
+	if (inp.pressed(IPT_UI_THROTTLE) && !machine().in_netplay_session())
 		machine().video().set_throttled(!machine().video().throttled());
 
 	// check for fast forward
-	if (machine().ioport().type_pressed(IPT_UI_FAST_FORWARD))
+	if (machine().ioport().type_pressed(IPT_UI_FAST_FORWARD) && !machine().in_netplay_session())
 	{
 		machine().video().set_fastforward(true);
 		show_fps_temp(0.5);
@@ -2134,7 +2142,7 @@ std::vector<ui::menu_item> mame_ui_manager::slider_init(running_machine &machine
 			slider_alloc(_("Beam Width Maximum"), 100, 100, 1000, 1, std::bind(&mame_ui_manager::slider_beam_width_max, this, std::ref(screen), _1, _2));
 			slider_alloc(_("Beam Dot Size"), 100, 100, 1000, 1,  std::bind(&mame_ui_manager::slider_beam_dot_size, this, std::ref(screen), _1, _2));
 			slider_alloc(_("Beam Intensity Weight"), -1000, 0, 1000, 10, std::bind(&mame_ui_manager::slider_beam_intensity_weight, this, std::ref(screen), _1, _2));
-			break;
+break;
 		}
 	}
 
@@ -2620,6 +2628,7 @@ int32_t mame_ui_manager::slider_beam_intensity_weight([[maybe_unused]] screen_de
 		*str = string_format(_("%1$1.2f"), vector_options::s_beam_intensity_weight);
 	return floorf(vector_options::s_beam_intensity_weight * 1000.0F + 0.5F);
 }
+
 
 
 //-------------------------------------------------

@@ -321,6 +321,8 @@ void starwars_state::starwars(machine_config &config)
 	/* video hardware */
 	VECTOR(config, "vector");
 	screen_device &screen(SCREEN(config, "screen", SCREEN_TYPE_VECTOR));
+	// Match the stock MAME sampling cadence (~41.016 Hz). Host-rate presentation is handled
+	// independently by vector_present_rate, while the game IRQ remains a free-running timer.
 	screen.set_refresh_hz(CLOCK_3KHZ / 12 / 6);
 	screen.set_size(400, 300);
 	screen.set_visarea(0, 250, 0, 280);

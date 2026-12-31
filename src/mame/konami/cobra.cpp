@@ -150,10 +150,17 @@
 
     GFX Registers:
 
-        0x00090:        Viewport width / 2?
+        The meanings come from the games' own GFX programs, which have a list of test modes with
+        their names, e.g. "StencilMod(K,K,R)" and "TexWrap(M,R)".
+
+        0x00090:        Viewport width / 2 (256.0 after power-on: the games read it to get the width of the screen)
         0x0009c:        Viewport center X
-        0x000a4:        Viewport height / 2?
+        0x000a4:        Viewport height / 2 (negative, as Y goes up)
         0x000ac:        Viewport center Y
+        0x000b8:        Depth scale
+        0x000bc:        Depth offset
+
+        0x000c4:        x------- -------- -------- --------             Triangle strips (0 = fans, see below)
 
         0x00114:        xxxxxxxx xxxxxxxx -------- --------             Framebuffer pixel read line count
                         -------- -------- xxxxxxxx xxxxxxxx             Framebuffer pixel read pixel count
@@ -172,8 +179,8 @@
 
         0x02900:        -------- -------- -------- --------             Texture[0] ?
 
-        0x02904:        -------- ------xx xx------ --------             Texture[0] mag filter?
-                        -------- -------- --xxxx-- --------             Texture[0] min filter?
+        0x02904:        -------- ------xx xx------ --------             Texture[0] mag filter (0 = nearest, 1 = linear)
+                        -------- -------- --xxxx-- --------             Texture[0] min filter (0 = nearest, 1 = linear)
 
         0x02908:        -------- ----xxx- -------- --------             Texture[0] wrap S (0 = repeat, 1 = mirror, 2 = clamp)
                         -------- -------x xx------ --------             Texture[0] wrap T
@@ -229,13 +236,14 @@
         0x40198:        x------- -------- -------- --------             Alpha test enable?
                         -------- xxx----- -------- --------             Alpha test function (0 = never, 1 = less, 2 = lequal, 3 = greater,
                                                                                              4 = gequal, 5 = equal, 6 = notequal, 7 = always)
-                        -------- -------- xxxxxxxx xxxxxxxx             Alpha test reference value?
+                        -------- -------- xxxxxxxx xxxxxxxx             Alpha test reference value (0x7fff = 1.0)
 
         0x4019c:        x------- -------- -------- --------             Fog enable
                         ----x--- -------- -------- --------             0 = table fog, 1 = linear fog
 
-        0x401a8:        (mask 0xff): 0x2CAB34FD                         ?
-        0x401ac:        (mask 0xf0): 0x48C70000                         ?
+        0x401a8:        xxxxxxxx xxxxxxxx -------- --------             Fog color R (0x7fff = 1.0)
+                        -------- -------- xxxxxxxx xxxxxxxx             Fog color G
+        0x401ac:        xxxxxxxx xxxxxxxx -------- --------             Fog color B
         0x401b8:        (mask 0x20): 0x00400000                         ?
 
         0x401bc:                                                        Texture env mode
@@ -251,16 +259,17 @@
                                     0x8827fff0 = (less/equal)
                                     0xa92b0100 = (equal, 16)
 
-                        -------- -------- xxxxxxxx xxxx----             Stencil reference value?
-                        ----xxxx xxxxxxxx -------- --------             Stencil fill value?
-                        xxx----- -------- -------- --------             Stencil function?
+                        -------- -------- xxxxxxxx xxxx----             Stencil compare mask
+                        ----xxxx xxxxxxxx -------- --------             Stencil reference value
+                        xxx----- -------- -------- --------             Stencil function (0 = never, 1 = less, 2 = lequal, 3 = greater,
+                                                                                          4 = gequal, 5 = equal, 6 = notequal, 7 = always)
+                                                                        (the stored value is on the left: the opposite of OpenGL)
 
+        0x80020:        -------- ----xxx- -------- --------             Depth test function (as above)
 
-        0x80020:        -------- ----xxx- -------- --------             Depth test function (7 = always?)
-
-        0x80040:        (mask 0x0f) 0x00002CAB (same value as 0x401a8)
-        0x80044:        (mask 0x0f) 0x000034FD (same value as 0x401a8)
-        0x80048:        (mask 0x0f) 0x000048C7 (same value as 0x401ac)
+        0x80040:        (mask 0x0f)                                     Fog color R for blending
+        0x80044:        (mask 0x0f)                                     Fog color G for blending
+        0x80048:        (mask 0x0f)                                     Fog color B for blending
 
         0x80050:        (mask 0x7c) 0x04445500 = (As, 1-As)             Blend register
                                     0x04111100 = (1, 1)
@@ -271,15 +280,19 @@
                                     0x04002400 = (0, Cs)
                                     0x04e11100 = (Ad, 1-Ad)
                                     0x04889900 = (pseudo-fog)
+                                    0x0c405100 = (As, 1-As), used with fog
 
-                        -----x-- -------- -------- --------             Blend enable?
-                        -------- xxxx---- -------- --------             source factor?
-                        -------- ----xxxx -------- --------             source?
-                        -------- -------- xxxx---- --------             dest factor?
-                        -------- -------- ----xxxx --------             dest?
+                        ----x--- -------- -------- --------             Blend with the fog color instead of the framebuffer
+                        -------- xxxx---- -------- --------             Source factor (0 = 0, 1 = 1, 2 = Cs, 4 = As, 5 = 1-As, 6 = Cd,
+                                                                                       8 = Ad, 9 = 1-Ad)
+                        -------- ----xxxx -------- --------             Source factor for alpha
+                        -------- -------- xxxx---- --------             Dest factor
+                        -------- -------- ----xxxx --------             Dest factor for alpha
 
-
-        0x80054:        Set to 0x02400000 (0xe0) by mode_stencilmod()
+        0x80054:        xxxx---- -------- -------- --------             Stencil operation if the stencil test fails
+                        ----xxxx -------- -------- --------             Stencil operation if the depth test fails
+                        -------- xxxx---- -------- --------             Stencil operation if both pass
+                                                                        (0 = keep, 2 = zero, 4 = replace, 6 = increment, 8 = decrement, a = invert)
 
         0x800a4:        x------- -------- -------- --------             Logic op enable?
                         -----xxx x------- -------- --------             Logic op (0 = clear, 1 = and, 2 = and reverse, 3 = copy,
@@ -292,6 +305,10 @@
 
         0x8011c:        xxxxxxxx xxxx---- -------- --------             Stencil mask
 
+        0x80110:        xxxxxxxx xxxxxxxx -------- --------             Buffers to draw to (0x0080 = color 0, 0x0020 = color 1, 0x000e = overlay)
+                        -------- -------- ----x--- --------             Depth buffer
+                        -------- -------- ------x- --------             Stencil buffer
+
         0x80120:        -------- -------- xxxxxxxx xxxxxxxx             Depth mask register
 
         0xc0c00..fff:   Texture RAM readback
@@ -300,6 +317,40 @@
         0xc4c00..fff:   Texture RAM readback
         0xc8c00..fff:   Texture RAM readback
         0xccc00..fff:   Texture RAM readback
+
+
+
+    GFX display registers ("pumpkin"):
+
+        64 bits each, written with the commands 00600000 10500010 (select) and 00600000 10500018 (write).
+        init_raster() in the boot ROMs sets all of them, and the registers above, from tables: at 0x6438 and
+        0x65e8 in 645a03.u17, with the number of the register and its value.
+
+        0x0000:         xxx (low word)                                  Picture buffer to show (0x0010 in Racing Jam DX)
+        0x0008:         xxxxxxxx xxxxxxxx (low word)                    Width / 4 (512 pixels)
+                        -------- -------- xxxxxxxx xxxxxxxx             Total width / 4 (640)
+        0x0009:                                                         End and start of the horizontal sync / 4
+        0x000b:         xxxxxxxx xxxxxxxx (low word)                    Height (400 lines)
+                        -------- -------- xxxxxxxx xxxxxxxx             Total height (449)
+        0x000c:                                                         End and start of the vertical sync (419, 416)
+        0x0100..04ff:   Gamma table, 10 bits for each of the colors.  The games leave it linear.
+
+
+
+    GFX test scenes:
+
+        drawcheck() in Fighting Wu-Shu's GFX program draws 122 scenes with names, e.g. "TexFilter", and compares
+        CRC-32s of 256x200 pixels of the color, depth and stencil buffers with those of the real chip.  That
+        needs the chip's exact arithmetic, so the check is skipped.  Racing Jam DX has the same scenes, and draws
+        them, but the results are ignored.  A CRC can be solved for a few unknown pixels:
+
+        - A pixel in a color buffer has 8 bits of R, G, B and A each, with R on top.  Colors are rounded to the
+          nearest of 0-255.  (The alpha of the picture isn't emulated: the games don't use it.)
+        - The depth buffer has 24 bits.  In a word, the upper 16 of them are at the bottom, and the lower 8 on top.
+        - A point is the pixel that it is in.  Lines are sampled at the centers of the pixels, and their colors
+          change linearly on the screen, without perspective.
+        - A triangle fan is a command with only the first vertex, with 1 as the extra flags, and one with the others.
+          This isn't emulated: the games only draw strips and lines.
 
 
 
@@ -323,11 +374,11 @@
 #include "bus/ata/ataintf.h"
 #include "bus/ata/hdd.h"
 #include "cpu/powerpc/ppc.h"
+#include "cpu/tms57002/tms57002.h"
+#include "machine/adc1038.h"
 #include "machine/lpci.h"
 #include "machine/timekpr.h"
-#include "sound/dmadac.h"
 #include "sound/rf5c400.h"
-#include "video/poly.h"
 #include "video/rgbutil.h"
 
 #include "emupal.h"
@@ -335,6 +386,14 @@
 #include "speaker.h"
 
 #include "corefloat.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <iterator>
+#include <limits>
 
 #define LOG_DEBUG_STATES   (1U << 1)
 
@@ -353,8 +412,6 @@ namespace {
 
 #define ENABLE_BILINEAR             1
 
-#define DMA_SOUND_BUFFER_SIZE       16000
-
 
 class cobra_state;
 
@@ -362,22 +419,63 @@ class cobra_state;
 
 struct cobra_polydata
 {
-	uint32_t alpha_test;
-	uint32_t zmode;
+	// where it is drawn
+	uint8_t buffers;                    // the picture buffers, see BUFFER_*
+	int16_t left, top, right, bottom;   // the last two are the first ones outside
+	bool depth_write;
+	uint16_t stencil_write;             // which bits
+
+	// the tests: 0 = never, 1 = less, 2 = less or equal, 3 = greater, 4 = greater or equal,
+	// 5 = equal, 6 = not equal, 7 = always
+	uint8_t alpha_func;
+	uint8_t depth_func;
+	uint8_t stencil_func;
+	uint16_t alpha_ref;                 // 0x7fff = 1.0
+	uint16_t stencil_ref;
+	uint16_t stencil_mask;
+	std::array<uint8_t, 3> stencil_op;  // after failing the stencil test, the depth test, and none
+
+	uint8_t blend_src, blend_dst;
+	bool fog;                           // blend with the fog colour, not with the picture
+	std::array<uint16_t, 3> fog_color;  // 0x7fff = 1.0
+
 	uint32_t tex_format;
 	uint32_t tex_address;
+	uint8_t tex_wrap_u, tex_wrap_v;     // 0 = repeat, 1 = mirror, 2 = clamp
+	bool tex_linear;
 };
 
-class cobra_renderer : public poly_manager<float, cobra_polydata, 8>
+// The triangles are collected until the picture is finished, something else needs to get at it, or there are
+// some and the threads are idle.  Threads then draw them in the background, each of them one band of lines at
+// a time.
+
+class cobra_renderer
 {
 public:
-	cobra_renderer(cobra_state &cobra, screen_device &screen)
-		: poly_manager<float, cobra_polydata, 8>(screen.machine())
-		, m_cobra(cobra)
-		, m_screen(screen)
-		, m_framebuffer_size(0, 511, 0, 399)
+	struct vertex_t
 	{
-		m_texture_ram = std::make_unique<uint32_t[]>(0x100000);
+		float x, y;
+		std::array<float, 8> p;
+	};
+
+	struct extent_t
+	{
+		struct param_t
+		{
+			float start, dpdx;
+		};
+
+		int32_t startx, stopx;
+		std::array<param_t, 8> param;
+	};
+
+	cobra_renderer(cobra_state &cobra, screen_device &screen)
+		: m_cobra(cobra)
+		, m_screen(screen)
+		, m_queue(osd_work_queue_alloc(WORK_QUEUE_FLAG_MULTI))
+	{
+		m_saved_pictures = make_unique_clear<uint32_t[]>(4 * WIDTH * HEIGHT);
+		m_texture_ram = make_unique_clear<uint32_t[]>(0x100000);
 
 		m_framebuffer = std::make_unique<bitmap_rgb32>( 1024, 1024);
 		m_backbuffer = std::make_unique<bitmap_rgb32>( 1024, 1024);
@@ -402,11 +500,15 @@ public:
 		}
 	}
 
+	~cobra_renderer()
+	{
+		wait_for_threads();
+		osd_work_queue_free(m_queue);
+	}
+
 	screen_device &screen() const { return m_screen; }
-	void render_texture_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &extradata, int threadid);
-	void render_color_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &extradata, int threadid);
-	void draw_point(const rectangle &visarea, vertex_t &v, uint32_t color);
-	void draw_line(const rectangle &visarea, vertex_t &v1, vertex_t &v2);
+	template <bool Textured>
+	void render_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &state);
 
 	void gfx_init();
 	void gfx_exit();
@@ -417,8 +519,11 @@ public:
 	uint64_t gfx_read_reg();
 	void gfx_write_reg(uint64_t data);
 
+	void register_save(device_t &owner);
+	void pre_save();
+	void post_load();
+
 	void display(bitmap_rgb32 *bitmap, const rectangle &cliprect);
-	inline rgb_t texture_fetch(uint32_t *texture, int u, int v, int width, int format);
 
 private:
 	cobra_state &m_cobra;
@@ -429,17 +534,68 @@ private:
 	std::unique_ptr<bitmap_ind32> m_zbuffer;
 	std::unique_ptr<bitmap_ind32> m_stencil;
 
+	static constexpr int WIDTH = 512;
+	static constexpr int HEIGHT = 400;
+	static constexpr int BAND_HEIGHT = 16;
+	static constexpr int MAX_VERTICES = 256;            // a command has 8 bits for their number
+	static constexpr size_t EARLY_TRIANGLES = 128;      // see draw_early
+
+	struct triangle_t
+	{
+		std::array<uint32_t, 3> vertex;     // from top to bottom
+		uint32_t state;
+		int32_t top, bottom;                // the lines that it is on
+		bool textured;
+	};
+
+	struct batch_t
+	{
+		std::vector<vertex_t> vertices;
+		std::vector<triangle_t> triangles;
+		std::vector<cobra_polydata> states;
+	};
+
+	static int32_t round_coordinate(float value);
+	void add_triangles(const vertex_t *vert, int count, const cobra_polydata &state, bool textured);
+	void add_line(const vertex_t &start, const vertex_t &end, const cobra_polydata &state, bool textured);
+	void draw();
+	void draw_early();
+	void wait();
+	void wait_for_threads()
+	{
+		// this can return when only some of the threads have finished
+		while (!osd_work_queue_wait(m_queue, osd_ticks_per_second()))
+		{
+		}
+	}
+	static void *draw_bands(void *param, int threadid);
+	void draw_band(const batch_t &batch, int32_t top, int32_t bottom);
+	void draw_triangle(const batch_t &batch, const triangle_t &triangle, int32_t top, int32_t bottom);
+
 	std::unique_ptr<uint32_t[]> m_texture_ram;
+	std::unique_ptr<uint32_t[]> m_saved_pictures;       // for save states, as threads can be drawing when one is loaded
 
 	std::unique_ptr<uint32_t[]> m_gfx_gram;
 	std::unique_ptr<uint32_t[]> m_gfx_regmask;
 
-	uint32_t m_gfx_register_select;
+	uint32_t m_gfx_register_select = 0;
 	std::unique_ptr<uint64_t[]> m_gfx_register;
+	uint64_t m_gfx_display = 0;     // the last value written to the buffer flip register
 
-	uint32_t m_texram_ptr;
+	uint32_t m_texram_ptr = 0;
 
-	rectangle m_framebuffer_size;
+	osd_work_queue *m_queue;
+	std::array<batch_t, 2> m_batches;       // one is collected while the other is drawn
+	unsigned m_collecting = 0;
+	const batch_t *m_drawing = nullptr;
+	std::atomic<int32_t> m_next_line = 0;   // where the next band to draw starts
+
+	enum
+	{
+		BUFFER_BACK     = 1,
+		BUFFER_FRONT    = 2,
+		BUFFER_OVERLAY  = 4
+	};
 
 	enum
 	{
@@ -476,7 +632,7 @@ public:
 
 	cobra_fifo(running_machine &machine, int capacity, const char *name, bool verbose, event_delegate event_callback)
 	{
-		m_data = std::make_unique<uint64_t[]>(capacity);
+		m_data = make_unique_clear<uint64_t[]>(capacity);
 
 		m_name = name;
 		m_size = capacity;
@@ -494,10 +650,21 @@ public:
 	bool pop(const device_t *cpu, float *result);
 	int current_num();
 	int space_left();
-	bool is_empty();
-	bool is_half_full();
-	bool is_full();
+	// "more" is what the other side has written, but can't be seen here yet
+	bool is_empty(int more = 0) const { return (m_num + more) == 0; }
+	bool is_half_full(int more = 0) const { return (m_num + more) > (m_size / 2); }
+	bool is_full(int more = 0) const { return (m_num + more) >= m_size; }
 	void flush();
+	void clear() { m_num = m_rpos = m_wpos = 0; }       // empties it without an event
+	uint64_t peek() const { return m_num ? m_data[m_rpos] : 0; }   // the next value, left in place
+
+	void register_save(device_t &owner, int index)
+	{
+		owner.save_pointer(NAME(m_data), m_size, index);
+		owner.save_item(NAME(m_wpos), index);
+		owner.save_item(NAME(m_rpos), index);
+		owner.save_item(NAME(m_num), index);
+	}
 
 private:
 	int m_size;
@@ -527,12 +694,15 @@ public:
 		m_palette(*this, "palette"),
 		m_legacy_pci(*this, "pcibus"),
 		m_jvs_host(*this, "jvs_host"),
-		m_dmadac(*this, "dac%u", 1U),
-		m_generic_paletteram_32(*this, "paletteram"),
+		m_dasp(*this, "dasp"),
 		m_main_ram(*this, "main_ram"),
 		m_sub_ram(*this, "sub_ram"),
+		m_main_ram1(*this, "main_ram_1"),
 		m_gfx_ram0(*this, "gfx_main_ram_0"),
-		m_gfx_ram1(*this, "gfx_main_ram_1")
+		m_gfx_ram1(*this, "gfx_main_ram_1"),
+		m_adc(*this, "adc1038"),
+		m_mailbox_timeout(nullptr),
+		m_mailbox_posted(false)
 	{
 	}
 
@@ -546,33 +716,36 @@ public:
 	required_device<palette_device> m_palette;
 	required_device<pci_bus_legacy_device> m_legacy_pci;
 	required_device<konppc_jvs_host_device> m_jvs_host;
-	required_device_array<dmadac_sound_device, 2> m_dmadac;
-	required_shared_ptr<uint32_t> m_generic_paletteram_32;
+	required_device<tms57002_device> m_dasp;
 	required_shared_ptr<uint64_t> m_main_ram;
 	required_shared_ptr<uint32_t> m_sub_ram;
+	required_shared_ptr<uint64_t> m_main_ram1;
 	required_shared_ptr<uint64_t> m_gfx_ram0;
 	required_shared_ptr<uint64_t> m_gfx_ram1;
+	required_device<adc1038_device> m_adc;
 
 	uint64_t main_comram_r(offs_t offset, uint64_t mem_mask = ~0);
 	void main_comram_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
 	uint64_t main_fifo_r(offs_t offset, uint64_t mem_mask = ~0);
 	void main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
 	void main_cpu_dc_store(offs_t offset, uint32_t data);
+	TIMER_CALLBACK_MEMBER(mailbox_release);
 
 	uint32_t sub_comram_r(offs_t offset);
 	void sub_comram_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint8_t sub_unk7e_r(offs_t offset);
 	void sub_debug_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
-	uint32_t sub_unk1_r(offs_t offset, uint32_t mem_mask = ~0);
-	void sub_unk1_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+	uint32_t sub_dasp_r(offs_t offset, uint32_t mem_mask = ~0);
+	void sub_dasp_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t sub_config_r(offs_t offset, uint32_t mem_mask = ~0);
 	void sub_config_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t sub_mainbd_r(offs_t offset, uint32_t mem_mask = ~0);
 	void sub_mainbd_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t sub_psac2_r();
-	void sub_psac2_w(uint32_t data);
-	void sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+	uint16_t sub_lan_r(offs_t offset);
 	void sub_sound_dma_w(offs_t offset, uint32_t data);
+	uint8_t dasp_pcm_r();
+	void sub_volume_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 
 	void gfx_fifo0_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
 	void gfx_fifo1_w(offs_t offset, uint64_t data, uint64_t mem_mask = ~0);
@@ -595,6 +768,11 @@ public:
 	std::unique_ptr<cobra_fifo> m_m2sfifo;
 	std::unique_ptr<cobra_fifo> m_s2mfifo;
 
+	// The main CPU runs ahead of the sub CPU, which must not get a message before it was sent: its answer would
+	// be there before the main CPU is ready for it.  Fighting Wu-Shu's sound memory check waited forever.
+	int m_m2s_on_the_way = 0;
+	TIMER_CALLBACK_MEMBER(m2sfifo_push);
+
 	void gfxfifo_in_event_callback(cobra_fifo::EventType event);
 	void gfxfifo_out_event_callback(cobra_fifo::EventType event);
 	void m2sfifo_event_callback(cobra_fifo::EventType event);
@@ -603,18 +781,30 @@ public:
 	enum
 	{
 		MAIN_INT_M2S = 0x01,
-		MAIN_INT_S2M = 0x02
+		MAIN_INT_S2M = 0x02,
+		MAIN_INT_GFX = 0x04,
+		MAIN_INT_FRAME = 0x08
 	};
 
 	uint8_t m_m2s_int_enable = 0;
+	uint8_t m_frame_int_enable = 0;
 	uint8_t m_s2m_int_enable = 0;
-	uint8_t m_vblank_enable = 0;
+	uint8_t m_gfx_int_enable = 0;
 
 	uint8_t m_m2s_int_mode = 0;
 	uint8_t m_s2m_int_mode = 0;
 
 	uint8_t m_main_int_active = 0;
+	bool m_main_irq = false;
+	void update_main_irq();
 
+	// The BIOS handshakes between the main and GFX CPUs through one word near the top of GFX RAM bank 1
+	static constexpr offs_t MAILBOX_MAIN_ADDR = 0xc7ff7ffc;     // as the main CPU sees it
+	static constexpr offs_t MAILBOX_GFX_ADDR = 0x07ff7ffc;      // as the GFX CPU sees it
+	static constexpr int MAILBOX_TRIGGER = 7120;
+
+	emu_timer *m_mailbox_timeout;
+	bool m_mailbox_posted;                                      // main CPU is held until the GFX CPU reads the mailbox
 
 	std::unique_ptr<uint32_t[]> m_comram[2];
 	int m_comram_page = 0;
@@ -626,11 +816,9 @@ public:
 	int m_gfx_debug_state = 0;
 	int m_gfx_debug_state_wc = 0;
 
-	uint32_t m_sub_psac_reg = 0;
-	int m_sub_psac_count = 0;
 	uint32_t m_sub_interrupt = 0;
 
-	uint8_t m_gfx_unk_flag = 0;
+	uint8_t m_gfx_request = 0;
 	uint32_t m_gfx_re_command_word1 = 0;
 	uint32_t m_gfx_re_command_word2 = 0;
 	int m_gfx_re_word_count = 0;
@@ -641,20 +829,29 @@ public:
 	int m_gfx_fifo_cache_addr = 0;
 	int m_gfx_fifo_loopback = 0;
 	int m_gfx_unknown_v1 = 0;
-	int m_gfx_status_byte = 0;
+	bool m_gfx_swap_pending = false;
 
 	bool m_has_psac = false;
 
-	std::unique_ptr<int16_t[]> m_sound_dma_buffer_l;
-	std::unique_ptr<int16_t[]> m_sound_dma_buffer_r;
-	uint32_t m_sound_dma_ptr = 0;
+	// Stereo samples on their way from the sub CPU's DMA channel 0 to the DSP.  The real FIFO must be
+	// smaller: the DSP's self-test relies on a transfer of 15 samples getting stuck in it after an error.
+	static constexpr unsigned PCM_FIFO_SIZE = 16;
+	uint32_t m_pcm_fifo[PCM_FIFO_SIZE]{};
+	uint8_t m_pcm_fifo_pos = 0;
+	uint8_t m_pcm_fifo_count = 0;
 
-	void init_racjamdx();
+	// electronic volume controls for outputs 0-1 and 2-3 of the DSP
+	uint8_t m_volume[2]{};
+	uint8_t m_volume_control[2]{};
+	uint8_t m_pcm_fifo_byte = 0;    // which byte of the first sample the DSP reads next
+
 	void init_bujutsu();
 	void init_cobra();
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
 	virtual void video_start() override ATTR_COLD;
+	virtual void device_pre_save() override { m_renderer->pre_save(); }
+	virtual void device_post_load() override { m_renderer->post_load(); }
 	uint32_t screen_update_cobra(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 	INTERRUPT_GEN_MEMBER(cobra_vblank);
 	void cobra_video_exit();
@@ -666,266 +863,554 @@ public:
 	void cobra_sub_map(address_map &map) ATTR_COLD;
 
 	void rf5c400_map(address_map &map) ATTR_COLD;
+	void dasp_map(address_map &map) ATTR_COLD;
 
 	uint32_t mpc106_pci_r(int function, int reg, uint32_t mem_mask);
 	void mpc106_pci_w(int function, int reg, uint32_t data, uint32_t mem_mask);
 
-	uint32_t m_mpc106_regs[256/4];
+	uint32_t m_mpc106_regs[256/4]{};
 };
 
-void cobra_renderer::render_color_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &extradata, int threadid)
+class racjamdx_state : public cobra_state
 {
-	uint32_t *const fb = &m_backbuffer->pix(scanline);
-	float *const zb = (float*)&m_zbuffer->pix(scanline);
-
-	float z = extent.param[POLY_Z].start;
-	float dz = extent.param[POLY_Z].dpdx;
-
-	float gr = extent.param[POLY_R].start;
-	float dgr = extent.param[POLY_R].dpdx;
-	float gg = extent.param[POLY_G].start;
-	float dgg = extent.param[POLY_G].dpdx;
-	float gb = extent.param[POLY_B].start;
-	float dgb = extent.param[POLY_B].dpdx;
-	[[maybe_unused]] float ga = extent.param[POLY_A].start;
-	[[maybe_unused]] float dga = extent.param[POLY_A].dpdx;
-
-	uint32_t zmode = extradata.zmode;
-
-	for (int x = extent.startx; x < extent.stopx; x++)
+public:
+	racjamdx_state(const machine_config &mconfig, device_type type, const char *tag)
+		: cobra_state(mconfig, type, tag),
+		m_analog(*this, "ANALOG%u", 0U),
+		m_lan_in(*this, "LAN"),
+		m_lever(*this, "LEVER"),
+		m_sub_in(*this, "SUB_IN"),
+		m_m48t58(*this, "m48t58")
 	{
-		if (z <= zb[x] || zmode == 7)
+	}
+
+	void racjamdx(machine_config &config) ATTR_COLD;
+	void init_racjamdx() ATTR_COLD;
+
+	ioport_value gear_lever_r();
+	DECLARE_INPUT_CHANGED_MEMBER(shift_button);
+	DECLARE_INPUT_CHANGED_MEMBER(test_button);
+
+protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
+private:
+	required_ioport_array<5> m_analog;
+	required_ioport m_lan_in;
+	required_ioport m_lever;
+	required_ioport m_sub_in;
+	required_device<timekeeper_device> m_m48t58;
+
+	// where the shift buttons have put the gear lever: -1 = reverse, 0 = neutral, 1-5
+	int m_gear = 0;
+
+	// the steering wheel motor on the LAN board
+	uint8_t m_wheel_motor = 0;
+	bool m_wheel_test_done = false;
+
+	int adc_input(int input);
+	uint32_t sub_config_r(offs_t offset, uint32_t mem_mask = ~0);
+	uint32_t sub_psac2_r();
+	void sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+
+	void racjamdx_sub_map(address_map &map) ATTR_COLD;
+};
+
+// how a value compares with a reference, for the alpha, depth and stencil tests
+template <typename T>
+inline bool compare(uint8_t func, T value, T reference)
+{
+	switch (func)
+	{
+		case 0: return false;
+		case 1: return value < reference;
+		case 2: return value <= reference;
+		case 3: return value > reference;
+		case 4: return value >= reference;
+		case 5: return value == reference;
+		case 6: return value != reference;
+		default: return true;
+	}
+}
+
+// what happens to a value in the stencil buffer
+inline uint32_t stencil_operation(uint8_t op, uint32_t value, uint32_t reference)
+{
+	switch (op)
+	{
+		case 0x2: return 0;
+		case 0x4: return reference;
+		case 0x6: return std::min<uint32_t>(value + 1, 0xfff);
+		case 0x8: return value ? (value - 1) : 0;
+		case 0xa: return ~value & 0xfff;
+		default:  return value;     // 0: keep it
+	}
+}
+
+// a blend factor, 256 = 1.0
+inline uint32_t blend_factor(uint8_t code, uint32_t source, uint32_t source_alpha, uint32_t dest)
+{
+	switch (code)
+	{
+		case 0x0: return 0;
+		case 0x1: return 256;
+		case 0x2: return source + (source >> 7);
+		case 0x3: return 256 - (source + (source >> 7));
+		case 0x4: return source_alpha;
+		case 0x5: return 256 - source_alpha;
+		case 0x6: return dest + (dest >> 7);
+		case 0x7: return 256 - (dest + (dest >> 7));
+		case 0x9: return 0;
+		default:  return 256;       // 8: the alpha of the picture, which isn't kept
+	}
+}
+
+//-------------------------------------------------
+//  round_coordinate - find the first pixel whose
+//  centre isn't before a coordinate
+//-------------------------------------------------
+
+inline int32_t cobra_renderer::round_coordinate(float value)
+{
+	// saturate, vertices can be anywhere
+	if (value >= 2147483648.0f)
+		return std::numeric_limits<int32_t>::max();
+	float const ipart = std::floor(value);
+	if (ipart < -2147483648.0f)
+		return std::numeric_limits<int32_t>::min();
+
+	return int32_t(ipart) + (((value - ipart) > 0.5f) ? 1 : 0);
+}
+
+
+//-------------------------------------------------
+//  add_triangles - collect the triangles of a strip
+//-------------------------------------------------
+
+void cobra_renderer::add_triangles(const vertex_t *vert, int count, const cobra_polydata &state, bool textured)
+{
+	batch_t &batch = m_batches[m_collecting];
+	uint32_t const first = batch.vertices.size();
+	size_t const old_count = batch.triangles.size();
+
+	for (int i = 2; i < count; i++)
+	{
+		int v1 = i - 2, v2 = i - 1, v3 = i;
+		if (vert[v2].y < vert[v1].y)
+			std::swap(v1, v2);
+		if (vert[v3].y < vert[v2].y)
 		{
-			uint32_t r = (int)(gr);
-			uint32_t g = (int)(gg);
-			uint32_t b = (int)(gb);
-
-			if (r > 255) r = 255;
-			if (g > 255) g = 255;
-			if (b > 255) b = 255;
-
-			r <<= 16;
-			g <<= 8;
-
-			fb[x] = 0xff000000 | r | g | b;
-			zb[x] = z;
+			std::swap(v2, v3);
+			if (vert[v2].y < vert[v1].y)
+				std::swap(v1, v2);
 		}
 
-		z += dz;
-		gr += dgr;
-		gg += dgg;
-		gb += dgb;
-		ga += dga;
+		int32_t const top = std::max<int32_t>(round_coordinate(vert[v1].y), state.top);
+		int32_t const bottom = std::min<int32_t>(round_coordinate(vert[v3].y), state.bottom);
+		if (top < bottom)
+			batch.triangles.push_back(triangle_t{ { first + v1, first + v2, first + v3 }, uint32_t(batch.states.size()), top, bottom, textured });
+	}
+
+	if (batch.triangles.size() != old_count)
+	{
+		batch.vertices.insert(batch.vertices.end(), vert, vert + count);
+		batch.states.push_back(state);
 	}
 }
 
-rgb_t cobra_renderer::texture_fetch(uint32_t *texture, int u, int v, int width, int format)
+
+//-------------------------------------------------
+//  add_line - collect a line that is a pixel wide,
+//  or a point if both ends are the same
+//-------------------------------------------------
+
+void cobra_renderer::add_line(const vertex_t &start, const vertex_t &end, const cobra_polydata &state, bool textured)
 {
-	uint32_t texel = texture[((v * width) + u) / 2];
+	float const dx = std::abs(end.x - start.x);
+	float const dy = std::abs(end.y - start.y);
+	bool const point = (dx == 0.0f) && (dy == 0.0f);
 
-	if (u & 1)
+	std::array<vertex_t, 4> vert{ start, start, end, end };
+	if (point || (dx > dy))
 	{
-		texel &= 0xffff;
+		vert[0].y -= 0.5f;
+		vert[1].y += 0.5f;
+		vert[2].y -= 0.5f;
+		vert[3].y += 0.5f;
 	}
 	else
 	{
-		texel >>= 16;
+		vert[0].x -= 0.5f;
+		vert[1].x += 0.5f;
+		vert[2].x -= 0.5f;
+		vert[3].x += 0.5f;
 	}
-
-	rgb_t color;
-
-	if (format == 6)
+	if (point)
 	{
-		int r = (texel & 0xf000) >> 8;
-		int g = (texel & 0x0f00) >> 4;
-		int b = (texel & 0x00f0) >> 0;
-		int a = (texel & 0x000f) | ((texel & 0x000f) << 4);
-		color = rgb_t(a, r, g, b);
-	}
-	else
-	{
-		int r = (texel & 0xf800) >> 8;
-		int g = (texel & 0x07c0) >> 3;
-		int b = (texel & 0x003e) << 2;
-		int a = (texel & 0x0001) ? 0xff : 0;
-		color = rgb_t(a, r, g, b);
+		vert[0].x -= 0.5f;
+		vert[1].x -= 0.5f;
+		vert[2].x += 0.5f;
+		vert[3].x += 0.5f;
 	}
 
-	return color;
+	add_triangles(vert.data(), 4, state, textured);
 }
 
-void cobra_renderer::render_texture_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &extradata, int threadid)
-{
-	float u = extent.param[POLY_U].start;
-	float v = extent.param[POLY_V].start;
-	float du = extent.param[POLY_U].dpdx;
-	float dv = extent.param[POLY_V].dpdx;
 
-	float w = extent.param[POLY_W].start;
-	float dw = extent.param[POLY_W].dpdx;
+//-------------------------------------------------
+//  draw - let threads draw what has been collected
+//-------------------------------------------------
+
+void cobra_renderer::draw()
+{
+	// one after the other
+	wait_for_threads();
+
+	m_drawing = &m_batches[m_collecting];
+	m_next_line = 0;
+	osd_work_item_queue_multiple(m_queue, &cobra_renderer::draw_bands, 8, this, 0, WORK_ITEM_FLAG_AUTO_RELEASE);
+
+	m_collecting ^= 1;
+	batch_t &batch = m_batches[m_collecting];
+	batch.vertices.clear();
+	batch.triangles.clear();
+	batch.states.clear();
+}
+
+
+//-------------------------------------------------
+//  draw_early - if the threads have nothing to do,
+//  let them draw a part of the unfinished picture
+//-------------------------------------------------
+
+inline void cobra_renderer::draw_early()
+{
+	if ((m_batches[m_collecting].triangles.size() >= EARLY_TRIANGLES) && (osd_work_queue_items(m_queue) == 0))
+		draw();
+}
+
+
+//-------------------------------------------------
+//  wait - draw everything there is
+//-------------------------------------------------
+
+void cobra_renderer::wait()
+{
+	if (!m_batches[m_collecting].triangles.empty())
+		draw();
+	wait_for_threads();
+}
+
+
+//-------------------------------------------------
+//  draw_bands - what the threads do
+//-------------------------------------------------
+
+void *cobra_renderer::draw_bands(void *param, int threadid)
+{
+	cobra_renderer &renderer = *reinterpret_cast<cobra_renderer *>(param);
+	while (true)
+	{
+		int32_t const top = renderer.m_next_line.fetch_add(BAND_HEIGHT, std::memory_order_relaxed);
+		if (top >= HEIGHT)
+			return nullptr;
+		renderer.draw_band(*renderer.m_drawing, top, std::min(top + BAND_HEIGHT, HEIGHT));
+	}
+}
+
+
+//-------------------------------------------------
+//  draw_band - draw all triangles in some lines
+//-------------------------------------------------
+
+void cobra_renderer::draw_band(const batch_t &batch, int32_t top, int32_t bottom)
+{
+	for (const triangle_t &triangle : batch.triangles)
+	{
+		if ((triangle.top < bottom) && (triangle.bottom > top))
+			draw_triangle(batch, triangle, std::max(triangle.top, top), std::min(triangle.bottom, bottom));
+	}
+}
+
+
+//-------------------------------------------------
+//  draw_triangle - draw some lines of a triangle
+//-------------------------------------------------
+
+void cobra_renderer::draw_triangle(const batch_t &batch, const triangle_t &triangle, int32_t top, int32_t bottom)
+{
+	const vertex_t &v1 = batch.vertices[triangle.vertex[0]];
+	const vertex_t &v2 = batch.vertices[triangle.vertex[1]];
+	const vertex_t &v3 = batch.vertices[triangle.vertex[2]];
+	const cobra_polydata &state = batch.states[triangle.state];
+	int const params = triangle.textured ? 8 : 5;
+
+	// slopes of the sides
+	float const dxdy_v1v2 = (v2.y == v1.y) ? 0.0f : (v2.x - v1.x) / (v2.y - v1.y);
+	float const dxdy_v1v3 = (v3.y == v1.y) ? 0.0f : (v3.x - v1.x) / (v3.y - v1.y);
+	float const dxdy_v2v3 = (v3.y == v2.y) ? 0.0f : (v3.x - v2.x) / (v3.y - v2.y);
+
+	// How the parameters change across the triangle.  This only uses differences between the
+	// vertices: a triangle with the same depth everywhere must keep exactly that depth, as the
+	// games draw things over others at an equal distance (the sun in front of the sky).
+	std::array<float, 8> dpdx, dpdy;
+	float const x12 = v2.x - v1.x;
+	float const y12 = v2.y - v1.y;
+	float const x13 = v3.x - v1.x;
+	float const y13 = v3.y - v1.y;
+	float const det = (x12 * y13) - (x13 * y12);
+	float const idet = (std::abs(det) < 0.00001f) ? 0.0f : (1.0f / det);
+	for (int i = 0; i < params; i++)
+	{
+		float const p12 = v2.p[i] - v1.p[i];
+		float const p13 = v3.p[i] - v1.p[i];
+		dpdx[i] = ((p12 * y13) - (p13 * y12)) * idet;
+		dpdy[i] = ((p13 * x12) - (p12 * x13)) * idet;
+	}
+
+	extent_t extent;
+	for (int i = 0; i < params; i++)
+		extent.param[i].dpdx = dpdx[i];
+
+	for (int32_t y = top; y < bottom; y++)
+	{
+		float const fully = float(y) + 0.5f;
+		float const side1 = v1.x + (fully - v1.y) * dxdy_v1v3;
+		float side2;
+		if (fully < v2.y)
+			side2 = v1.x + (fully - v1.y) * dxdy_v1v2;
+		else
+			side2 = v2.x + (fully - v2.y) * dxdy_v2v3;
+
+		extent.startx = round_coordinate(side1);
+		extent.stopx = round_coordinate(side2);
+		if (extent.startx > extent.stopx)
+			std::swap(extent.startx, extent.stopx);
+		extent.startx = std::max<int32_t>(extent.startx, state.left);
+		extent.stopx = std::min<int32_t>(extent.stopx, state.right);
+		if (extent.startx >= extent.stopx)
+			continue;
+
+		float const offsetx = float(extent.startx) + 0.5f - v1.x;
+		float const offsety = fully - v1.y;
+		for (int i = 0; i < params; i++)
+			extent.param[i].start = v1.p[i] + (offsetx * dpdx[i]) + (offsety * dpdy[i]);
+
+		if (triangle.textured)
+			render_scan<true>(y, extent, state);
+		else
+			render_scan<false>(y, extent, state);
+	}
+}
+
+
+//-------------------------------------------------
+//  render_scan - draw a line of pixels
+//-------------------------------------------------
+
+template <bool Textured>
+void cobra_renderer::render_scan(int32_t scanline, const extent_t &extent, const cobra_polydata &state)
+{
+	// everything that is constant over the line is worked out first, as
+	// this takes most of the time spent on graphics
+	uint32_t *const back = &m_backbuffer->pix(scanline);
+	uint32_t *const front = &m_framebuffer->pix(scanline);
+	uint32_t *const overlay = &m_overlay->pix(scanline);
+	uint32_t *const fb = (state.buffers & BUFFER_BACK) ? back : (state.buffers & BUFFER_FRONT) ? front : overlay;
+	bool const one_buffer = (state.buffers == BUFFER_BACK) || (state.buffers == BUFFER_FRONT) || (state.buffers == BUFFER_OVERLAY);
+	float *const zb = reinterpret_cast<float *>(&m_zbuffer->pix(scanline));
+	uint32_t *const sb = &m_stencil->pix(scanline);
 
 	float z = extent.param[POLY_Z].start;
-	float dz = extent.param[POLY_Z].dpdx;
+	float const dz = extent.param[POLY_Z].dpdx;
+	float cr = extent.param[POLY_R].start;
+	float const dcr = extent.param[POLY_R].dpdx;
+	float cg = extent.param[POLY_G].start;
+	float const dcg = extent.param[POLY_G].dpdx;
+	float cb = extent.param[POLY_B].start;
+	float const dcb = extent.param[POLY_B].dpdx;
+	float ca = extent.param[POLY_A].start;
+	float const dca = extent.param[POLY_A].dpdx;
 
-	float gr = extent.param[POLY_R].start;
-	float dgr = extent.param[POLY_R].dpdx;
-	float gg = extent.param[POLY_G].start;
-	float dgg = extent.param[POLY_G].dpdx;
-	float gb = extent.param[POLY_B].start;
-	float dgb = extent.param[POLY_B].dpdx;
-	[[maybe_unused]] float ga = extent.param[POLY_A].start;
-	[[maybe_unused]] float dga = extent.param[POLY_A].dpdx;
-
-	uint32_t *const fb = &m_backbuffer->pix(scanline);
-	float *const zb = (float*)&m_zbuffer->pix(scanline);
-
-	uint32_t texture_width  = 1 << ((extradata.tex_format >> 28) & 0xf);
-	uint32_t texture_height = 1 << ((extradata.tex_format >> 24) & 0xf);
-	uint32_t tex_address = extradata.tex_address;
-
-	uint32_t alpha_test = extradata.alpha_test;
-	uint32_t zmode = extradata.zmode;
-	uint32_t tex_format = (extradata.tex_format >> 2) & 0x7;
-
-	for (int x = extent.startx; x < extent.stopx; x++)
+	float u = 0.0f, v = 0.0f, w = 1.0f, du = 0.0f, dv = 0.0f, dw = 0.0f;
+	if (Textured)
 	{
-		int iu, iv;
+		u = extent.param[POLY_U].start;
+		v = extent.param[POLY_V].start;
+		w = extent.param[POLY_W].start;
+		du = extent.param[POLY_U].dpdx;
+		dv = extent.param[POLY_V].dpdx;
+		dw = extent.param[POLY_W].dpdx;
+	}
 
-		if (z <= zb[x] || zmode == 7)
+	bool const stencil_test = state.stencil_func != 7;
+	bool const stencil_write = state.stencil_write && (state.stencil_op[0] || state.stencil_op[1] || state.stencil_op[2]);
+	uint32_t const stencil_ref = state.stencil_ref & state.stencil_mask;
+	// a pixel that fails the tests can be skipped early if it doesn't leave anything behind
+	bool const early = !stencil_write || (!state.stencil_op[0] && !state.stencil_op[1]);
+	auto const stencil_update = [&state, sb] (int x, int result)
+	{
+		uint32_t const value = stencil_operation(state.stencil_op[result], sb[x], state.stencil_ref);
+		sb[x] = (sb[x] & ~uint32_t(state.stencil_write)) | (value & state.stencil_write);
+	};
+
+	bool const alpha_test = state.alpha_func != 7;
+	uint32_t const alpha_ref = state.alpha_ref * 255;
+	bool const blend = !state.fog && ((state.blend_src != 1) || (state.blend_dst != 0));
+	bool const alpha_blend = (state.blend_src == 4) && (state.blend_dst == 5);
+	uint32_t const fog_r = state.fog_color[0] >> 7;
+	uint32_t const fog_g = state.fog_color[1] >> 7;
+	uint32_t const fog_b = state.fog_color[2] >> 7;
+
+	float const width = float(1 << (state.tex_format >> 28));
+	float const height = float(1 << ((state.tex_format >> 24) & 0xf));
+	uint32_t const row_shift = state.tex_format >> 28;
+	const uint32_t *const texram = m_texture_ram.get();
+	uint32_t const tex_base = state.tex_address << 1;
+	bool const is_4444 = ((state.tex_format >> 2) & 0x7) == 6;
+	auto const fetch = [texram, is_4444] (uint32_t row, uint32_t column) -> uint32_t
+	{
+		// row is in texels: two of them in each word, the left one on top
+		uint32_t const word = texram[(row + column) >> 1 & 0xfffff];
+		uint32_t const texel = (column & 1) ? (word & 0xffff) : (word >> 16);
+		if (is_4444)
+			return ((texel & 0x000f) * 0x11000000) | (((texel & 0xf000) >> 12) * 0x110000) | (((texel & 0x0f00) >> 8) * 0x1100) | (((texel & 0x00f0) >> 4) * 0x11);
+
+		uint32_t const rgb = ((texel & 0xf800) << 8) | ((texel & 0x07c0) << 5) | ((texel & 0x003e) << 2);
+		return ((texel & 0x0001) * 0xff000000) | rgb | ((rgb >> 5) & 0x070707);
+	};
+	auto const wrap = [] (int coordinate, int size, uint8_t mode) -> uint32_t
+	{
+		switch (mode)
 		{
-			float oow;
+			case 1:
+				coordinate &= (2 * size) - 1;
+				return (coordinate < size) ? coordinate : ((2 * size) - 1 - coordinate);
+			case 2:
+				return std::clamp(coordinate, 0, size - 1);
+			default:
+				return coordinate & (size - 1);
+		}
+	};
+	auto const color = [] (float value) -> uint32_t { return uint32_t(std::clamp(value, 0.0f, 256.0f)); };
+	int last_u = 0, last_v = 0;
+	bool have_texels = false;
+	uint32_t texel00 = 0, texel01 = 0, texel10 = 0, texel11 = 0;
 
-			if (w == 0)
-				oow = 1.0f;
-			else
-				oow = 1.0f / w;
+	for (int x = extent.startx; x < extent.stopx; x++, z += dz, cr += dcr, cg += dcg, cb += dcb, ca += dca, u += du, v += dv, w += dw)
+	{
+		bool const stencil_pass = !stencil_test || compare<uint32_t>(state.stencil_func, sb[x] & state.stencil_mask, stencil_ref);
+		bool const depth_pass = compare<float>(state.depth_func, z, zb[x]);
+		if (early && !(stencil_pass && depth_pass))
+			continue;
 
-#if !ENABLE_BILINEAR
-
-			iu = (int)((u * oow) * texture_width) & 0x7ff;
-			iv = (int)((v * oow) * texture_height) & 0x7ff;
-
-			rgb_t texel = texture_fetch(&m_texture_ram[tex_address], iu, iv, texture_width, tex_format);
-
-#else
-
-			float tex_u = (u * oow) * texture_width;
-			float tex_v = (v * oow) * texture_height;
-			iu = (int)(tex_u) & 0x7ff;
-			iv = (int)(tex_v) & 0x7ff;
-
-			float lerp_u = tex_u - (float)(iu);
-			float lerp_v = tex_v - (float)(iv);
-
-			rgb_t texel00 = texture_fetch(&m_texture_ram[tex_address], iu, iv, texture_width, tex_format);
-			rgb_t texel01 = texture_fetch(&m_texture_ram[tex_address], iu+1, iv, texture_width, tex_format);
-			rgb_t texel10 = texture_fetch(&m_texture_ram[tex_address], iu, iv+1, texture_width, tex_format);
-			rgb_t texel11 = texture_fetch(&m_texture_ram[tex_address], iu+1, iv+1, texture_width, tex_format);
-
-			rgb_t texel = rgbaint_t::bilinear_filter(texel00, texel01, texel10, texel11, (int)(lerp_u * 255), (int)(lerp_v * 255));
-
-#endif
-
-			int a = texel.a();
-
-			if (a != 0 || !alpha_test)
+		uint32_t r = color(cr), g = color(cg), b = color(cb), a = color(ca);
+		if (Textured)
+		{
+			float const oow = (w == 0.0f) ? 1.0f : (1.0f / w);
+			uint32_t texel;
+			if (state.tex_linear)
 			{
-				uint32_t gour = (int)(gr);
-				uint32_t goug = (int)(gg);
-				uint32_t goub = (int)(gb);
+				// the centre of a texel is where it isn't mixed with others
+				float const tex_u = (u * oow * width) - 0.5f;
+				float const tex_v = (v * oow * height) - 0.5f;
+				float const floor_u = std::floor(tex_u);
+				float const floor_v = std::floor(tex_v);
+				int const iu = int(floor_u);
+				int const iv = int(floor_v);
 
-				int r = (texel.r() * gour) >> 8;
-				int g = (texel.g() * goug) >> 8;
-				int b = (texel.b() * goub) >> 8;
-
-				if (a != 0xff)
+				// neighbouring pixels often use the same four texels
+				if (!have_texels || (iu != last_u) || (iv != last_v))
 				{
-					int fb_r = (fb[x] >> 16) & 0xff;
-					int fb_g = (fb[x] >> 8) & 0xff;
-					int fb_b = fb[x] & 0xff;
-
-					r = ((r * a) >> 8) + ((fb_r * (0xff-a)) >> 8);
-					g = ((g * a) >> 8) + ((fb_g * (0xff-a)) >> 8);
-					b = ((b * a) >> 8) + ((fb_b * (0xff-a)) >> 8);
+					uint32_t const u0 = wrap(iu, int(width), state.tex_wrap_u);
+					uint32_t const u1 = wrap(iu + 1, int(width), state.tex_wrap_u);
+					uint32_t const row0 = tex_base + (wrap(iv, int(height), state.tex_wrap_v) << row_shift);
+					uint32_t const row1 = tex_base + (wrap(iv + 1, int(height), state.tex_wrap_v) << row_shift);
+					texel00 = fetch(row0, u0);
+					texel01 = fetch(row0, u1);
+					texel10 = fetch(row1, u0);
+					texel11 = fetch(row1, u1);
+					last_u = iu;
+					last_v = iv;
+					have_texels = true;
 				}
+				texel = rgbaint_t::bilinear_filter(texel00, texel01, texel10, texel11, uint8_t((tex_u - floor_u) * 255.0f), uint8_t((tex_v - floor_v) * 255.0f));
+			}
+			else
+			{
+				uint32_t const column = wrap(int(std::floor(u * oow * width)), int(width), state.tex_wrap_u);
+				uint32_t const row = wrap(int(std::floor(v * oow * height)), int(height), state.tex_wrap_v);
+				texel = fetch(tex_base + (row << row_shift), column);
+			}
 
-				if (r > 255) r = 255;
-				if (g > 255) g = 255;
-				if (b > 255) b = 255;
+			r = (r * ((texel >> 16) & 0xff)) >> 8;
+			g = (g * ((texel >> 8) & 0xff)) >> 8;
+			b = (b * (texel & 0xff)) >> 8;
+			a = (a * (texel >> 24)) >> 8;
+		}
+		else
+		{
+			r = std::min<uint32_t>(r, 255);
+			g = std::min<uint32_t>(g, 255);
+			b = std::min<uint32_t>(b, 255);
+			a = std::min<uint32_t>(a, 255);
+		}
 
-				r <<= 16;
-				g <<= 8;
+		if (alpha_test && !compare<uint32_t>(state.alpha_func, a * 0x7fff, alpha_ref))
+			continue;
 
-				fb[x] = 0xff000000 | r | g | b;
-				zb[x] = z;
+		if (stencil_write)
+			stencil_update(x, !stencil_pass ? 0 : !depth_pass ? 1 : 2);
+		if (!stencil_pass || !depth_pass)
+			continue;
+
+		if (state.depth_write)
+			zb[x] = z;
+
+		uint32_t const alpha = a + (a >> 7);    // 256 = 1.0
+		if (state.fog)
+		{
+			r = ((r * alpha) + (fog_r * (256 - alpha))) >> 8;
+			g = ((g * alpha) + (fog_g * (256 - alpha))) >> 8;
+			b = ((b * alpha) + (fog_b * (256 - alpha))) >> 8;
+		}
+		else if (blend)
+		{
+			uint32_t const dr = (fb[x] >> 16) & 0xff;
+			uint32_t const dg = (fb[x] >> 8) & 0xff;
+			uint32_t const db = fb[x] & 0xff;
+			if (alpha_blend)
+			{
+				r = ((r * alpha) + (dr * (256 - alpha))) >> 8;
+				g = ((g * alpha) + (dg * (256 - alpha))) >> 8;
+				b = ((b * alpha) + (db * (256 - alpha))) >> 8;
+			}
+			else
+			{
+				auto const mix = [&state, alpha] (uint32_t source, uint32_t dest) -> uint32_t
+				{
+					return std::min<uint32_t>(((source * blend_factor(state.blend_src, source, alpha, dest)) + (dest * blend_factor(state.blend_dst, source, alpha, dest))) >> 8, 255);
+				};
+				r = mix(r, dr);
+				g = mix(g, dg);
+				b = mix(b, db);
 			}
 		}
 
-		u += du;
-		v += dv;
-		w += dw;
-		z += dz;
-
-		gr += dgr;
-		gg += dgg;
-		gb += dgb;
-		ga += dga;
-	}
-}
-
-void cobra_renderer::draw_point(const rectangle &visarea, vertex_t &v, uint32_t color)
-{
-	int x = v.x;
-	int y = v.y;
-
-	if (x >= visarea.min_x && x <= visarea.max_x &&
-		y >= visarea.min_y && y <= visarea.max_y)
-	{
-		uint32_t *const fb = &m_backbuffer->pix(y);
-		fb[x] = color;
-	}
-}
-
-void cobra_renderer::draw_line(const rectangle &visarea, vertex_t &v1, vertex_t &v2)
-{
-	int dx = (v2.x - v1.x);
-	int dy = (v2.y - v1.y);
-
-	int x1 = v1.x;
-	int y1 = v1.y;
-
-	uint32_t color = 0xffffffff;      // TODO: where does the color come from?
-
-	if (v1.x < visarea.min_x || v1.x > visarea.max_x ||
-		v1.y < visarea.min_y || v1.y > visarea.max_y ||
-		v2.x < visarea.min_x || v2.x > visarea.max_x ||
-		v2.y < visarea.min_y || v2.y > visarea.max_x)
-		return;
-
-	if (dx > dy)
-	{
-		int x = x1;
-		for (int i=0; i < abs(dx); i++)
+		uint32_t const pixel = 0xff000000 | (r << 16) | (g << 8) | b;
+		if (one_buffer)
 		{
-			int y = y1 + (dy * (float)(x - x1) / (float)(dx));
-
-			uint32_t *const fb = &m_backbuffer->pix(y);
-			fb[x] = color;
-
-			x++;
+			fb[x] = pixel;
 		}
-	}
-	else
-	{
-		int y = y1;
-		for (int i=0; i < abs(dy); i++)
+		else
 		{
-			int x = x1 + (dx * (float)(y - y1) / (float)(dy));
-
-			uint32_t *const fb = &m_backbuffer->pix(y);
-			fb[x] = color;
-
-			y++;
+			if (state.buffers & BUFFER_BACK)
+				back[x] = pixel;
+			if (state.buffers & BUFFER_FRONT)
+				front[x] = pixel;
+			if (state.buffers & BUFFER_OVERLAY)
+				overlay[x] = pixel;
 		}
 	}
 }
@@ -941,6 +1426,7 @@ void cobra_state::video_start()
 
 	m_renderer = std::make_unique<cobra_renderer>(*this, *m_screen);
 	m_renderer->gfx_init();
+	m_renderer->register_save(*this);
 }
 
 uint32_t cobra_state::screen_update_cobra(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
@@ -1091,21 +1577,6 @@ int cobra_fifo::space_left()
 	return m_size - m_num;
 }
 
-bool cobra_fifo::is_empty()
-{
-	return (m_num == 0);
-}
-
-bool cobra_fifo::is_half_full()
-{
-	return (m_num > (m_size / 2));
-}
-
-bool cobra_fifo::is_full()
-{
-	return (m_num >= m_size);
-}
-
 void cobra_fifo::flush()
 {
 	m_num = 0;
@@ -1126,20 +1597,19 @@ void cobra_state::m2sfifo_event_callback(cobra_fifo::EventType event)
 		{
 			m_subcpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
 
-			// give sub cpu a bit more time to stabilize on the current fifo status
-			m_maincpu->spin_until_time(attotime::from_usec(1));
-
-			if (m_m2s_int_enable & 0x80)
+			// Give sub cpu time to see what was written, unless the main CPU is being
+			// held for the mailbox.
+			if (!m_mailbox_posted)
 			{
-				if (!m_m2s_int_mode)
-					m_main_int_active |= MAIN_INT_M2S;
-
-				m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
+				m_maincpu->spin_until_time(attotime::from_usec(1));
 			}
 
-			// EXISR needs to update for the *next* instruction during FIFO tests
-			// TODO: try to abort the timeslice before the next instruction?
-			m_subcpu->set_state_int(PPC_EXISR, m_subcpu->state_int(PPC_EXISR) & ~0x10);
+			if (m_m2s_on_the_way == 0)
+			{
+				m_main_int_active |= MAIN_INT_M2S;
+				update_main_irq();
+			}
+
 			break;
 		}
 
@@ -1157,6 +1627,7 @@ void cobra_state::s2mfifo_event_callback(cobra_fifo::EventType event)
 	{
 		case cobra_fifo::EVENT_EMPTY:
 			m_main_int_active &= ~MAIN_INT_S2M;
+			update_main_irq();
 			break;
 
 		case cobra_fifo::EVENT_HALF_FULL:
@@ -1242,9 +1713,9 @@ uint64_t cobra_state::main_fifo_r(offs_t offset, uint64_t mem_mask)
 		// x                    Comram page
 
 		int value = 0x00;
-		value |= m_m2sfifo->is_full() ? 0x00 : 0x01;
-		value |= m_m2sfifo->is_empty() ? 0x00 : 0x02;
-		value |= m_m2sfifo->is_half_full() ? 0x00 : 0x04;
+		value |= m_m2sfifo->is_full(m_m2s_on_the_way) ? 0x00 : 0x01;
+		value |= m_m2sfifo->is_empty(m_m2s_on_the_way) ? 0x00 : 0x02;
+		value |= m_m2sfifo->is_half_full(m_m2s_on_the_way) ? 0x00 : 0x04;
 
 		value |= m_s2mfifo->is_full() ? 0x00 : 0x10;
 		value |= m_s2mfifo->is_empty() ? 0x00 : 0x20;
@@ -1264,8 +1735,11 @@ uint64_t cobra_state::main_fifo_r(offs_t offset, uint64_t mem_mask)
 		// Register 0xffff0002:
 		// Sub-to-Main FIFO read data
 
-		uint64_t value;
-		m_s2mfifo->pop(m_maincpu.target(), &value);
+		uint64_t value = 0;
+		if (machine().side_effects_disabled())
+			value = m_s2mfifo->peek();
+		else
+			m_s2mfifo->pop(m_maincpu.target(), &value);
 
 		r |= (uint64_t)(value & 0xff) << 40;
 	}
@@ -1275,16 +1749,19 @@ uint64_t cobra_state::main_fifo_r(offs_t offset, uint64_t mem_mask)
 		//
 		// 7 6 5 4 3 2 1 0
 		//----------------
-		//               x   Unknown, must be 0 for coins to be updated
+		//               x   Frame interrupt active (enabled and
+		//                   acknowledged by 0xffff0007 bit 7)
 		//             x     S2M FIFO interrupt active
-		//           x       Graphics board/FIFO busy flag
+		//           x       Request from the graphics board active
+		//                   (acknowledged by 0xffff0004 bit 7)
 		//         x         M2S FIFO interrupt active
 
 		int value = 0;
 
+		value |= (m_main_int_active & MAIN_INT_FRAME) ? 0x00 : 0x01;
 		value |= (m_main_int_active & MAIN_INT_S2M) ? 0x00 : 0x02;
 		value |= (m_main_int_active & MAIN_INT_M2S) ? 0x00 : 0x08;
-		value |= (m_gfx_unk_flag & 0x80) ? 0x00 : 0x04;
+		value |= (m_main_int_active & MAIN_INT_GFX) ? 0x00 : 0x04;
 
 		r |= (uint64_t)(value) << 32;
 	}
@@ -1299,16 +1776,12 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 		// Register 0xffff0002:
 		// Main-to-Sub FIFO write data
 
-		m_m2sfifo->push(m_maincpu.target(), (uint8_t)(data >> 40));
+		m_m2s_on_the_way++;
+		machine().scheduler().synchronize(timer_expired_delegate(FUNC(cobra_state::m2sfifo_push), this), (uint8_t)(data >> 40));
 
 		if (!m_m2s_int_mode)
 			m_main_int_active &= ~MAIN_INT_M2S;
-
-		m_subcpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
-
-		// EXISR needs to update for the *next* instruction during FIFO tests
-		// TODO: try to abort the timeslice before the next instruction?
-		m_subcpu->set_state_int(PPC_EXISR, m_subcpu->state_int(PPC_EXISR) | 0x10);
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_32_39)
 	{
@@ -1324,7 +1797,7 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 
 		if (m_m2s_int_mode)
 		{
-			if (!m_m2sfifo->is_half_full())
+			if (!m_m2sfifo->is_half_full(m_m2s_on_the_way))
 			{
 				m_main_int_active |= MAIN_INT_M2S;
 			}
@@ -1335,7 +1808,7 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 		}
 		else
 		{
-			if (m_m2sfifo->is_empty())
+			if (m_m2sfifo->is_empty(m_m2s_on_the_way))
 			{
 				m_main_int_active |= MAIN_INT_M2S;
 			}
@@ -1345,24 +1818,25 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 			}
 		}
 
+		update_main_irq();
+
 		m_comram_page = ((data >> 32) & 0x80) ? 1 : 0;
 	}
 	if (ACCESSING_BITS_24_31)
 	{
 		// Register 0xffff0004:
-		// Interrupt enable for ???
+		// Interrupt enable for requests from the graphics board,
+		// acknowledged by clearing it
 		//
 		// 7 6 5 4 3 2 1 0
 		//----------------
-		// x                    ?
+		// x                    Enable
 
-		m_vblank_enable = (uint8_t)(data >> 24);
+		m_gfx_int_enable = (uint8_t)(data >> 24);
 
-		if ((m_vblank_enable & 0x80) == 0)
-		{
-			// clear the interrupt
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-		}
+		if ((m_gfx_int_enable & 0x80) == 0)
+			m_main_int_active &= ~MAIN_INT_GFX;
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_16_23)
 	{
@@ -1376,38 +1850,39 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 		m_s2m_int_enable = (uint8_t)(data >> 16);
 
 		if ((m_s2m_int_enable & 0x80) == 0)
-		{
 			m_main_int_active &= ~MAIN_INT_S2M;
-
-			// clear the interrupt
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-		}
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_8_15)
 	{
-		// Register 0xffff0007:
-		// ???
-
-		printf("main_fifo_w: 0xffff0006: %02X\n", (uint8_t)(data >> 8));
-	}
-	if (ACCESSING_BITS_0_7)
-	{
-		// Register 0xffff0007:
+		// Register 0xffff0006:
 		// Interrupt enable for M2SFIFO
 		//
 		// 7 6 5 4 3 2 1 0
 		//----------------
 		// x                    ?
 
-		m_m2s_int_enable = (uint8_t)(data);
+		m_m2s_int_enable = (uint8_t)(data >> 8);
 
 		if ((m_m2s_int_enable & 0x80) == 0)
-		{
 			m_main_int_active &= ~MAIN_INT_M2S;
+		update_main_irq();
+	}
+	if (ACCESSING_BITS_0_7)
+	{
+		// Register 0xffff0007:
+		// Interrupt enable for the frame interrupt, acknowledged by
+		// clearing it
+		//
+		// 7 6 5 4 3 2 1 0
+		//----------------
+		// x                    ?
 
-			// clear the interrupt
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
-		}
+		m_frame_int_enable = (uint8_t)(data);
+
+		if ((m_frame_int_enable & 0x80) == 0)
+			m_main_int_active &= ~MAIN_INT_FRAME;
+		update_main_irq();
 	}
 
 	if (ACCESSING_BITS_56_63)
@@ -1442,22 +1917,55 @@ void cobra_state::main_fifo_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 				uint32_t *gfx_ram = (uint32_t*)(uint64_t*)m_gfx_ram0;
 
 				main_ram[(0x0005ac^4) / 4] = 0x60000000;        // skip IRQ fail
-				main_ram[(0x001ec4^4) / 4] = 0x60000000;        // waiting for IRQ?
-				main_ram[(0x001f00^4) / 4] = 0x60000000;        // waiting for IRQ?
 
 				sub_ram[0x568 / 4] = 0x60000000;                // skip IRQ fail
 
-				gfx_ram[(0x38632c^4) / 4] = 0x38600000;     // skip check_one_scene()
+				gfx_ram[(0x38632c^4) / 4] = 0x38600000;     // skip check_one_scene() (see "GFX test scenes")
 			}
 			// racjamdx
 			else if (strcmp(machine().system().name, "racjamdx") == 0)
 			{
+				uint32_t *sub_ram = (uint32_t*)m_sub_ram;
+				uint32_t *gfx_ram = (uint32_t*)(uint64_t*)m_gfx_ram0;
+
+				sub_ram[0x838c / 4] = 0x48000008;           // ignore checksum of RF5C400 address 0 to 0x27bff (undumped ROM? Nothing is played from it)
+				sub_ram[0x23f4 / 4] = 0x4800001c;           // skip "Lanc Fpga2 Initialize error"
+
+				// HACK: let the external interrupt dispatcher return without
+				// an error when it finds no source (it is fatal otherwise).
+				// FIXME: an input line the sub board clears itself (reading
+				// the vblank status, emptying the main-to-sub FIFO) is only
+				// cleared at the next synchronisation, so the CPU can still
+				// take that interrupt
+				if (m_sub_ram[0x2090 / 4] == 0x3860ffff)
+				{
+					m_sub_ram[0x2090 / 4] = 0x38600000;     // li r3,0
+					m_subcpu->ppcdrc_discard_code();
+				}
+
+				// ignore the results of check_one_scene() in drawcheck() (see "GFX test scenes").  The scenes are
+				// drawn, as the time they take matters: meanwhile, the sub board loads the sound samples from the
+				// disk.  Without them, the main board asks for its files too early.  All requests go through a queue
+				// with 32 places, which only starts from the first one again when it is empty.  With both boards
+				// asking in turn, it never is, and the queue runs past its end.
+				gfx_ram[(0x38635c^4) / 4] = 0x60000000;
 			}
 		}
 
 		m_main_debug_state = 0;
 		m_main_debug_state_wc = 0;
 	}
+}
+
+TIMER_CALLBACK_MEMBER(cobra_state::m2sfifo_push)
+{
+	m_m2s_on_the_way--;
+	m_m2sfifo->push(m_maincpu.target(), param);
+
+	m_subcpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
+
+	// EXISR needs to update for the *next* instruction during FIFO tests
+	m_subcpu->set_state_int(PPC_EXISR, m_subcpu->state_int(PPC_EXISR) | 0x10);
 }
 
 uint64_t cobra_state::main_comram_r(offs_t offset, uint64_t mem_mask)
@@ -1494,17 +2002,30 @@ void cobra_state::main_comram_w(offs_t offset, uint64_t data, uint64_t mem_mask)
 
 void cobra_state::main_cpu_dc_store(offs_t offset, uint32_t data)
 {
-	if ((offset & 0xf0000000) == 0xc0000000)
+	// The main CPU caches GFX RAM write-back, so the BIOS flushes each value it posts in the mailbox
+	// with dcbst.  It then assumes the GFX CPU sees that value before the next one replaces it, which
+	// can be well under 100 usec later, while the GFX CPU only polls between redraws of its progress
+	// display.  Hold the main CPU until the GFX CPU has read the mailbox, with a timeout in case it
+	// isn't polling.
+	if ((offset & ~0x1f) == (MAILBOX_MAIN_ADDR & ~0x1f))
 	{
-		// force sync when writing to GFX board main ram
-		m_maincpu->spin_until_time(attotime::from_usec(80));
+		m_mailbox_posted = true;
+		m_mailbox_timeout->adjust(attotime::from_msec(1));
+		m_maincpu->spin_until_trigger(MAILBOX_TRIGGER);
 	}
+}
+
+TIMER_CALLBACK_MEMBER(cobra_state::mailbox_release)
+{
+	m_mailbox_posted = false;
+	m_mailbox_timeout->adjust(attotime::never);
+	machine().scheduler().trigger(MAILBOX_TRIGGER);
 }
 
 void cobra_state::cobra_main_map(address_map &map)
 {
 	map(0x00000000, 0x003fffff).ram().share("main_ram");
-	map(0x07c00000, 0x07ffffff).ram();
+	map(0x07c00000, 0x07ffffff).ram().share("main_ram_1");
 	map(0x80000cf8, 0x80000cff).rw(m_legacy_pci, FUNC(pci_bus_legacy_device::read_64be), FUNC(pci_bus_legacy_device::write_64be));
 	map(0xc0000000, 0xc03fffff).ram().share("gfx_main_ram_0");              // GFX board main ram, bank 0
 	map(0xc7c00000, 0xc7ffffff).ram().share("gfx_main_ram_1");              // GFX board main ram, bank 1
@@ -1520,42 +2041,67 @@ void cobra_state::cobra_main_map(address_map &map)
 // Interrupts:
 
 // Serial Transmit      JVS
-// DMA0:                DMA-driven DAC
+// DMA0:                Music, to the TMS57002
 // DMA2:                SCSI?
 // DMA3:                JVS
 // External IRQ0        M2SFIFO
 // External IRQ1        S2MFIFO (mostly dummy, only disables the interrupt)
 // External IRQ2        SCSI Interrupt?
 
-//static int ucount = 0;
-
-uint32_t cobra_state::sub_unk1_r(offs_t offset, uint32_t mem_mask)
+uint32_t cobra_state::sub_dasp_r(offs_t offset, uint32_t mem_mask)
 {
 	uint32_t r = 0;
 
+	if (ACCESSING_BITS_24_31)
+	{
+		// Register 0x7E180000
+		// DSP data read
+		if (!machine().side_effects_disabled())
+			r |= m_dasp->data_r() << 24;
+	}
 	if (ACCESSING_BITS_16_23)
 	{
-		r |= 0x10000;
+		// Register 0x7E180001
+		//
+		// 7 6 5 4 3 2 1 0
+		//----------------
+		//               x    No coefficients waiting to be updated
+		// The games don't look at the others
+
+		if (!machine().side_effects_disabled())
+			r |= (m_dasp->empty_r() ? 0x01 : 0x00) << 16;
 	}
 
 	return r;
 }
 
-void cobra_state::sub_unk1_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+void cobra_state::sub_dasp_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
-	/*
-	if (!ACCESSING_BITS_24_31)
+	if (ACCESSING_BITS_16_23)
 	{
-	    printf("%02X", data >> 24);
-	    ucount++;
+		// Register 0x7E180001
+		//
+		// 7 6 5 4 3 2 1 0
+		//----------------
+		//               x    Chip select (active low)
+		//             x      Program load (active low)
+		//           x        Coefficient load (active low)
+		//     x              ? (always set)
+		//   x                Read data
+		// x                  Reset (active low)
 
-	    if (ucount >= 4)
-	    {
-	        ucount = 0;
-	        printf("\n");
-	    }
+		m_dasp->pload_w(BIT(data, 16 + 1));
+		m_dasp->cload_w(BIT(data, 16 + 2));
+		m_dasp->set_input_line(INPUT_LINE_RESET, BIT(data, 16 + 7) ? CLEAR_LINE : ASSERT_LINE);
+		if (!BIT(data, 16 + 7))
+			m_pcm_fifo_byte = 0;
 	}
-	*/
+	if (ACCESSING_BITS_24_31)
+	{
+		// Register 0x7E180000
+		// DSP data write
+		m_dasp->data_w(data >> 24);
+	}
 }
 
 uint32_t cobra_state::sub_mainbd_r(offs_t offset, uint32_t mem_mask)
@@ -1568,7 +2114,10 @@ uint32_t cobra_state::sub_mainbd_r(offs_t offset, uint32_t mem_mask)
 		// M2S FIFO read
 
 		uint64_t value = 0;
-		m_m2sfifo->pop(m_subcpu.target(), &value);
+		if (machine().side_effects_disabled())
+			value = m_m2sfifo->peek();
+		else
+			m_m2sfifo->pop(m_subcpu.target(), &value);
 
 		r |= (value & 0xff) << 24;
 	}
@@ -1615,12 +2164,7 @@ void cobra_state::sub_mainbd_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 		m_s2mfifo->push(m_subcpu.target(), (uint8_t)(data >> 24));
 
 		m_main_int_active |= MAIN_INT_S2M;
-
-		// fire off an interrupt if enabled
-		if (m_s2m_int_enable & 0x80)
-		{
-			m_maincpu->set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
-		}
+		update_main_irq();
 	}
 	if (ACCESSING_BITS_16_23)
 	{
@@ -1704,7 +2248,14 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 	}
 	if (ACCESSING_BITS_0_7)
 	{
-		r |= m_sub_interrupt;
+		// bit 7: IDE, bit 5: vblank (acknowledged by the read), bit 1: ADC
+		// busy (SARS), bit 0: ADC data out
+		r |= (m_sub_interrupt & ~0x03) | m_adc->do_read() | (m_adc->sars_read() << 1);
+		if (!machine().side_effects_disabled() && !(m_sub_interrupt & 0x20))
+		{
+			m_sub_interrupt |= 0x20;
+			m_subcpu->set_input_line(PPC_IRQ_LINE_4, CLEAR_LINE);
+		}
 	}
 
 	return r;
@@ -1712,6 +2263,66 @@ uint32_t cobra_state::sub_config_r(offs_t offset, uint32_t mem_mask)
 
 void cobra_state::sub_config_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
+	if (ACCESSING_BITS_8_15)
+	{
+		// ADC1038: bit 7 DI, bit 2 CLK
+		m_adc->di_write(BIT(data, 8 + 7));
+		m_adc->clk_write(BIT(data, 8 + 2));
+	}
+}
+
+uint32_t racjamdx_state::sub_config_r(offs_t offset, uint32_t mem_mask)
+{
+	uint32_t r = cobra_state::sub_config_r(offset, mem_mask);
+
+	if (ACCESSING_BITS_24_31)
+	{
+		// switches, active low
+		r |= (m_sub_in->read() & 0xff) << 24;
+	}
+
+	return r;
+}
+
+INPUT_CHANGED_MEMBER(racjamdx_state::shift_button)
+{
+	if (newval)
+		m_gear = std::clamp(m_gear + int(param), -1, 5);
+}
+
+INPUT_CHANGED_MEMBER(racjamdx_state::test_button)
+{
+	// the lever moves the cursor in the test menu: take it out of gear
+	m_gear = 0;
+}
+
+ioport_value racjamdx_state::gear_lever_r()
+{
+	// bit 0: left, 1: right, 2: up, 3: down
+	static constexpr uint8_t positions[7] = { 0x0a, 0x00, 0x05, 0x09, 0x04, 0x08, 0x06 };
+
+	uint8_t const controls = m_lever->read();
+	uint8_t const lever = (controls & 0x0f) | (BIT(controls, 6, 2) << 2);
+	return lever ? lever : positions[m_gear + 1];
+}
+
+int racjamdx_state::adc_input(int input)
+{
+	if (input >= 5)
+		return 0;
+	int value = m_analog[input]->read() & 0x3ff;
+	if ((input == 0) && !m_wheel_test_done && (std::abs(value - 0x200) < 0x20))
+	{
+		// nobody holds the wheel: the motor turns it (the game checks at
+		// startup that it moves left then right)
+		// HACK: the wheel follows the motor only until the end of that
+		// test, which the hardware doesn't know of; the player holds the
+		// wheel after it.
+		// FIXME: model the wheel following the motor throughout
+		int const torque = (m_wheel_motor & 0x0f) * 0x22;
+		value = std::clamp<int>(value + ((m_wheel_motor & 0x10) ? torque : -torque), 0, 0x3ff);
+	}
+	return value;
 }
 
 uint32_t cobra_state::sub_comram_r(offs_t offset)
@@ -1728,56 +2339,102 @@ void cobra_state::sub_comram_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 	COMBINE_DATA(m_comram[page].get() + offset);
 }
 
-void cobra_state::sub_psac_palette_w(offs_t offset, uint32_t data, uint32_t mem_mask)
-{
-	COMBINE_DATA(&m_generic_paletteram_32[offset]);
-	data = m_generic_paletteram_32[offset];
-	m_palette->set_pen_color(offset, pal5bit(data >> 10), pal5bit(data >> 5), pal5bit(data >> 0));
-}
-
 uint32_t cobra_state::sub_psac2_r()
 {
-	m_sub_psac_count++;
-	if (m_sub_psac_count >= 0x8000)
-	{
-		m_sub_psac_reg ^= 0xffffffff;
-		m_sub_psac_count = 0;
-	}
-	return m_sub_psac_reg;
+	// bits 4-6 follow the video timing (the boot ROM measures the time
+	// between their edges)
+	return m_screen->vblank() ? 0x70 : 0x00;
 }
 
-void cobra_state::sub_psac2_w(uint32_t data)
+uint32_t racjamdx_state::sub_psac2_r()
 {
+	// the LAN board's switches
+	return (m_lan_in->read() & ~0x70) | cobra_state::sub_psac2_r();
 }
 
+uint16_t cobra_state::sub_lan_r(offs_t offset)
+{
+	// the LAN controller (unemulated): the 2-bit status of each node, four
+	// nodes in the high byte of 0x0c and 0x0e, reads 1 (no node); 0 would
+	// be a packet received from it
+	if ((offset == 0x0c / 2) || (offset == 0x0e / 2))
+		return 0x5500;
+	return 0;
+}
+
+void racjamdx_state::sub_psac2_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	// the steering wheel motor, bits 0-3 the torque, bit 4 the direction
+	// (to the right)
+	if ((offset == 0) && ACCESSING_BITS_24_31)
+	{
+		uint8_t const motor = data >> 24;
+
+		// the startup test ends with full torque to the right, then off
+		if ((m_wheel_motor == 0x1d) && (motor == 0x00))
+			m_wheel_test_done = true;
+		m_wheel_motor = motor;
+	}
+}
+
+// Music comes from the hard disk: the sub CPU sends it to the DSP by DMA, through a FIFO
 void cobra_state::sub_sound_dma_w(offs_t offset, uint32_t data)
 {
-	//printf("DMA write to unknown: size %d, data %08X\n", address, data);
+	// let the DSP finish the silence before it
+	if (m_pcm_fifo_count == 0)
+		m_dasp->update_stream();
 
-	/*
-	static FILE *out;
-	if (out == nullptr)
-	    out = fopen("sound.bin", "wb");
+	m_pcm_fifo[(m_pcm_fifo_pos + m_pcm_fifo_count) % PCM_FIFO_SIZE] = data;
+	m_pcm_fifo_count++;
+	if (m_pcm_fifo_count == PCM_FIFO_SIZE)
+		m_subcpu->ppc4xx_set_dma_request(0, CLEAR_LINE);
+}
 
-	fputc((data >> 24) & 0xff, out);
-	fputc((data >> 16) & 0xff, out);
-	fputc((data >> 8) & 0xff, out);
-	fputc((data >> 0) & 0xff, out);
-	*/
+// The DSP has the FIFO on its external memory bus, and its BIO pin tells it whether there is something to read
+uint8_t cobra_state::dasp_pcm_r()
+{
+	const uint8_t data = m_pcm_fifo[m_pcm_fifo_pos] >> (24 - (m_pcm_fifo_byte * 8));
 
-	int16_t ldata = (int16_t)(data >> 16);
-	int16_t rdata = (int16_t)(data);
-
-	m_sound_dma_buffer_l[m_sound_dma_ptr] = ldata;
-	m_sound_dma_buffer_r[m_sound_dma_ptr] = rdata;
-	m_sound_dma_ptr++;
-
-	if (m_sound_dma_ptr >= DMA_SOUND_BUFFER_SIZE)
+	if (!machine().side_effects_disabled() && (m_pcm_fifo_count != 0))
 	{
-		m_sound_dma_ptr = 0;
+		m_pcm_fifo_byte = (m_pcm_fifo_byte + 1) & 3;
+		if (m_pcm_fifo_byte == 0)
+		{
+			m_pcm_fifo_pos = (m_pcm_fifo_pos + 1) % PCM_FIFO_SIZE;
+			m_pcm_fifo_count--;
+			m_subcpu->ppc4xx_set_dma_request(0, ASSERT_LINE);
+		}
+	}
 
-		m_dmadac[0]->transfer(0, 0, 1, DMA_SOUND_BUFFER_SIZE, m_sound_dma_buffer_l.get());
-		m_dmadac[1]->transfer(0, 0, 1, DMA_SOUND_BUFFER_SIZE, m_sound_dma_buffer_r.get());
+	return data;
+}
+
+void cobra_state::sub_volume_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	// Two volume controls with 64 steps, one in each byte
+	// bit 0: enable, bit 4: clock, bit 7: 1 = down, 0 = up, bit 5: unknown (only set when bit 0 isn't)
+	if (offset != 0)
+		return;
+
+	for (int i = 0; i < 2; i++)
+	{
+		int const shift = 24 - (i * 8);
+		if (!BIT(mem_mask, shift))
+			continue;
+
+		uint8_t const control = data >> shift;
+		if (BIT(control, 0) && BIT(control & ~m_volume_control[i], 4))
+		{
+			if (!BIT(control, 7))
+				m_volume[i] = std::min(m_volume[i] + 1, 63);
+			else if (m_volume[i] != 0)
+				m_volume[i]--;
+
+			// TODO: linear is a guess
+			for (int output = 0; output < 2; output++)
+				m_dasp->set_output_gain((i * 2) + output, m_volume[i] / 63.0f);
+		}
+		m_volume_control[i] = control;
 	}
 }
 
@@ -1797,19 +2454,26 @@ void cobra_state::cobra_sub_map(address_map &map)
 	map(0x78080000, 0x7808000f).rw(m_ata, FUNC(ata_interface_device::cs0_swap_r), FUNC(ata_interface_device::cs0_swap_w));
 	map(0x780c0010, 0x780c001f).rw(m_ata, FUNC(ata_interface_device::cs1_swap_r), FUNC(ata_interface_device::cs1_swap_w));
 	map(0x78200000, 0x782000ff).rw(m_k001604, FUNC(k001604_device::reg_r), FUNC(k001604_device::reg_w));              // PSAC registers
-	map(0x78210000, 0x78217fff).ram().w(FUNC(cobra_state::sub_psac_palette_w)).share("paletteram");                      // PSAC palette RAM
+	map(0x78210000, 0x78217fff).ram().w(m_palette, FUNC(palette_device::write32)).share("palette");    // PSAC palette RAM, RRGGBBxx
 	map(0x78220000, 0x7823ffff).rw(m_k001604, FUNC(k001604_device::tile_r), FUNC(k001604_device::tile_w));            // PSAC tile RAM
 	map(0x78240000, 0x7827ffff).rw(m_k001604, FUNC(k001604_device::char_r), FUNC(k001604_device::char_w));            // PSAC character RAM
-	map(0x78280000, 0x7828000f).noprw();                                           // ???
-	map(0x78300000, 0x7830000f).rw(FUNC(cobra_state::sub_psac2_r), FUNC(cobra_state::sub_psac2_w));           // PSAC
+	map(0x78280000, 0x782800ff).r(FUNC(cobra_state::sub_lan_r)).nopw();           // LAN controller
+	map(0x78300000, 0x7830000f).r(FUNC(cobra_state::sub_psac2_r)).nopw();           // PSAC
 	map(0x7e000000, 0x7e000003).rw(FUNC(cobra_state::sub_unk7e_r), FUNC(cobra_state::sub_debug_w));
 	map(0x7e040000, 0x7e041fff).rw("m48t58", FUNC(timekeeper_device::read), FUNC(timekeeper_device::write));    /* M48T58Y RTC/NVRAM */
-	map(0x7e180000, 0x7e180003).rw(FUNC(cobra_state::sub_unk1_r), FUNC(cobra_state::sub_unk1_w));             // TMS57002?
+	map(0x7e180000, 0x7e180003).rw(FUNC(cobra_state::sub_dasp_r), FUNC(cobra_state::sub_dasp_w));             // TMS57002
 	map(0x7e200000, 0x7e200003).rw(FUNC(cobra_state::sub_config_r), FUNC(cobra_state::sub_config_w));
-	map(0x7e280000, 0x7e28ffff).noprw();                                           // LANC
+	map(0x7e280000, 0x7e280003).nopr().w(FUNC(cobra_state::sub_volume_w));
 	map(0x7e300000, 0x7e30ffff).noprw();                                           // LANC
 	map(0x7e380000, 0x7e380003).rw(FUNC(cobra_state::sub_mainbd_r), FUNC(cobra_state::sub_mainbd_w));
 	map(0x7ff80000, 0x7fffffff).rom().region("user2", 0);                     /* Boot ROM */
+}
+
+void racjamdx_state::racjamdx_sub_map(address_map &map)
+{
+	cobra_sub_map(map);
+	map(0x78300000, 0x7830000f).rw(FUNC(racjamdx_state::sub_psac2_r), FUNC(racjamdx_state::sub_psac2_w));     // PSAC, LAN board switches and wheel motor
+	map(0x7e200000, 0x7e200003).r(FUNC(racjamdx_state::sub_config_r));
 }
 
 
@@ -1845,29 +2509,77 @@ void cobra_state::cobra_sub_map(address_map &map)
 
 void cobra_renderer::display(bitmap_rgb32 *bitmap, const rectangle &cliprect)
 {
-	if (m_gfx_register[0] & 0x4)
-	{
-		copybitmap_trans(*bitmap, *m_framebuffer, 0, 0, cliprect.min_x, cliprect.min_y, cliprect, 0);
-	}
+	// one of the two buffers is shown while the next picture is drawn in the other one
+	if (m_gfx_display & 0x4)
+		wait_for_threads();
 	else
-	{
-		copybitmap_trans(*bitmap, *m_backbuffer, 0, 0, cliprect.min_x, cliprect.min_y, cliprect, 0);
-	}
+		wait();
+	const bitmap_rgb32 &shown = (m_gfx_display & 0x2) ? *m_backbuffer : *m_framebuffer;
+	copybitmap_trans(*bitmap, shown, 0, 0, cliprect.min_x, cliprect.min_y, cliprect, 0);
 }
 
 void cobra_renderer::gfx_init()
 {
-	m_gfx_gram = std::make_unique<uint32_t[]>(0x40000);
+	m_gfx_gram = make_unique_clear<uint32_t[]>(0x40000);
 
-	m_gfx_register = std::make_unique<uint64_t[]>(0x3000);
+	m_gfx_register = make_unique_clear<uint64_t[]>(0x3000);
 	m_gfx_register_select = 0;
 
-	float zvalue = 10000000.0f;
-	m_zbuffer->fill(*(int*)&zvalue, m_framebuffer_size);
+	m_zbuffer->fill(0);
+	m_stencil->fill(0);
+	m_framebuffer->fill(0);
+	m_backbuffer->fill(0);
+	m_overlay->fill(0);
+}
+
+void cobra_renderer::register_save(device_t &owner)
+{
+	owner.save_pointer(NAME(m_saved_pictures), 4 * WIDTH * HEIGHT);
+	owner.save_pointer(NAME(m_texture_ram), 0x100000);
+	owner.save_pointer(NAME(m_gfx_gram), 0x40000);
+	owner.save_pointer(NAME(m_gfx_register), 0x3000);
+	owner.save_item(NAME(m_gfx_register_select));
+	owner.save_item(NAME(m_gfx_display));
+	owner.save_item(NAME(m_texram_ptr));
+}
+
+void cobra_renderer::pre_save()
+{
+	wait();
+
+	uint32_t *dest = m_saved_pictures.get();
+	for (int y = 0; y < HEIGHT; y++)
+	{
+		dest = std::copy_n(&m_framebuffer->pix(y), WIDTH, dest);
+		dest = std::copy_n(&m_backbuffer->pix(y), WIDTH, dest);
+		dest = std::copy_n(&m_zbuffer->pix(y), WIDTH, dest);
+		dest = std::copy_n(&m_stencil->pix(y), WIDTH, dest);
+	}
+}
+
+void cobra_renderer::post_load()
+{
+	// forget what was about to be drawn before
+	wait_for_threads();
+	m_batches[m_collecting].vertices.clear();
+	m_batches[m_collecting].triangles.clear();
+	m_batches[m_collecting].states.clear();
+
+	const uint32_t *source = m_saved_pictures.get();
+	for (int y = 0; y < HEIGHT; y++)
+	{
+		std::copy_n(source, WIDTH, &m_framebuffer->pix(y));
+		std::copy_n(source + WIDTH, WIDTH, &m_backbuffer->pix(y));
+		std::copy_n(source + (2 * WIDTH), WIDTH, &m_zbuffer->pix(y));
+		std::copy_n(source + (3 * WIDTH), WIDTH, &m_stencil->pix(y));
+		source += 4 * WIDTH;
+	}
 }
 
 void cobra_renderer::gfx_exit()
 {
+	wait();
+
 	/*
 	FILE *file;
 	file = fopen("texture_ram.bin","wb");
@@ -1885,6 +2597,16 @@ void cobra_renderer::gfx_exit()
 void cobra_renderer::gfx_reset()
 {
 	m_cobra.m_gfx_re_status = RE_STATUS_IDLE;
+
+	// The games read this once, before they write to it, and take twice the value as the
+	// width of the screen.
+	m_gfx_gram[0x00090/4] = f2u(256.0f);
+
+	// The start-up tests draw before they have set these (values as for everything switched off)
+	m_gfx_gram[0x8001c/4] = 0xe000fff0;     // stencil test
+	m_gfx_gram[0x80020/4] = 0x000e0000;     // depth test
+	m_gfx_gram[0x80050/4] = 0x04110000;     // blend
+	m_gfx_gram[0x8011c/4] = 0xfff00000;     // stencil mask
 }
 
 uint32_t cobra_renderer::gfx_read_gram(uint32_t address)
@@ -1966,13 +2688,12 @@ void cobra_renderer::gfx_write_reg(uint64_t data)
 {
 	switch (m_gfx_register_select)
 	{
-		case 0x0000:
+		case 0x0000:        // Fighting Wu-Shu
+		case 0x0010:        // Racing Jam DX
 		{
-			copybitmap_trans(*m_framebuffer, *m_backbuffer, 0, 0, 0, 0, m_framebuffer_size, 0);
-			m_backbuffer->fill(0xff000000, m_framebuffer_size);
-
-			float zvalue = 10000000.0f;
-			m_zbuffer->fill(*(int*)&zvalue, m_framebuffer_size);
+			m_gfx_display = data;
+			m_cobra.m_gfx_swap_pending = true;
+			draw();
 			break;
 		}
 	}
@@ -1985,7 +2706,7 @@ void cobra_renderer::gfx_fifo_exec()
 	if (m_cobra.m_gfx_fifo_loopback != 0)
 		return;
 
-	vertex_t vert[32];
+	vertex_t vert[MAX_VERTICES];
 
 	cobra_fifo *fifo_in = m_cobra.m_gfxfifo_in.get();
 	cobra_fifo *fifo_out = m_cobra.m_gfxfifo_out.get();
@@ -2141,7 +2862,6 @@ void cobra_renderer::gfx_fifo_exec()
 				// 0x01: -------- -------- ------xx xx------    ? (always set to 1s?)
 				// 0x01: -------- -------- -------- -------x    Has extra unknown float
 
-				int i;
 				int num = 0;
 				int units = w1 & 0xff;
 
@@ -2168,11 +2888,11 @@ void cobra_renderer::gfx_fifo_exec()
 				float vp_center_x   = u2f(m_gfx_gram[0x0009c/4]);
 				float vp_center_y   = u2f(m_gfx_gram[0x000ac/4]);
 
-				if (vp_width == 0.0f)
-				{
-					vp_width = 256.0f;
-					vp_center_x = 256.0f;
-				}
+				// The depth buffer is never cleared: the game swaps its far and near ends for every
+				// picture and only uses half of its range, so that whatever is left from the last
+				// picture is always behind the new one.
+				float const depth_scale = u2f(m_gfx_gram[0x000b8/4]);
+				float const depth_offset = u2f(m_gfx_gram[0x000bc/4]);
 
 				if (LOG_DRAW_COMMANDS) m_cobra.logerror("--- Draw command %08X %08X ---\n", w1, w2);
 
@@ -2218,12 +2938,12 @@ void cobra_renderer::gfx_fifo_exec()
 
 					vert[i].x = ((x / z) * vp_width) + vp_center_x;
 					vert[i].y = ((y / z) * vp_height) + vp_center_y;
-					vert[i].p[POLY_Z] = z;
+					vert[i].p[POLY_Z] = (u2f(uint32_t(in[2])) / z) * depth_scale + depth_offset;
 					vert[i].p[POLY_W] = w;
-					vert[i].p[POLY_R] = r * 255.0f;
-					vert[i].p[POLY_G] = g * 255.0f;
-					vert[i].p[POLY_B] = b * 255.0f;
-					vert[i].p[POLY_A] = a * 255.0f;
+					vert[i].p[POLY_R] = r * 256.0f;
+					vert[i].p[POLY_G] = g * 256.0f;
+					vert[i].p[POLY_B] = b * 256.0f;
+					vert[i].p[POLY_A] = a * 256.0f;
 
 					if (w2 & 0x40000000)
 					{
@@ -2260,12 +2980,55 @@ void cobra_renderer::gfx_fifo_exec()
 				}
 
 
-				cobra_polydata &extra = object_data().next();
+				cobra_polydata extra;
 
 				int texture = (m_gfx_gram[0x400f4/4] >> 29);
 
-				extra.alpha_test = m_gfx_gram[0x40198/4] & 0x80000000;
-				extra.zmode = (m_gfx_gram[0x80020/4] >> 17) & 0x7;
+				uint32_t const enable = m_gfx_gram[0x80110/4];
+				extra.buffers =
+						((enable & 0x00200000) ? BUFFER_BACK : 0) |
+						((enable & 0x00800000) ? BUFFER_FRONT : 0) |
+						((enable & 0x000e0000) ? BUFFER_OVERLAY : 0);
+
+				extra.left = extra.top = 0;
+				extra.right = WIDTH;
+				extra.bottom = HEIGHT;
+				if (BIT(m_gfx_gram[0x40114/4], 19))     // scissor
+				{
+					uint32_t const first = m_gfx_gram[0x40160/4];
+					uint32_t const last = m_gfx_gram[0x40164/4];
+					extra.left = std::max(util::sext(first >> 16, 12), 0);
+					extra.top = std::max(util::sext(first, 12), 0);
+					extra.right = std::min(util::sext(last >> 16, 12) + 1, WIDTH);
+					extra.bottom = std::min(util::sext(last, 12) + 1, HEIGHT);
+				}
+
+				uint32_t const alpha = m_gfx_gram[0x40198/4];
+				extra.alpha_func = BIT(alpha, 31) ? BIT(alpha, 21, 3) : 7;
+				extra.alpha_ref = alpha & 0xffff;
+
+				extra.depth_func = BIT(m_gfx_gram[0x80020/4], 17, 3);
+				extra.depth_write = BIT(enable, 11) && (m_gfx_gram[0x80120/4] != 0);
+
+				uint32_t const stencil = m_gfx_gram[0x8001c/4];
+				uint32_t const stencil_op = m_gfx_gram[0x80054/4];
+				extra.stencil_func = stencil >> 29;
+				extra.stencil_ref = BIT(stencil, 16, 12);
+				extra.stencil_mask = BIT(stencil, 4, 12);
+				extra.stencil_op = { uint8_t(BIT(stencil_op, 28, 4)), uint8_t(BIT(stencil_op, 24, 4)), uint8_t(BIT(stencil_op, 20, 4)) };
+				extra.stencil_write = BIT(enable, 9) ? (m_gfx_gram[0x8011c/4] >> 20) : 0;
+
+				uint32_t const blend = m_gfx_gram[0x80050/4];
+				extra.fog = BIT(blend, 27);
+				extra.blend_src = BIT(blend, 20, 4);
+				extra.blend_dst = BIT(blend, 12, 4);
+				for (int i = 0; i < 3; i++)
+					extra.fog_color[i] = m_gfx_gram[0x80040/4 + i] & 0x7fff;
+
+				uint32_t const wrap = m_gfx_gram[(0x2908 + (texture << 7)) / 4];
+				extra.tex_wrap_u = BIT(wrap, 17, 2);
+				extra.tex_wrap_v = BIT(wrap, 14, 2);
+				extra.tex_linear = BIT(m_gfx_gram[(0x2904 + (texture << 7)) / 4], 14);
 				extra.tex_format = m_gfx_gram[(0x2910 + (texture << 7)) / 4];
 				extra.tex_address = (m_gfx_gram[(0x2914 + (texture << 7)) / 4] >> 12) & 0xfffff;
 
@@ -2275,47 +3038,22 @@ void cobra_renderer::gfx_fifo_exec()
 				{
 					case 0x0:           // triangles
 					{
-						if (w2 & 0x00200000)
-						{
-							render_delegate rd = render_delegate(&cobra_renderer::render_texture_scan, this);
-							for (int i=2; i < units; i++)
-							{
-								render_triangle<8>(m_framebuffer_size, rd, vert[i-2], vert[i-1], vert[i]);
-							}
-						}
-						else
-						{
-							render_delegate rd = render_delegate(&cobra_renderer::render_color_scan, this);
-							for (int i=2; i < units; i++)
-							{
-								render_triangle<5>(m_framebuffer_size, rd, vert[i-2], vert[i-1], vert[i]);
-							}
-						}
+						add_triangles(vert, units, extra, (w2 & 0x00200000) != 0);
 						break;
 					}
 
 					case 0x2:           // points
 					{
 						for (int i=0; i < units; i++)
-						{
-							draw_point(m_framebuffer_size, vert[i], 0xffffffff);
-						}
+							add_line(vert[i], vert[i], extra, (w2 & 0x00200000) != 0);
 						break;
 					}
 
 					case 0x3:           // lines
 					{
-						if ((units & 1) == 0)       // batches of lines
-						{
-							for (i=0; i < units; i+=2)
-							{
-								draw_line(m_framebuffer_size, vert[i], vert[i+1]);
-							}
-						}
-						else                        // line strip
-						{
-							printf("GFX: linestrip %08X, %08X\n", w1, w2);
-						}
+						// pairs of vertices, or a strip if their number is odd
+						for (int i=0; (i + 1) < units; i += (units & 1) ? 1 : 2)
+							add_line(vert[i], vert[i + 1], extra, (w2 & 0x00200000) != 0);
 						break;
 					}
 
@@ -2325,6 +3063,7 @@ void cobra_renderer::gfx_fifo_exec()
 						break;
 					}
 				}
+				draw_early();
 
 				m_cobra.m_gfx_re_status = RE_STATUS_IDLE;
 				break;
@@ -2345,6 +3084,8 @@ void cobra_renderer::gfx_fifo_exec()
 
 				if (num & 3)
 					fatalerror("gfxfifo_exec: e8 with num %d\n", num);
+
+				wait();
 
 				int x = (m_gfx_gram[0x118/4] >> 16) & 0xffff;
 				int y = m_gfx_gram[0x118/4] & 0xffff;
@@ -2395,6 +3136,8 @@ void cobra_renderer::gfx_fifo_exec()
 				// Read a specified pixel position from a pixelbuffer
 
 //              printf("GFX: FB read X: %d, Y: %d, %08X\n", (uint16_t)(m_gfx_gram[0x118/4] >> 16), (uint16_t)(m_gfx_gram[0x118/4]), m_gfx_gram[0x114/4]);
+
+				wait();
 
 				int x = (m_gfx_gram[0x118/4] >> 16) & 0xffff;
 				int y = m_gfx_gram[0x118/4] & 0xffff;
@@ -2600,6 +3343,8 @@ void cobra_renderer::gfx_fifo_exec()
 				if (m_cobra.m_gfx_re_word_count == 0 && num_left > 0)
 					printf("gfxfifo_exec: tex_ints %d words left\n", num - m_cobra.m_gfx_re_word_count);
 
+				wait();
+
 				for (int i=0; i < num_left; i++)
 				{
 					uint64_t param = 0;
@@ -2651,7 +3396,8 @@ void cobra_renderer::gfx_fifo_exec()
 //      printf("gfxfifo_exec: %08X %08X\n", w1, w2);
 	};
 
-	wait();
+	// the polygons are left to be drawn while the CPUs go on: whatever uses
+	// the buffers or the texture RAM waits for them first
 }
 
 uint64_t cobra_state::gfx_fifo_r(offs_t offset, uint64_t mem_mask)
@@ -2712,11 +3458,15 @@ uint64_t cobra_state::gfx_unk1_r(offs_t offset, uint64_t mem_mask)
 
 		v |= 0x78;
 
-		// the low 2 bits are vblank flags
+		// bit 0: 1 outside vblank?
+		// bit 1: the last swap is waiting for vblank. The GFX CPU doesn't
+		// ask for another one until this is clear.
 		// bit 3 (0x8) may be graphics engine idle flag
 
-		v |= m_gfx_status_byte;
-		m_gfx_status_byte ^= 1;
+		if (!m_screen->vblank())
+			v |= 0x01;
+		if (m_gfx_swap_pending)
+			v |= 0x02;
 
 		r |= v << 56;
 	}
@@ -2848,7 +3598,17 @@ void cobra_state::gfx_debug_state_w(offs_t offset, uint64_t data, uint64_t mem_m
 {
 	if (ACCESSING_BITS_40_47)
 	{
-		m_gfx_unk_flag = (uint8_t)(data >> 40);
+		// Bit 7 interrupts the main CPU.  In the games this means that a
+		// picture is finished: the GFX CPU sets it, waits for the main CPU
+		// to count a byte in GFX RAM up, and clears it.
+		uint8_t const old = m_gfx_request;
+		m_gfx_request = (uint8_t)(data >> 40);
+
+		if (BIT(m_gfx_request & ~old, 7))
+			m_main_int_active |= MAIN_INT_GFX;
+		else if (!BIT(m_gfx_request, 7))
+			m_main_int_active &= ~MAIN_INT_GFX;
+		update_main_irq();
 	}
 
 	if (ACCESSING_BITS_56_63)
@@ -2894,6 +3654,49 @@ void cobra_state::cobra_gfx_map(address_map &map)
 INPUT_PORTS_START( cobra )
 INPUT_PORTS_END
 
+INPUT_PORTS_START( racjamdx )
+	PORT_START("LAN")
+	PORT_BIT( 0x00001fff, IP_ACTIVE_LOW, IPT_UNKNOWN )      // bits 4-6: the LAN board's video timing
+	PORT_BIT( 0x00002000, IP_ACTIVE_LOW, IPT_SERVICE1 ) PORT_NAME("Service Button")
+	PORT_BIT( 0x00004000, IP_ACTIVE_LOW, IPT_COIN1 )
+	PORT_SERVICE_NO_TOGGLE( 0x00008000, IP_ACTIVE_LOW ) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(racjamdx_state::test_button), 0)
+	PORT_BIT( 0x00ff0000, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_BIT( 0x0f000000, IP_ACTIVE_LOW, IPT_CUSTOM ) PORT_CUSTOM_MEMBER(FUNC(racjamdx_state::gear_lever_r))
+	PORT_BIT( 0x70000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
+	PORT_BIT( 0x80000000, IP_ACTIVE_LOW, IPT_START1 ) PORT_NAME("Start / View Change")
+
+	// The H-pattern gear lever: left and right select the column, up and down the gear (1-2, 3-4, 5-R).  It isn't on
+	// the same controls as the steering wheel, as these would change gears in bends.  The shift buttons move it from
+	// gear to gear, and leave it there.
+	PORT_START("LEVER")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_LEFT ) PORT_NAME("Gear Lever Left")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_RIGHT ) PORT_NAME("Gear Lever Right")
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_UP ) PORT_NAME("Gear Lever Up")
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_JOYSTICKRIGHT_DOWN ) PORT_NAME("Gear Lever Down")
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_BUTTON6 ) PORT_NAME("Shift Up") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(racjamdx_state::shift_button), 1)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("Shift Down") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(racjamdx_state::shift_button), -1)
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Test Menu Up") PORT_CODE(KEYCODE_UP)          // the lever, too
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_OTHER ) PORT_NAME("Test Menu Down") PORT_CODE(KEYCODE_DOWN)
+
+	PORT_START("SUB_IN")
+	PORT_BIT( 0xff, IP_ACTIVE_LOW, IPT_UNKNOWN )
+
+	PORT_START("ANALOG0")
+	PORT_BIT( 0x3ff, 0x200, IPT_PADDLE ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(16) PORT_CENTERDELTA(16) PORT_NAME("Steering Wheel")
+
+	PORT_START("ANALOG1")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Gas Pedal")
+
+	PORT_START("ANALOG2")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL2 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Brake Pedal")
+
+	PORT_START("ANALOG3")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Hand Brake Lever")
+
+	PORT_START("ANALOG4")
+	PORT_BIT( 0x3ff, 0x000, IPT_PEDAL3 ) PORT_MINMAX(0x000, 0x3ff) PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_NAME("Clutch Pedal") PORT_PLAYER(2)
+INPUT_PORTS_END
+
 void cobra_state::ide_interrupt(int state)
 {
 	if (state == CLEAR_LINE)
@@ -2909,27 +3712,141 @@ void cobra_state::ide_interrupt(int state)
 
 INTERRUPT_GEN_MEMBER(cobra_state::cobra_vblank)
 {
-	if (m_vblank_enable & 0x80)
+	// the display shows the picture that was finished last
+	m_gfx_swap_pending = false;
+
+	// the sub board gets vblank on its IRQ4 (status bit 5, active low)
+	m_sub_interrupt &= ~0x20;
+	m_subcpu->set_input_line(PPC_IRQ_LINE_4, ASSERT_LINE);
+	// The frame interrupt is the games' clock: Fighting Wu-Shu waits for it
+	// before each step of the game, and Racing Jam DX timestamps it to time
+	// its frames, and reads its coins
+	if (m_frame_int_enable & 0x80)
+		m_main_int_active |= MAIN_INT_FRAME;
+	update_main_irq();
+}
+
+// the main board's IRQ0 is the OR of its enabled sources: the frame interrupt
+// and requests from the graphics board, until acknowledged by clearing their
+// enables, and the sub-to-main and main-to-sub FIFOs
+void cobra_state::update_main_irq()
+{
+	bool const irq = (m_main_int_active & MAIN_INT_FRAME) ||
+			((m_main_int_active & MAIN_INT_GFX) && (m_gfx_int_enable & 0x80)) ||
+			((m_main_int_active & MAIN_INT_S2M) && (m_s2m_int_enable & 0x80)) ||
+			((m_main_int_active & MAIN_INT_M2S) && (m_m2s_int_enable & 0x80));
+	if (irq != m_main_irq)
 	{
-		device.execute().set_input_line(INPUT_LINE_IRQ0, ASSERT_LINE);
-		m_gfx_unk_flag = 0x80;
+		m_main_irq = irq;
+		m_maincpu->set_input_line(INPUT_LINE_IRQ0, irq ? ASSERT_LINE : CLEAR_LINE);
 	}
 }
 
 void cobra_state::machine_start()
 {
+	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_SKIP_IDLE_LOOPS);
+	m_subcpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_SKIP_IDLE_LOOPS);
+	m_gfxcpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | PPCDRC_SKIP_IDLE_LOOPS);
+
 	/* configure fast RAM regions for DRC */
 	m_maincpu->ppcdrc_add_fastram(0x00000000, 0x003fffff, false, m_main_ram);
+	m_maincpu->ppcdrc_add_fastram(0x07c00000, 0x07ffffff, false, m_main_ram1);      // has the stack
+	m_maincpu->ppcdrc_add_fastram(0xc0000000, 0xc03fffff, false, m_gfx_ram0);
+	m_maincpu->ppcdrc_add_fastram(0xc7c00000, 0xc7ffffff, false, m_gfx_ram1);
 
 	m_subcpu->ppcdrc_add_fastram(0x00000000, 0x003fffff, false, m_sub_ram);
 
 	m_gfxcpu->ppcdrc_add_fastram(0x00000000, 0x003fffff, false, m_gfx_ram0);
-	m_gfxcpu->ppcdrc_add_fastram(0x07c00000, 0x07ffffff, false, m_gfx_ram1);
+
+	// the GFX CPU's reads of the mailbox release the main CPU, so keep it off the fast path (just the mailbox: the stack is right below)
+	const offs_t mailbox = MAILBOX_GFX_ADDR & ~0xf;
+	m_gfxcpu->ppcdrc_add_fastram(0x07c00000, mailbox - 1, false, m_gfx_ram1);
+	m_gfxcpu->ppcdrc_add_fastram(mailbox + 0x10, 0x07ffffff, false, &m_gfx_ram1[(mailbox + 0x10 - 0x07c00000) / 8]);
+
+	// the mailbox is the low half of its doubleword on this big-endian bus
+	m_gfxcpu->space(AS_PROGRAM).install_read_tap(MAILBOX_GFX_ADDR & ~7, MAILBOX_GFX_ADDR | 7, "mailbox_r",
+			[this] (offs_t offset, uint64_t &data, uint64_t mem_mask)
+			{
+				if (m_mailbox_posted && ACCESSING_BITS_0_31)
+				{
+					mailbox_release(0);
+				}
+			});
+
+	m_mailbox_timeout = timer_alloc(FUNC(cobra_state::mailbox_release), this);
+
+	// register state for saving
+	m_gfxfifo_in->register_save(*this, 0);
+	m_gfxfifo_out->register_save(*this, 1);
+	m_m2sfifo->register_save(*this, 2);
+	m_s2mfifo->register_save(*this, 3);
+
+	save_item(NAME(m_m2s_int_enable));
+	save_item(NAME(m_frame_int_enable));
+	save_item(NAME(m_s2m_int_enable));
+	save_item(NAME(m_gfx_int_enable));
+	save_item(NAME(m_m2s_int_mode));
+	save_item(NAME(m_s2m_int_mode));
+	save_item(NAME(m_main_int_active));
+	save_item(NAME(m_main_irq));
+	save_item(NAME(m_mailbox_posted));
+	save_pointer(NAME(m_comram[0]), 0x40000/4);
+	save_pointer(NAME(m_comram[1]), 0x40000/4);
+	save_item(NAME(m_comram_page));
+	save_item(NAME(m_main_debug_state));
+	save_item(NAME(m_main_debug_state_wc));
+	save_item(NAME(m_sub_debug_state));
+	save_item(NAME(m_sub_debug_state_wc));
+	save_item(NAME(m_gfx_debug_state));
+	save_item(NAME(m_gfx_debug_state_wc));
+	save_item(NAME(m_sub_interrupt));
+	save_item(NAME(m_gfx_request));
+	save_item(NAME(m_gfx_re_command_word1));
+	save_item(NAME(m_gfx_re_command_word2));
+	save_item(NAME(m_gfx_re_word_count));
+	save_item(NAME(m_gfx_re_status));
+	save_item(NAME(m_gfx_unk_status));
+	save_item(NAME(m_gfx_fifo_mem));
+	save_item(NAME(m_gfx_fifo_cache_addr));
+	save_item(NAME(m_gfx_fifo_loopback));
+	save_item(NAME(m_gfx_unknown_v1));
+	save_item(NAME(m_gfx_swap_pending));
+	save_item(NAME(m_pcm_fifo));
+	save_item(NAME(m_pcm_fifo_pos));
+	save_item(NAME(m_pcm_fifo_count));
+	save_item(NAME(m_volume));
+	save_item(NAME(m_volume_control));
+	save_item(NAME(m_pcm_fifo_byte));
+	save_item(NAME(m_mpc106_regs));
+
+	// silent until the sub CPU sets the volume
+	for (int output = 0; output < 4; output++)
+		m_dasp->set_output_gain(output, 0.0f);
 }
 
 void cobra_state::machine_reset()
 {
 	m_sub_interrupt = 0xff;
+
+	// the boot ROMs test the main/sub FIFOs, and expect them empty
+	m_m2sfifo->clear();
+	m_s2mfifo->clear();
+	m_m2s_int_mode = 0;
+	m_s2m_int_mode = 0;
+
+	// the CPU core forgets a pending interrupt on reset
+	m_main_int_active = 0;
+	m_m2s_int_enable = 0;
+	m_frame_int_enable = 0;
+	m_s2m_int_enable = 0;
+	m_gfx_int_enable = 0;
+	m_gfx_request = 0;
+	m_main_irq = false;
+	m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
+
+	// a reset abandons any mailbox handshake in progress
+	m_mailbox_posted = false;
+	m_mailbox_timeout->adjust(attotime::never);
 
 	ide_hdd_device *hdd = m_ata->subdevice<ata_slot_device>("0")->subdevice<ide_hdd_device>("hdd");
 	uint16_t *identify_device = hdd->identify_device_buffer();
@@ -2939,13 +3856,12 @@ void cobra_state::machine_reset()
 	identify_device[67] = 0x01e0;        /* 67: minimum PIO transfer cycle time without flow control */
 
 	m_renderer->gfx_reset();
+	m_gfx_swap_pending = false;
 
-	m_sound_dma_ptr = 0;
-
-	m_dmadac[0]->enable(1);
-	m_dmadac[1]->enable(1);
-	m_dmadac[0]->set_frequency(44100);
-	m_dmadac[1]->set_frequency(44100);
+	m_pcm_fifo_pos = 0;
+	m_pcm_fifo_count = 0;
+	m_pcm_fifo_byte = 0;
+	m_subcpu->ppc4xx_set_dma_request(0, ASSERT_LINE);
 }
 
 void cobra_state::cobra(machine_config &config)
@@ -2960,7 +3876,10 @@ void cobra_state::cobra(machine_config &config)
 	m_subcpu->set_serial_clock(XTAL(7'372'800)); // set serial clock to 7.3728MHz to allow for JVS comm at 115200 baud
 	m_subcpu->set_addrmap(AS_PROGRAM, &cobra_state::cobra_sub_map);
 
-	PPC604(config, m_gfxcpu, 100000000);       /* 604, 100? MHz */
+	// 604, 100? MHz.  It can execute several instructions at the same time, but the CPU core counts one cycle for
+	// each of them.  Without making up for that, it can't keep up with the display: fights in Fighting Wu-Shu 2nd!
+	// slow down.
+	PPC604(config, m_gfxcpu, 100000000 * 3 / 2);
 	m_gfxcpu->set_bus_frequency(XTAL(66'666'700));   /* Multiplier 1.5, Bus = 66MHz, Core = 100MHz */
 	m_gfxcpu->set_addrmap(AS_PROGRAM, &cobra_state::cobra_gfx_map);
 
@@ -2975,24 +3894,36 @@ void cobra_state::cobra(machine_config &config)
 	/* video hardware */
 
 	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
-	m_screen->set_refresh_hz(60);
-	m_screen->set_size(1024, 1024);
-	m_screen->set_visarea(40, 511+40, 31, 399+31);
+	// The boot ROMs of the GFX boards set 512x400 pixels out of 640x449.  The clock is unverified, but this is
+	// 55.7 Hz: in a video of a real Fighting Wu-Shu 2nd!, something that takes 16 refreshes lasts 0.287 seconds,
+	// and Racing Jam DX's clock counts 1/56 of a second for each refresh.
+	// The picture starts at 40, 31 because of Racing Jam DX's K001604.
+	m_screen->set_raw(XTAL(16'000'000), 640, 40, 512+40, 449, 31, 400+31);
 	m_screen->set_screen_update(FUNC(cobra_state::screen_update_cobra));
-	PALETTE(config, m_palette).set_entries(65536);
+	PALETTE(config, m_palette).set_format(palette_device::RGBx_888, 65536);
 
 	SPEAKER(config, "speaker", 2).front();
 
+	// the DSP mixes the RF5C400 with the music from the hard disk
+	TMS57002(config, m_dasp, XTAL(16'934'400));     // clock unverified
+	m_dasp->set_addrmap(AS_DATA, &cobra_state::dasp_map);
+	m_dasp->set_run_in_stream(true);
+	m_dasp->bio_callback().set([this] () { return (m_pcm_fifo_count != 0) ? 1 : 0; });
+	m_dasp->add_route(0, "speaker", 1.0, 0);
+	m_dasp->add_route(1, "speaker", 1.0, 1);
+	// outputs 2 and 3 only have the music, at a fixed volume: not used here
+
 	rf5c400_device &rfsnd(RF5C400(config, "rfsnd", XTAL(16'934'400)));
 	rfsnd.set_addrmap(0, &cobra_state::rf5c400_map);
-	rfsnd.add_route(0, "speaker", 1.0, 0);
-	rfsnd.add_route(1, "speaker", 1.0, 1);
-
-	DMADAC(config, m_dmadac[0]).add_route(ALL_OUTPUTS, "speaker", 1.0, 0);
-
-	DMADAC(config, m_dmadac[1]).add_route(ALL_OUTPUTS, "speaker", 1.0, 1);
+	rfsnd.set_detailed(true);
+	rfsnd.add_route(0, m_dasp, 1.0, 0);
+	rfsnd.add_route(1, m_dasp, 1.0, 1);
+	rfsnd.add_route(2, m_dasp, 1.0, 2);
+	rfsnd.add_route(3, m_dasp, 1.0, 3);
 
 	M48T58(config, "m48t58");
+
+	ADC1038(config, m_adc, 3'000'000);     // conversion clock unverified
 
 	K001604(config, m_k001604);     // on the LAN board in Racing Jam DX
 	m_k001604->set_palette(m_palette);
@@ -3007,9 +3938,63 @@ void cobra_state::bujutsu(machine_config &config)
 	KONAMI_WINDY2_JVS_IO_2L12B_PANEL(config, "windy2_jvsio", m_jvs_host);
 }
 
+void racjamdx_state::racjamdx(machine_config &config)
+{
+	cobra(config);
+	m_subcpu->set_addrmap(AS_PROGRAM, &racjamdx_state::racjamdx_sub_map);
+	m_adc->set_input_callback(FUNC(racjamdx_state::adc_input));
+	m_screen->set_visarea(40, 511+40, 31, 383+31);
+
+	// There is another pair of speakers for the music: during a race it only comes from these.  The sound
+	// options have a balance between SE and BGM for the two pairs, and Scale Check 1 and 2 to test them.
+	// Their position is unverified.
+	SPEAKER(config, "rear", 2).rear();
+
+	// The volume setting is 20 by default, which is also what the volume controls are set to, instead of 63
+	// as in the other game.  The amplifier must make up for it.
+	// TODO: the sound goes through a Spatializer 3D stereo processor (nwk-tr.cpp has the response of the one on that board)
+	m_dasp->reset_routes();
+	m_dasp->add_route(0, "speaker", 2.2, 0);
+	m_dasp->add_route(1, "speaker", 2.2, 1);
+	m_dasp->add_route(2, "rear", 2.2, 0);
+	m_dasp->add_route(3, "rear", 2.2, 1);
+}
+
+void racjamdx_state::machine_start()
+{
+	cobra_state::machine_start();
+
+	save_item(NAME(m_wheel_motor));
+	save_item(NAME(m_wheel_test_done));
+	save_item(NAME(m_gear));
+}
+
+void racjamdx_state::machine_reset()
+{
+	cobra_state::machine_reset();
+
+	// the game tests the wheel motor again
+	m_wheel_test_done = false;
+
+	m_gear = 0;
+
+	// The game sets the clock to December 11, 1997, 21:00 if the year is before 97, so from 2000 on.  Give it a year
+	// with the same days of the week, if there is one: 1998 for 2026.
+	system_time now;
+	machine().current_datetime(now);
+	system_time::full_time const &time = now.local_time;
+	if (time.year > 1999)
+		m_m48t58->set_time(true, 1997 + ((time.year - 1997) % 28 % 3), time.month + 1, time.mday, time.weekday + 1, time.hour, time.minute, time.second);
+}
+
 void cobra_state::rf5c400_map(address_map& map)
 {
 	map(0x000000, 0xffffff).ram().share("rf5c400_ram");
+}
+
+void cobra_state::dasp_map(address_map& map)
+{
+	map(0x00000, 0xfffff).r(FUNC(cobra_state::dasp_pcm_r)).nopw();
 }
 
 /*****************************************************************************/
@@ -3050,17 +4035,14 @@ void cobra_state::init_cobra()
 
 	m_gfxcpu->ppc_set_dcstore_callback(write32sm_delegate(*this, FUNC(cobra_state::gfx_cpu_dc_store)));
 
-	m_subcpu->ppc4xx_set_dma_write_handler(0, write32sm_delegate(*this, FUNC(cobra_state::sub_sound_dma_w)), 44100);
+	m_subcpu->ppc4xx_set_dma_write_handler(0, write32sm_delegate(*this, FUNC(cobra_state::sub_sound_dma_w)), 0);
 	m_subcpu->ppc4xx_spu_set_tx_handler(write8smo_delegate(*this, FUNC(cobra_state::sub_jvs_w)));
 
 
-	m_comram[0] = std::make_unique<uint32_t[]>(0x40000/4);
-	m_comram[1] = std::make_unique<uint32_t[]>(0x40000/4);
+	m_comram[0] = make_unique_clear<uint32_t[]>(0x40000/4);
+	m_comram[1] = make_unique_clear<uint32_t[]>(0x40000/4);
 
 	m_comram_page = 0;
-
-	m_sound_dma_buffer_l = std::make_unique<int16_t[]>(DMA_SOUND_BUFFER_SIZE);
-	m_sound_dma_buffer_r = std::make_unique<int16_t[]>(DMA_SOUND_BUFFER_SIZE);
 
 	// setup fake pagetable until we figure out what really maps there...
 	//m_gfx_pagetable[0x80 / 8] = 0x800001001e0001a8U;
@@ -3070,6 +4052,21 @@ void cobra_state::init_cobra()
 void cobra_state::init_bujutsu()
 {
 	init_cobra();
+
+	// HACK: in fights the main CPU spends most of its time in the same delay
+	// loop as Racing Jam DX's (see init_racjamdx), waiting for the GFX CPU:
+	// each pass takes 15 cycles instead of 3 under the DRC only.
+	m_maincpu->ppcdrc_add_hotspot(0x0000508c, 0xfc210032, 12);
+
+	// at boot it waits for the GFX CPU, with a function call for each time it looks
+	m_maincpu->ppcdrc_add_hotspot(0x000019e4, 0x48000381, 250);
+
+	// the sub CPU's idle loop polls an empty queue until an interrupt comes;
+	// let each pass take longer (still far less than the scheduling quantum)
+	m_subcpu->ppcdrc_add_hotspot(0x8000259c, 0x4bfffffc, 250);
+
+	// the same for the GFX CPU, that waits until the last picture is displayed
+	m_gfxcpu->ppcdrc_add_hotspot(0x0003074c, 0x8939fff0, 250);
 
 	// rom hacks for sub board...
 	{
@@ -3143,23 +4140,33 @@ void cobra_state::init_bujutsu()
 
 	// (main)
 	// 0x5025ac = 0x60000000 [0x4082055c]       skip IRQ fail...
-	// 0x503ec4 = 0x60000000 [0x4186fff8]
-	// 0x503f00 = 0x60000000 [0x4186fff8]
 
 	m_has_psac = false;
 }
 
-void cobra_state::init_racjamdx()
+void racjamdx_state::init_racjamdx()
 {
 	init_cobra();
 
-	// rom hacks for sub board...
+	// HACK: the main CPU waits for the GFX CPU to free a command buffer by
+	// polling it with a delay loop (fmul, frsp, bdnz 1000 times) in between,
+	// most of its time in the race. This makes each pass of the loop take 15
+	// cycles instead of 3 under the DRC only: it changes the timing, the
+	// delay is five times longer.
+	m_maincpu->ppcdrc_add_hotspot(0x00004b84, 0xfc210032, 12);
+
+	// at boot it waits for the GFX CPU and for a transfer, with a function call for each time it looks
+	m_maincpu->ppcdrc_add_hotspot(0x00001a60, 0x480004d1, 250);
+	m_maincpu->ppcdrc_add_hotspot(0x0000e27c, 0x4bff3aa5, 250);
+
+	// the GFX CPU waits until the last picture is displayed
+	m_gfxcpu->ppcdrc_add_hotspot(0x0003c850, 0x897efff0, 250);
+
+	// HACK: ROM hacks for sub board...
 	{
 		uint32_t *rom = (uint32_t*)memregion("user2")->base();
 
 		rom[0x62094 / 4] = 0x60000000;          // skip hardcheck()...
-		rom[0x62ddc / 4] = 0x60000000;          // skip lanc_hardcheck()
-
 
 		// calculate the checksum of the patched rom...
 		uint32_t sum = 0;
@@ -3224,19 +4231,6 @@ void cobra_state::init_racjamdx()
 		rom[0x0f] = (uint8_t)(sum);
 	}
 
-	// hd patches
-	// (gfx)
-	// 0x144354 = 0x38600000 [0x4bfffb91]       skips check_one_scene()
-
-	// (sub)
-	// 0x2a5394 = 0x4800001c [0x4182001c]       sound chip check?
-	// 0x2a53f4 = 0x4800001c [0x4082001c]       ?
-	// 0x2a546c = 0x60000000 [0x48001a0d]       ?
-	// 0x2a5510 = 0x48000014 [0x419e0014]       ?
-
-	// (main)
-	// 0x14aa48 = 0x60000000 [0x4182fff4]       ?
-
 	m_has_psac = true;
 }
 
@@ -3281,5 +4275,5 @@ ROM_END
 
 /*************************************************************************/
 
-GAME( 1997, bujutsu,  0, bujutsu, cobra, cobra_state, init_bujutsu,  ROT0, "Konami", "Fighting Wu-Shu 2nd! (ver JAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING )
-GAME( 1997, racjamdx, 0, cobra,   cobra, cobra_state, init_racjamdx, ROT0, "Konami", "Racing Jam DX", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING | MACHINE_NODEVICE_LAN )
+GAME( 1997, bujutsu,  0, bujutsu, cobra, cobra_state, init_bujutsu,  ROT0, "Konami", "Fighting Wu-Shu 2nd! (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING )
+GAME( 1997, racjamdx, 0, racjamdx, racjamdx, racjamdx_state, init_racjamdx, ROT0, "Konami", "Racing Jam DX", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_IMPERFECT_TIMING | MACHINE_NODEVICE_LAN )

@@ -12,14 +12,7 @@ TODO:
   eventually failing with p5txla later on with PnP sequence. Missing power on default?
 - p5txla: Rage VGA chip sets up screen with 8x1, making MAME unresponsive.
           Needs x86 VGA legacy map bridge to fix.
-- pf2012: verify ISA irq 7 source (particularly ACK, PORT_IMPULSE(1) won't work),
-          pinpoint coin counters output and verify tc0510nio write 4 EEPROM style write
-          on coin insertion;
-- pf2012: Should show bootscreen when Voodoo fbiInit0 bit 0 is off (vga_pass), cfr. GH #11343;
-- pf2012: boots in service mode the first time around, needs default EEPROM set;
-- pf2012: service mode RTC item always initializes to 0 for hour count;
-- pf2012: PC portion returns an EMM386 "WARNING: Unable to set page frame base address"
-          during boot up, safe to ignore?
+- pf2012: bits 1 and 4 to 7 of port $600, see below;
 
 Notes:
 - pf2012: -isa1 svga_et4k if you need PC side logs;
@@ -47,7 +40,7 @@ Taito W Main Board:
 -AMD MACH231 CPLD stamped 'E58-02'
 -AMD MACH211 CPLD stamped 'E58-03'
 -Panasonic MN1020019 (MN10200 based) Sound CPU
--Zoom ZFX-2 DSP (TMS57002 DSP)
+-Zoom ZFX-2 DSP (not a TMS57002, see sound/zfx2.cpp)
 -Zoom ZSG-2 Sound PCM chip
 -Taito TC0510NIO I/O chip
 -1x RAM NEC 42S4260
@@ -90,6 +83,11 @@ Taito W Rom Board:
 #include "machine/eepromser.h"
 #include "video/voodoo_pci.h"
 #include "taitoio.h"
+#include "taitowlf_a.h"
+
+#include "speaker.h"
+
+#include <array>
 
 
 /***********************
@@ -107,8 +105,7 @@ public:
 	template <typename T> void set_program_rom_tag(T &&tag) { m_program_rom.set_tag(std::forward<T>(tag)); }
 	template <typename T> void set_data_rom_tag(T &&tag) { m_data_rom.set_tag(std::forward<T>(tag)); }
 
-	// TODO: confirm routing
-	DECLARE_INPUT_CHANGED_MEMBER(coin_irq) { m_isa->irq7_w(ASSERT_LINE); };
+	void vblank_w(int state);
 
 protected:
 	virtual void device_start() override ATTR_COLD;
@@ -122,6 +119,7 @@ private:
 	required_device<address_map_bank_device> m_bankdev;
 	required_device<tc0510nio_device> m_tc0510nio;
 	required_device<eeprom_serial_93cxx_device> m_eeprom;
+	required_device<taito_wolf_sound_device> m_sound;
 	required_ioport m_eepromin;
 	required_ioport m_eepromout;
 
@@ -151,10 +149,35 @@ isa16_taito_rom_disk::isa16_taito_rom_disk(const machine_config &mconfig, const 
 	, m_bankdev(*this, "bankdev")
 	, m_tc0510nio(*this, "tc0510nio")
 	, m_eeprom(*this, "eeprom")
+	, m_sound(*this, "taito_zoom")
 	, m_eepromin(*this, "EEPROMIN")
 	, m_eepromout(*this, "EEPROMOUT")
 {
 }
+
+// What the game stores itself when it finds no settings: factory settings, and the same three names in the
+// tables of all 13 stages. It would also open the test menu then.
+static constexpr auto pf2012_settings = [] ()
+{
+	std::array<u16, 0x100> result{ };
+	constexpr u16 settings[16] =
+	{
+		0x4154, 0x5449, 0x4a4f, 0x1211, 0x0011, 0x3030, 0x0000, 0x4401,
+		0x0140, 0x0050, 0x0402, 0x0102, 0x0202, 0x0000, 0x0000, 0xbe00
+	};
+	constexpr u16 scores[12] =
+	{
+		0x4154, 0x0049, 0x8ca0, 0x0000, // TAI  36000
+		0x4f54, 0x0043, 0x1940, 0x0001, // TOC  72000
+		0x524f, 0x0050, 0xa5e0, 0x0001  // ORP 108000
+	};
+	for (int n = 0; n < 16; n++)
+		result[n] = settings[n];
+	for (int n = 0; n < 13 * 12; n++)
+		result[16 + n] = scores[n % 12];
+	result[0xff] = 0x3300;
+	return result;
+}();
 
 void isa16_taito_rom_disk::device_add_mconfig(machine_config &config)
 {
@@ -171,11 +194,15 @@ void isa16_taito_rom_disk::device_add_mconfig(machine_config &config)
 
 	// TODO: verify erase/write times
 	EEPROM_93C66_16BIT(config, m_eeprom)
+		.default_data(pf2012_settings.data(), sizeof(pf2012_settings))
 		.erase_time(attotime::from_usec(250))
 		.write_time(attotime::from_usec(250));
 
+	SPEAKER(config, "speaker", 2).front();
 
-	// TODO: sound CPU et al.
+	TAITO_WOLF_SOUND(config, m_sound, 50_MHz_XTAL / 2); // no 25 MHz crystal in the list of parts
+	m_sound->add_route(0, "speaker", 1.0, 0);
+	m_sound->add_route(1, "speaker", 1.0, 1);
 }
 
 void isa16_taito_rom_disk::io_map(address_map &map)
@@ -185,26 +212,33 @@ void isa16_taito_rom_disk::io_map(address_map &map)
 	map(0x080, 0x081).rw(FUNC(isa16_taito_rom_disk::read_bank), FUNC(isa16_taito_rom_disk::write_bank));
 	// writes watchdog to port 1, in 8-bit fashion
 	map(0x200, 0x207).lrw8(
-		NAME([this] (offs_t offset) { m_isa->irq7_w(CLEAR_LINE); return m_tc0510nio->read(offset ^ 1); }),
+		NAME([this] (offs_t offset) {
+			if (!machine().side_effects_disabled())
+				m_isa->irq7_w(CLEAR_LINE); // see vblank_w
+			return m_tc0510nio->read(offset ^ 1);
+		}),
 		NAME([this] (offs_t offset, u8 data) { m_tc0510nio->write(offset ^ 1, data); })
 	);
 
-	//map(0x400, 0x4ff) sound CPU shared RAM?
+	map(0x400, 0x4ff).rw(m_sound, FUNC(taito_wolf_sound_device::shared_r), FUNC(taito_wolf_sound_device::shared_w));
 
 	map(0x600, 0x600).lw8(
 		NAME([this] (offs_t offset, u8 data) {
 			// 0x30 before showing 3dfx logo
 			// 0x3d in-game
 			// 0xf3 in service mode, 0xff when accessing sound volume/panning settings
+			// bit 0: low holds the sound board in reset
+			// bits 2 and 3: sound on, always changed together
 			logerror("Write %02x to $600\n", data);
+			m_sound->reset_w(BIT(data, 0));
+			m_sound->enable_w((data & 0x0c) == 0x0c);
 		})
 	);
 	map(0x601, 0x601).lrw8(
 		NAME([this] (offs_t offset) { return m_eepromin->read(); }),
 		NAME([this] (offs_t offset, u8 data) { m_eepromout->write(data, 0xff); })
 	);
-
-	//map(0x602, 0x603) to/from sound CPU
+	map(0x602, 0x603).w(m_sound, FUNC(taito_wolf_sound_device::volume_w));
 }
 
 void isa16_taito_rom_disk::bankdev_map(address_map &map)
@@ -223,6 +257,9 @@ void isa16_taito_rom_disk::bankdev_map(address_map &map)
 void isa16_taito_rom_disk::device_start()
 {
 	set_isa_device();
+
+	save_item(NAME(m_program_bank));
+	save_item(NAME(m_program_select));
 }
 
 void isa16_taito_rom_disk::device_reset()
@@ -266,80 +303,59 @@ void isa16_taito_rom_disk::nio3_w(u8 data)
 	logerror("NIO3 %02x state\n", data);
 }
 
-// TODO: reacts to each coin trigger
-// Game has individual coin counters, this rather looks an i2c/EEPROM serial protocol at bits 3-0?
 void isa16_taito_rom_disk::nio4_w(u8 data)
 {
-	logerror("NIO4 %02x state\n", data);
+	machine().bookkeeping().coin_lockout_w(0, BIT(~data, 0));
+	machine().bookkeeping().coin_lockout_w(1, BIT(~data, 1));
+	machine().bookkeeping().coin_counter_w(0, BIT(data, 2));
+	machine().bookkeeping().coin_counter_w(1, BIT(data, 3));
+}
+
+// One interrupt per picture. In Psychic Force 2012 its routine (at 671fd4) reads the coin and service switches,
+// counts the credits and gives the coin counters their pulses. A coin switch that stays closed for more than 30
+// interrupts is reported as jammed, and two seconds are 120 interrupts.
+// The game writes 0xc0 and 0 to 0xcd201 before it installs the routine, and 0x40 after that, as if to switch the
+// interrupt on. But by then this address is RAM: the boot ROM switches on 16 KB of shadow RAM at 0xcc000 for its
+// disk routines. So the interrupt has to be there without it.
+// The signal has to stay until it is acknowledged: at this moment the processor is often held up by the Voodoo,
+// whose queue is full until the buffers are swapped. Reading the switches is the first thing the routine does.
+// TODO: verify that, and whether the signal comes from the Voodoo or from the board's own video timing
+void isa16_taito_rom_disk::vblank_w(int state)
+{
+	if (state)
+		m_isa->irq7_w(ASSERT_LINE);
 }
 
 static INPUT_PORTS_START(pf2012)
 	PORT_START("IN0")
-	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1)
-	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(1)
-	PORT_BIT( 0x04, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(1)
+	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1) PORT_NAME("P1 Guard")
+	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(1) PORT_NAME("P1 Weak Attack")
+	PORT_BIT( 0x04, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(1) PORT_NAME("P1 Strong Attack")
 	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_START1 ) // marked as セレクト (Select) in test mode
-	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_COIN1 ) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(isa16_taito_rom_disk::coin_irq), 0)
+	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_COIN1 ) PORT_IMPULSE(3) // the game reports an error if it is held longer than half a second
 
 	PORT_START("IN1")
-	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(2)
-	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(2)
-	PORT_BIT( 0x04, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(2)
+	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(2) PORT_NAME("P2 Guard")
+	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(2) PORT_NAME("P2 Weak Attack")
+	PORT_BIT( 0x04, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(2) PORT_NAME("P2 Strong Attack")
 	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_START2 ) // as above
-	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_COIN2 ) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(isa16_taito_rom_disk::coin_irq), 0)
+	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_COIN2 ) PORT_IMPULSE(3)
 
 	PORT_START("IN2")
-	PORT_DIPNAME( 0x0001, 0x0001, "IN2" )
-	PORT_DIPSETTING(      0x0001, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0002, 0x0002, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0002, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0004, 0x0004, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0004, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0008, 0x0008, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0008, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0010, 0x0010, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0010, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
+	PORT_BIT( 0x1f, IP_ACTIVE_LOW, IPT_UNKNOWN ) // the game doesn't use these
 	// service mode doesn't explicitly tell, but goes service sw error if left on during boot
-	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_SERVICE1 ) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(isa16_taito_rom_disk::coin_irq), 0)
+	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_SERVICE1 )
 	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_TILT )
 	PORT_SERVICE( 0x80, IP_ACTIVE_LOW )
 
-	PORT_START("IN3")
-	PORT_DIPNAME( 0x0001, 0x0001, "IN3" )
-	PORT_DIPSETTING(      0x0001, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0002, 0x0002, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0002, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0004, 0x0004, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0004, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0008, 0x0008, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0008, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0010, 0x0010, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0010, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0020, 0x0020, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0020, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0040, 0x0040, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0040, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0080, 0x0080, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0080, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( On ) )
+	PORT_START("IN3") // never read
+	PORT_BIT( 0xff, IP_ACTIVE_LOW, IPT_UNKNOWN )
 
 	PORT_START("IN7")
 	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_JOYSTICK_UP ) PORT_PLAYER(1)
@@ -393,6 +409,13 @@ private:
 	void remap(int space_id, offs_t start, offs_t end) override;
 
 	void device_map(address_map &map) ATTR_COLD;
+
+	void rtc_wait();
+	u8 rtc_data_r();
+	void rtc_data_w(u8 data);
+	void rtc_address_w(u8 data);
+
+	required_device<cpu_device> m_maincpu;
 };
 
 DEFINE_DEVICE_TYPE(ISA16_P5TXLA_MB, isa16_p5txla_mb, "isa16_p5txla_mb", "ISA16 P5TX-LA Virtual MB resources")
@@ -402,6 +425,7 @@ isa16_p5txla_mb::isa16_p5txla_mb(const machine_config &mconfig, const char *tag,
 	, device_isa16_card_interface(mconfig, *this)
 	, m_rtc(*this, "rtc")
 	, m_kbdc(*this, "kbdc")
+	, m_maincpu(*this, ":maincpu")
 {
 }
 
@@ -412,6 +436,7 @@ void isa16_p5txla_mb::device_add_mconfig(machine_config &config)
 	DS12885(config, m_rtc, 32.768_kHz_XTAL);
 	//m_rtc->irq().set(m_pic8259_2, FUNC(pic8259_device::ir0_w));
 	m_rtc->set_century_index(0x32);
+	m_rtc->set_24hrs(true); // the BIOS switches to this without converting the hour
 
 	KBDC8042(config, m_kbdc);
 	m_kbdc->set_keyboard_type(kbdc8042_device::KBDC8042_STANDARD);
@@ -442,8 +467,35 @@ void isa16_p5txla_mb::remap(int space_id, offs_t start, offs_t end)
 void isa16_p5txla_mb::device_map(address_map &map)
 {
 	map(0x00, 0x0f).rw(m_kbdc, FUNC(kbdc8042_device::data_r), FUNC(kbdc8042_device::data_w));
-	map(0x10, 0x1f).w(m_rtc, FUNC(mc146818_device::address_w)).umask32(0x00ff00ff);
-	map(0x10, 0x1f).rw(m_rtc, FUNC(mc146818_device::data_r), FUNC(mc146818_device::data_w)).umask32(0xff00ff00);
+	map(0x10, 0x1f).w(FUNC(isa16_p5txla_mb::rtc_address_w)).umask32(0x00ff00ff);
+	map(0x10, 0x1f).rw(FUNC(isa16_p5txla_mb::rtc_data_r), FUNC(isa16_p5txla_mb::rtc_data_w)).umask32(0xff00ff00);
+}
+
+// These ports are as slow as the ISA bus. When it starts, the BIOS waits for the next second by reading the RTC up to
+// 1310720 times. That is far more than a second on the real thing, but was less in the emulation, so that it usually
+// gave up and left the PC's time at 0:00.
+void isa16_p5txla_mb::rtc_wait()
+{
+	if (!machine().side_effects_disabled())
+		m_maincpu->eat_cycles(m_maincpu->attotime_to_cycles(attotime::from_usec(1)));
+}
+
+u8 isa16_p5txla_mb::rtc_data_r()
+{
+	rtc_wait();
+	return m_rtc->data_r();
+}
+
+void isa16_p5txla_mb::rtc_data_w(u8 data)
+{
+	rtc_wait();
+	m_rtc->data_w(data);
+}
+
+void isa16_p5txla_mb::rtc_address_w(u8 data)
+{
+	rtc_wait();
+	m_rtc->address_w(data);
 }
 
 namespace {
@@ -488,45 +540,55 @@ protected:
 private:
 	static void romdisk_config(device_t *device);
 
+	virtual void video_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
+	void vga_pass_w(int state) { m_vga_pass = state; }
 	u32 screen_update( screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect );
+
+	int m_vga_pass = 0;
+	bitmap_rgb32 m_boot_bitmap;
 };
+
+void taitowlf_state::video_start()
+{
+	// the picture that is shown until the game switches to the Voodoo: 512x240 pixels, bits 0 to 2 are the
+	// TAITO WOLF logo, bits 4 to 6 a test pattern
+	// TODO: palette colour routing (the ROM only uses red and white in both pictures)
+	m_boot_bitmap.allocate(512, 240);
+	u8 const *const rom = memregion("bootscreen")->base();
+	for (int y = 0; y < 240; y++)
+	{
+		for (int x = 0; x < 512; x++)
+		{
+			u8 const pen = rom[y * 512 + x];
+			m_boot_bitmap.pix(y, x) = rgb_t(pal1bit(BIT(pen, 0)), pal1bit(BIT(pen, 1)), pal1bit(BIT(pen, 2)));
+		}
+	}
+
+	save_item(NAME(m_vga_pass));
+}
+
+void taitowlf_state::machine_reset()
+{
+	m_vga_pass = 0;
+}
 
 u32 taitowlf_state::screen_update( screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect )
 {
-// TODO: debug code for bootscreen, ISA card sub-device
-// Also fixed area, not worth decoding more than once (bitmap_device?)
-#if 0
-	static bool enable_switch = 1;
-	// bits 0-2 TAITOWOLF splash screen, bits 4-6 cross hatch
-	static u8 base_pen = 0;
-	const u8 *bootscreen_rom = memregion("bootscreen")->base();
-
-	if (machine().input().code_pressed_once(KEYCODE_Z))
-		enable_switch ^= 1;
-
-	if (machine().input().code_pressed_once(KEYCODE_X))
-		base_pen ^= 4;
-
-	if (enable_switch)
+	if (!m_vga_pass)
 	{
+		// the game sets up the Voodoo's resolution before it switches over
+		rectangle const &visible = screen.visible_area();
 		for (int y = cliprect.min_y; y <= cliprect.max_y; y++)
 		{
+			u32 const *const source = &m_boot_bitmap.pix((y - visible.min_y) * 240 / visible.height());
+			u32 *const dest = &bitmap.pix(y);
 			for (int x = cliprect.min_x; x <= cliprect.max_x; x++)
-			{
-				const u8 pen = bootscreen_rom[y * 512 + x];
-				// TODO: palette color routing (game barely uses red and white in both screens)
-				const u32 to_rgb = rgb_t(
-					pal1bit(BIT(pen, 0 + base_pen)),
-					pal1bit(BIT(pen, 1 + base_pen)),
-					pal1bit(BIT(pen, 2 + base_pen))
-				);
-				bitmap.pix(y, x) = to_rgb;
-			}
+				dest[x] = source[(x - visible.min_x) * 512 / visible.width()];
 		}
-
 		return 0;
 	}
-#endif
 
 	return m_voodoo->screen_update(screen, bitmap, cliprect);
 }
@@ -569,6 +631,8 @@ void p5txla_state::winbond_superio_config(device_t *device)
 	w83877tf_device &winb = *downcast<w83877tf_device *>(device);
 	winb.set_por_hefras(1);
 	winb.set_por_hefere(1);
+	// definitely wants '0' to avoid LPT/COM conflicts at POST
+	winb.set_por_pnpcvs(0);
 	winb.irq1().set(":pci:07.0", FUNC(i82371sb_isa_device::pc_irq1_w));
 	winb.irq8().set(":pci:07.0", FUNC(i82371sb_isa_device::pc_irq8n_w));
 	winb.irq9().set(":pci:07.0", FUNC(i82371sb_isa_device::pc_irq9_w));
@@ -644,6 +708,10 @@ void taitowlf_state::taitowlf(machine_config &config)
 	p5txla_state::p5txla(config);
 
 	m_maincpu->set_clock(200'000'000);
+	m_maincpu->set_recompiler(true);
+
+	// the PC and the sound board exchange messages through shared memory
+	config.set_maximum_quantum(attotime::from_hz(10000));
 
 	// FIXME: determine ISA bus clock
 	ISA16_SLOT(config, "board3", 0, "pci:07.0:isabus", isa_internal_devices, "taito_romdisk", true).set_option_machine_config("taito_romdisk", romdisk_config);
@@ -654,9 +722,15 @@ void taitowlf_state::taitowlf(machine_config &config)
 	m_voodoo->set_fbmem(2);
 	m_voodoo->set_tmumem(4, 0);
 	m_voodoo->set_status_cycles(1000);
+	subdevice<generic_voodoo_device>(PCI_VIDEO_ID ":voodoo")->vgapass_callback().set(FUNC(taitowlf_state::vga_pass_w));
+	// The game sets the video clock in the ICS5342 to 27 / 3 / 8 times the crystal, and the dots take two of these.
+	// With 512 x 263 dots, this makes 59.81 Hz.
+	generic_voodoo_device &voodoo(*subdevice<generic_voodoo_device>(PCI_VIDEO_ID ":voodoo"));
+	voodoo.set_dot_clock(14.318181_MHz_XTAL * 9 / 16);
+	voodoo.vblank_callback().set("board3:taito_romdisk", FUNC(isa16_taito_rom_disk::vblank_w));
 
-	// TODO: displays bootscreen ROM contents (512x240 8bpp) while the board is in vga_pass off state
-	// This is provided by one of the CPLDs that is on the Taito PCB stack, CRTC values needs to be verified in this state
+	// While the Voodoo isn't switched on, one of the CPLDs of the Taito board shows the picture in the bootscreen ROM
+	// TODO: its timing is unknown
 	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
 	m_screen->set_refresh_hz(57);
 	m_screen->set_size(800, 262);
@@ -690,13 +764,13 @@ ROM_START(pf2012)
 	ROM_LOAD("e59-07.u22", 0x3000000, 0x800000, CRC(1f0ddcdc) SHA1(72ffe08f5effab093bdfe9863f8a11f80e914272) )
 	ROM_LOAD("e59-08.u25", 0x3800000, 0x800000, CRC(8db38ffd) SHA1(4b71ea86fb774ba6a8ac45abf4191af64af007e7) )
 
-	ROM_REGION(0x180000, "board3:taito_zoom:mn10200", 0) // MN10200 program
-	ROM_LOAD("e59-12.u13", 0x000000, 0x80000, CRC(9a473a7e) SHA1(b0ec7b0ae2b33a32da98899aa79d44e8e318ceb7) )
-	ROM_LOAD("e59-13.u15", 0x080000, 0x80000, CRC(77719880) SHA1(8382dd2dfb0dae60a3831ed6d3ff08539e2d94eb) )
-	ROM_LOAD("e59-14.u14", 0x100000, 0x40000, CRC(d440887c) SHA1(d965871860d757bc9111e9adb2303a633c662d6b) )
-	ROM_LOAD("e59-15.u16", 0x140000, 0x40000, CRC(eae8e523) SHA1(8a054d3ded7248a7906c4f0bec755ddce53e2023) )
+	ROM_REGION16_LE(0x180000, "board3:taito_romdisk:taito_zoom:mn10200", 0) // MN10200 program and songs
+	ROM_LOAD16_BYTE("e59-12.u13", 0x000000, 0x80000, CRC(9a473a7e) SHA1(b0ec7b0ae2b33a32da98899aa79d44e8e318ceb7) )
+	ROM_LOAD16_BYTE("e59-13.u15", 0x000001, 0x80000, CRC(77719880) SHA1(8382dd2dfb0dae60a3831ed6d3ff08539e2d94eb) )
+	ROM_LOAD16_BYTE("e59-14.u14", 0x100000, 0x40000, CRC(d440887c) SHA1(d965871860d757bc9111e9adb2303a633c662d6b) )
+	ROM_LOAD16_BYTE("e59-15.u16", 0x100001, 0x40000, CRC(eae8e523) SHA1(8a054d3ded7248a7906c4f0bec755ddce53e2023) )
 
-	ROM_REGION(0x1400000, "board3:taito_zoom:zsg2", 0) // ZOOM sample data
+	ROM_REGION32_LE(0x1400000, "board3:taito_romdisk:taito_zoom:zsg2", 0) // ZOOM sample data, in banks of 1 MB
 	ROM_LOAD("e59-09.u29", 0x0000000, 0x800000, CRC(d0da5c50) SHA1(56fb3c38f35244720d32a44fed28e6b58c7851f7) )
 	ROM_LOAD("e59-10.u32", 0x0800000, 0x800000, CRC(4c0e0a5c) SHA1(6454befa3a1dd532eb2a760129dcd7e611508730) )
 	ROM_LOAD("e59-11.u33", 0x1000000, 0x400000, CRC(c90a896d) SHA1(2b62992f20e4ca9634e7953fe2c553906de44f04) )
@@ -712,4 +786,4 @@ ROM_END
 
 COMP(1997, p5txla, 0,   0, p5txla, 0, p5txla_state,   empty_init, "ECS",    "P5TX-LA (i430TX)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND)
 
-GAME(1998, pf2012, 0,   taitowlf,  0, taitowlf_state, empty_init, ROT0, "Taito",  "Psychic Force 2012 (Ver 2.04J)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND) // 1998/05/07 18:30:00
+GAME(1998, pf2012, 0,   taitowlf,  0, taitowlf_state, empty_init, ROT0, "Taito",  "Psychic Force 2012 (Ver 2.04J)", MACHINE_SUPPORTS_SAVE) // 1998/05/07 18:30:00

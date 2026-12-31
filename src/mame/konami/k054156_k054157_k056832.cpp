@@ -167,6 +167,7 @@ ones.  The other 7 words are ignored.  Global scrollx is ignored.
 #include "emu.h"
 #include "k054156_k054157_k056832.h"
 #include "konami_helper.h"
+#include "screen.h"
 
 #define VERBOSE 0
 #include "logmacro.h"
@@ -421,6 +422,7 @@ void k056832_device::create_tilemaps()
 		m_pixmap[i] = &tmap->pixmap();
 
 		tmap->set_transparent_pen(0);
+		m_page_pen_split[i] = -1;
 	}
 }
 
@@ -772,19 +774,37 @@ u32 k056832_device::k_5bpp_rom_long_r(offs_t offset, u32 mem_mask)
 	return 0;
 }
 
-u32 k056832_device::k_6bpp_rom_long_r(offs_t offset, u32 mem_mask)
+// The ROM window of System GX, for the mask ROM check of the test menus. Register 1a selects 256 of the
+// 65536 tiles, and the tile banks of the board apply to them. The ROMs are 16 bits wide, and there are
+// two words for the 8 pixels of an address: the first read of a byte returns the one from the first
+// word, the second read the one from the second word.
+u32 k056832_device::gx_rom_long_r(offs_t offset, u32 mem_mask, const s32 *tilebanks)
 {
-	if (mem_mask == 0xff000000)
-		return rom_read_b(offset * 4, 4, 6, 0) << 24;
-	else if (mem_mask == 0x00ff0000)
-		return rom_read_b(offset * 4 + 1, 4, 6, 0) << 16;
-	else if (mem_mask == 0x0000ff00)
-		return rom_read_b(offset * 4 + 2, 4, 6, 0) << 8;
-	else if (mem_mask == 0x000000ff)
-		return rom_read_b(offset * 4 + 3, 4, 6, 0);
-	else
-		LOG("%s Non-byte read of tilemap ROM (mask=%x)\n", machine().describe_context(), mem_mask);
-	return 0;
+	// position of each byte in the data of 8 pixels, for the first and the second read
+	static constexpr s8 POSITION[3][4][2] =
+	{
+		{ { 0, 2 }, { 1, 3 }, { 4, -1 }, { -1, -1 } }, // up to 5bpp
+		{ { 0, 2 }, { 1, 3 }, { 4,  5 }, { -1, -1 } }, // 6bpp
+		{ { 0, 4 }, { 2, 6 }, { 1,  5 }, {  3,  7 } }  // 8bpp
+	};
+	int const bpp = gfx(0)->depth() == 256 ? 8 : gfx(0)->depth() == 64 ? 6 : gfx(0)->depth() == 32 ? 5 : 4;
+	int const window = m_regs[0x1a] & 0xff;
+	u32 const base = (((tilebanks[window >> 5] << 5) | (window & 0x1f)) * 0x800 + offset) * bpp;
+
+	u32 result = 0;
+	for (int i = 0; i < 4; i++)
+	{
+		int const shift = 24 - i * 8;
+		if ((mem_mask >> shift) & 0xff)
+		{
+			int const pos = POSITION[(bpp == 8) ? 2 : (bpp == 6) ? 1 : 0][i][m_rom_half ? 1 : 0];
+			if (pos >= 0 && pos < bpp)
+				result |= u32(m_rombase[(base + pos) % m_rombase.length()]) << shift;
+		}
+	}
+	if (!machine().side_effects_disabled())
+		m_rom_half = 1;
+	return result;
 }
 
 u8 k056832_device::konmedal_rom_r(offs_t offset)
@@ -1306,7 +1326,7 @@ int k056832_device::update_linemap(int page)
 }
 
 template<class BitmapClass>
-void k056832_device::tilemap_draw_common(screen_device &screen, BitmapClass &bitmap, const rectangle &cliprect, int layer, u32 flags, u32 priority)
+void k056832_device::tilemap_draw_common(screen_device &screen, BitmapClass &bitmap, const rectangle &cliprect, int layer, u32 flags, u32 priority, u8 priority_mask)
 {
 	u32 last_dx, last_visible, new_colorbase, last_active;
 	int sx, sy, ay, tx, ty, width, height;
@@ -1400,34 +1420,41 @@ void k056832_device::tilemap_draw_common(screen_device &screen, BitmapClass &bit
 	if (flipy)
 		sdat_adv = -sdat_adv;
 
-	/*
+#if 0
 	if (scrollmode == 2)
 	{
-	    printf("%08x    %08x    %08x\n",layer,scrollbank<<12,m_lsram_page[layer][1]>>1);
-	    printf("\n000-100:\n");
-	    for (int zz=0x000; zz<0x100; zz++)
-	        printf("%04x    ",m_videoram[(scrollbank<<12)+(m_lsram_page[layer][1]>>1)+zz]);
-	    printf("\n100-200:\n");
-	    for (int zz=0x100; zz<0x200; zz++)
-	        printf("%04x    ",m_videoram[(scrollbank<<12)+(m_lsram_page[layer][1]>>1)+zz]);
-	    printf("\n200-300:\n");
-	    for (int zz=0x200; zz<0x300; zz++)
-	        printf("%04x    ",m_videoram[(scrollbank<<12)+(m_lsram_page[layer][1]>>1)+zz]);
-	    printf("\n300-400:\n");
-	    for (int zz=0x300; zz<0x400; zz++)
-	        printf("%04x    ",m_videoram[(scrollbank<<12)+(m_lsram_page[layer][1]>>1)+zz]);
-	    printf("\nend\n");
+		printf("%08x    %08x    %08x\n", layer, scrollbank << 12, m_lsram_page[layer][1] >> 1);
+		printf("\n000-100:\n");
+		for (int zz = 0x000; zz < 0x100; zz++)
+			printf("%04x    ", m_videoram[(scrollbank << 12) + (m_lsram_page[layer][1] >> 1) + zz]);
+		printf("\n100-200:\n");
+		for (int zz = 0x100; zz < 0x200; zz++)
+			printf("%04x    ", m_videoram[(scrollbank << 12) + (m_lsram_page[layer][1] >> 1) + zz]);
+		printf("\n200-300:\n");
+		for (int zz = 0x200; zz < 0x300; zz++)
+			printf("%04x    ", m_videoram[(scrollbank << 12) + (m_lsram_page[layer][1] >> 1) + zz]);
+		printf("\n300-400:\n");
+		for (int zz = 0x300; zz < 0x400; zz++)
+			printf("%04x    ", m_videoram[(scrollbank << 12) + (m_lsram_page[layer][1] >> 1) + zz]);
+		printf("\nend\n");
 	}
-	*/
+#endif
 
 	last_active = m_active_layer;
 	new_colorbase = (m_k055555 != nullptr) ? m_k055555->K055555_get_palette_index(layer) : 0;
+
+	// The tilemap core flips each page around the visible area's center.  Use
+	// the same origin for page clipping and scroll-table addressing (fixes glitches
+	// in Martial Champion and Metamorphic Force).
+	const int page_scrolly = flipy
+			? (ay + screen.visible_area().top() + screen.visible_area().bottom() + 1 + height - K056832_PAGE_HEIGHT) % height
+			: ay;
 
 	for (r = 0; r < rowspan; r++)
 	{
 		if (rowspan > 1)
 		{
-			sy = ay;
+			sy = page_scrolly;
 			ty = r * K056832_PAGE_HEIGHT;
 
 			if (!flipy)
@@ -1581,7 +1608,7 @@ void k056832_device::tilemap_draw_common(screen_device &screen, BitmapClass &bit
 				if (last_dx == dx)
 				{
 					if (last_visible)
-						tmap->draw(screen, bitmap, drawrect, flags, priority);
+						tmap->draw(screen, bitmap, drawrect, flags, priority, priority_mask);
 					continue;
 				}
 				last_dx = dx;
@@ -1637,7 +1664,7 @@ void k056832_device::tilemap_draw_common(screen_device &screen, BitmapClass &bit
 					drawrect.max_x = cliprect.max_x;
 
 				tmap->set_scrollx(0, dx);
-				tmap->draw(screen, bitmap, drawrect, flags, priority);
+				tmap->draw(screen, bitmap, drawrect, flags, priority, priority_mask);
 
 			} // end of line loop
 		} // end of column loop
@@ -1646,14 +1673,36 @@ void k056832_device::tilemap_draw_common(screen_device &screen, BitmapClass &bit
 	m_active_layer = last_active;
 }
 
-void k056832_device::tilemap_draw(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, int layer, u32 flags, u32 priority)
+void k056832_device::tilemap_draw(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect, int layer, u32 flags, u32 priority, u8 priority_mask)
 {
-	tilemap_draw_common(screen, bitmap, cliprect, layer, flags, priority);
+	tilemap_draw_common(screen, bitmap, cliprect, layer, flags, priority, priority_mask);
 }
 
-void k056832_device::tilemap_draw(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int layer, u32 flags, u32 priority)
+// Split each layer's pens between tilemap layers 0 and 1 (Konami GX's K055555 COLPRI)
+u8 k056832_device::set_pen_split(const int (&threshold)[4], const u8 (&penmask)[4])
 {
-	tilemap_draw_common(screen, bitmap, cliprect, layer, flags, priority);
+	u8 split_layers = 0;
+	for (int i = 0; i < K056832_PAGE_COUNT; i++)
+	{
+		const int layer = m_layer_association ? m_layer_assoc_with_page[i] : -1;
+		const s32 split = (layer >= 0 && threshold[layer] >= 0) ? ((penmask[layer] << 8) | threshold[layer]) : -1;
+		if (split >= 0)
+			split_layers |= 1 << layer;
+		if (split == m_page_pen_split[i])
+			continue;
+		m_page_pen_split[i] = split;
+		for (pen_t pen = 1; pen < 256; pen++)
+		{
+			const bool back = split >= 0 && int(pen & penmask[layer]) <= threshold[layer];
+			m_tilemap[i]->map_pen_to_layer(0, pen, back ? TILEMAP_PIXEL_LAYER1 : TILEMAP_PIXEL_LAYER0);
+		}
+	}
+	return split_layers;
+}
+
+void k056832_device::tilemap_draw(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, int layer, u32 flags, u32 priority, u8 priority_mask)
+{
+	tilemap_draw_common(screen, bitmap, cliprect, layer, flags, priority, priority_mask);
 }
 
 
@@ -1935,6 +1984,10 @@ void k056832_device::tilemap_draw_dj(screen_device &screen, bitmap_rgb32 &bitmap
 void k056832_device::set_layer_association(int status)
 {
 	m_default_layer_association = status;
+
+	// the page layout depends on it, and a load recomputes it
+	if (started())
+		update_page_layout();
 }
 
 

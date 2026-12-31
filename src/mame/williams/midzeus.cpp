@@ -28,6 +28,7 @@ The Grid         v1.2   10/18/2000
 
 #include "emu.h"
 
+#include "midway_shifter.h"
 #include "midzeus.h"
 
 #include "dcs.h"
@@ -99,6 +100,9 @@ protected:
 
 	virtual void video_start() override ATTR_COLD {}
 
+	// vsync comes from the Zeus 2 device, not the driver
+	virtual void rearm_vsync() override { }
+
 	uint32_t disk_asic_r(offs_t offset);
 	void disk_asic_w(offs_t offset, uint32_t data);
 
@@ -151,11 +155,18 @@ protected:
 		save_item(NAME(m_keypad_select));
 		save_item(NAME(m_crusnexo_leds_select));
 	}
+	virtual void machine_reset() override ATTR_COLD
+	{
+		check_wheel_calibration();
+		midzeus2_state::machine_reset();
+	}
+
 
 private:
 	uint32_t crusnexo_leds_r(offs_t offset);
 	void crusnexo_leds_w(offs_t offset, uint32_t data);
 	void keypad_select_w(offs_t offset, uint32_t data);
+	void check_wheel_calibration();
 	uint32_t analog_r(offs_t offset);
 	void analog_w(uint32_t data);
 
@@ -211,7 +222,7 @@ void midzeus_state::machine_start()
 	m_timer[0] = machine().scheduler().timer_alloc(timer_expired_delegate());
 	m_timer[1] = machine().scheduler().timer_alloc(timer_expired_delegate());
 
-	m_display_irq_off_timer = timer_alloc(FUNC(midzeus_state::display_irq_off), this);
+	m_vsync_start_timer = timer_alloc(FUNC(midzeus_state::vsync_start), this);
 
 	save_item(NAME(m_disk_asic_jr));
 	save_item(NAME(m_cmos_protected));
@@ -240,25 +251,47 @@ void midzeus_state::machine_reset()
 	m_cmos_protected = true;
 	memset(m_disk_asic_jr, 0x0, 0x10 * 4);
 	m_disk_asic_jr[6] = 0xa0; // Rev3 Athens
+
+	rearm_vsync();
 }
 
 
 
 /*************************************
  *
- *  Display interrupt generation
+ *  Vertical sync generation
  *
  *************************************/
 
-TIMER_CALLBACK_MEMBER(midzeus_state::display_irq_off)
+// Vertical sync is reg 0xC8's high half, not the end of active video.  mk4 and invasn test the line
+// counter for equality with 256, so raising the interrupt there loses the background.
+attotime midzeus_state::time_until_vsync() const
 {
-	m_maincpu->set_input_line(TMS320C3X_IRQ0, CLEAR_LINE);
+	uint32_t const line = m_zeusbase[0xc8] >> 16;
+	if (line > m_screen->visible_area().max_y && line < m_screen->height())
+		return m_screen->time_until_pos(line);
+	return m_screen->time_until_vblank_start();
 }
 
-INTERRUPT_GEN_MEMBER(midzeus_state::display_irq)
+// Vertical sync in, IRQ0 out, for both generations.  IRQ0 is level-sensitive with ST bit 14 clear,
+// so holding it re-enters the handler and a zero-width pulse is not allowed; two clocks is the
+// width the driver's own off-timer used.
+void midzeus_state::vsync_changed(int state)
 {
-	m_maincpu->set_input_line(TMS320C3X_IRQ0, ASSERT_LINE);
-	m_display_irq_off_timer->adjust(attotime::from_hz(30000000));
+	if (state)
+		m_maincpu->pulse_input_line(TMS320C3X_IRQ0, m_maincpu->clocks_to_attotime(2));
+}
+
+// Zeus 1's vsync generator; Zeus 2 has one in the device, so midzeus2_state overrides this away.
+void midzeus_state::rearm_vsync()
+{
+	m_vsync_start_timer->adjust(time_until_vsync());
+}
+
+TIMER_CALLBACK_MEMBER(midzeus_state::vsync_start)
+{
+	vsync_changed(ASSERT_LINE);
+	rearm_vsync();
 }
 
 void midzeus2_state::zeus_irq(int state)
@@ -621,10 +654,11 @@ uint32_t midzeus_state::tms320c32_control_r(offs_t offset)
 	// watch for accesses to the timers
 	if (offset == 0x24 || offset == 0x34)
 	{
-		// timer is clocked at 100ns
+		// CLKSRC in the timer's control register selects the internal clock, H1/2 = CLKIN/4;
+		// the external TCLK rate is unknown, so keep the 100ns the driver has always assumed
 		int const which = (offset >> 4) & 1;
-		int32_t const result = (m_timer[which]->elapsed() * 10000000).as_double();
-		return result;
+		uint32_t const rate = BIT(m_tms320c32_control[offset - 4], 9) ? m_maincpu->unscaled_clock() / 4 : 10000000;
+		return m_timer[which]->elapsed().as_ticks(rate);
 	}
 
 	// log anything else except the memory control register
@@ -712,6 +746,39 @@ uint32_t thegrid_state::trackball_r(offs_t offset)
  *  Analog input handling
  *
  *************************************/
+
+// At the first start, the game asks for the wheel in the middle, on the left and on the right, and
+// takes whatever it reads.  If the wheel isn't turned, the smallest movement counts as full lock from
+// then on.  The travel of MAME's wheel is known, so an impossible calibration can be put right.
+void crusnexo_state::check_wheel_calibration()
+{
+	enum { VERSION = 0, LEFT = 4, RIGHT = 5, CENTER = 6, CHECKSUM = 55 };
+
+	auto const get = [this] (int which) { return int(m_m48t35->read(which * 4 + 3)); };
+	auto const set =
+			[this, &get] (int which, int value)
+			{
+				// a plain sum of the bytes, low byte first
+				int const sum = (get(CHECKSUM) | (get(CHECKSUM + 1) << 8)) + value - get(which);
+				m_m48t35->write(CHECKSUM * 4 + 3, uint8_t(sum));
+				m_m48t35->write((CHECKSUM + 1) * 4 + 3, uint8_t(sum >> 8));
+				m_m48t35->write(which * 4 + 3, uint8_t(value));
+			};
+
+	// not set up yet, or another version of the game
+	if (get(VERSION) != 0x24)
+		return;
+
+	bool const centered = (get(CENTER) >= 0x60) && (get(CENTER) < 0xa0);
+	if (centered && (std::abs(get(RIGHT) - get(LEFT)) >= 0x60))
+		return;
+
+	logerror("Wheel calibration %02x %02x %02x is impossible, corrected\n", get(LEFT), get(CENTER), get(RIGHT));
+	set(LEFT, 0x0f);
+	set(RIGHT, 0xed);
+	set(CENTER, 0x7d);
+}
+
 
 uint32_t crusnexo_state::analog_r(offs_t offset)
 {
@@ -843,6 +910,14 @@ void midzeus_state::zeus_map(address_map &map)
 void invasnab_state::invasnab_map(address_map &map)
 {
 	zeus_map(map);
+
+	// The main RAM repeats up to 0x3fffff.  In the last stage, a tank with a human can be broken by an
+	// alien's shot.  The game then thanks player -1 and takes the word before its table of players for
+	// a pointer, 0x050900.  From unmapped memory it reads ones and looks for the end of the text for
+	// ever.  In the mirror it finds 0x6a00000f, an empty text, and goes on.  That the board decodes
+	// it like this is deduced from the game, not measured.
+	map(0x000000, 0x03ffff).mirror(0x3c0000).ram().share(m_ram_base);
+
 	map(0x9c0000, 0x9c0000).rw(FUNC(invasnab_state::invasn_gun_r), FUNC(invasnab_state::invasn_gun_w));
 }
 
@@ -1212,14 +1287,22 @@ static INPUT_PORTS_START( crusnexo )
 	PORT_BIT( 0x0020, IP_ACTIVE_LOW, IPT_BUTTON8 ) PORT_NAME("View 2")   // View 2
 	PORT_BIT( 0x0040, IP_ACTIVE_LOW, IPT_BUTTON9 ) PORT_NAME("View 3")   // View 3
 	PORT_BIT( 0x0080, IP_ACTIVE_LOW, IPT_BUTTON10 ) PORT_NAME("View 4")  // View 4
-	PORT_BIT( 0x0100, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_NAME("1st Gear") // Gear 1
-	PORT_BIT( 0x0200, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_NAME("2nd Gear") // Gear 2
-	PORT_BIT( 0x0400, IP_ACTIVE_LOW, IPT_BUTTON4 ) PORT_NAME("3rd Gear") // Gear 3
-	PORT_BIT( 0x0800, IP_ACTIVE_LOW, IPT_BUTTON5 ) PORT_NAME("4th Gear") // Gear 4
+	PORT_BIT( 0x0f00, IP_ACTIVE_HIGH, IPT_CUSTOM ) PORT_CUSTOM_DEVICE_MEMBER("shifter", FUNC(midway_shifter_device::gears_r)) // Gears 1-4
 	PORT_BIT( 0x1000, IP_ACTIVE_LOW, IPT_UNKNOWN )                       // Not Used
 	PORT_BIT( 0x2000, IP_ACTIVE_LOW, IPT_UNKNOWN )                       // Not Used
 	PORT_BIT( 0x4000, IP_ACTIVE_LOW, IPT_UNKNOWN )                       // Not Used
 	PORT_BIT( 0x8000, IP_ACTIVE_LOW, IPT_UNKNOWN )
+
+	PORT_INCLUDE( midway_shifter )
+
+	PORT_START("GEARS")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("1st Gear") PORT_CONDITION("CONF", 0x04, EQUALS, 0x00) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::gear_button), 1)
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("2nd Gear") PORT_CONDITION("CONF", 0x04, EQUALS, 0x00) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::gear_button), 2)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_BUTTON4 ) PORT_NAME("3rd Gear") PORT_CONDITION("CONF", 0x04, EQUALS, 0x00) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::gear_button), 3)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("4th Gear") PORT_CONDITION("CONF", 0x04, EQUALS, 0x00) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::gear_button), 4)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_BUTTON11 ) PORT_NAME("Neutral Gear") PORT_CONDITION("CONF", 0x07, EQUALS, 0x01) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::gear_button), 0)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_BUTTON12 ) PORT_NAME("Shift Down") PORT_CONDITION("CONF", 0x04, EQUALS, 0x04) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::shift_button), 0)
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_BUTTON11 ) PORT_NAME("Shift Up") PORT_CONDITION("CONF", 0x04, EQUALS, 0x04) PORT_CHANGED_MEMBER("shifter", FUNC(midway_shifter_device::shift_button), 1)
 
 	PORT_START("IN2")
 	PORT_BIT( 0x0007, IP_ACTIVE_HIGH, IPT_CUSTOM) PORT_CUSTOM_MEMBER(FUNC(crusnexo_state::keypad_r))
@@ -1325,9 +1408,9 @@ static INPUT_PORTS_START( thegrid )
 	PORT_BIT( 0x0002, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN  ) PORT_PLAYER(1) PORT_8WAY // Not Used
 	PORT_BIT( 0x0004, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT  ) PORT_PLAYER(1) PORT_8WAY // Not Used
 	PORT_BIT( 0x0008, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_PLAYER(1) PORT_8WAY // Not Used
-	PORT_BIT( 0x0010, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(1) // Trigger
-	PORT_BIT( 0x0020, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(1) // Fire
-	PORT_BIT( 0x0040, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1) // Action
+	PORT_BIT( 0x0010, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(1) PORT_NAME("P1 Super Move") // Trigger
+	PORT_BIT( 0x0020, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(1) PORT_NAME("P1 Fire") // Fire
+	PORT_BIT( 0x0040, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(1) PORT_NAME("P1 Jump") // Action
 	PORT_BIT( 0x0080, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x0100, IP_ACTIVE_LOW, IPT_JOYSTICK_UP    ) PORT_PLAYER(2) PORT_8WAY // No Connection
 	PORT_BIT( 0x0200, IP_ACTIVE_LOW, IPT_JOYSTICK_DOWN  ) PORT_PLAYER(2) PORT_8WAY // No Connection
@@ -1343,10 +1426,10 @@ static INPUT_PORTS_START( thegrid )
 	PORT_BIT( 0xff00, IP_ACTIVE_LOW, IPT_UNUSED )
 
 	PORT_START("49WAYX")
-	PORT_BIT( 0xff, 0x38, IPT_AD_STICK_X ) PORT_MINMAX(0x00,0x6f) PORT_SENSITIVITY(100) PORT_KEYDELTA(10) PORT_REVERSE
+	PORT_BIT( 0xff, 0x38, IPT_AD_STICK_X ) PORT_MINMAX(0x00,0x6f) PORT_SENSITIVITY(100) PORT_KEYDELTA(10) PORT_REVERSE PORT_CODE(JOYCODE_X) // not the mouse, that turns
 
 	PORT_START("49WAYY")
-	PORT_BIT( 0xff, 0x38, IPT_AD_STICK_Y ) PORT_MINMAX(0x00,0x6f) PORT_SENSITIVITY(100) PORT_KEYDELTA(10) PORT_REVERSE
+	PORT_BIT( 0xff, 0x38, IPT_AD_STICK_Y ) PORT_MINMAX(0x00,0x6f) PORT_SENSITIVITY(100) PORT_KEYDELTA(10) PORT_REVERSE PORT_CODE(JOYCODE_Y)
 
 	PORT_START("KEYPAD")
 	PORT_BIT(0x001, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("Keypad 1") PORT_CODE(KEYCODE_1_PAD)    // keypad 1
@@ -1363,10 +1446,12 @@ static INPUT_PORTS_START( thegrid )
 	PORT_BIT(0x800, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("Keypad #") PORT_CODE(KEYCODE_PLUS_PAD) // keypad #
 
 	PORT_START("TRACKX")
-	PORT_BIT(0xff, 0x00, IPT_TRACKBALL_X) PORT_SENSITIVITY(1) PORT_KEYDELTA(1) PORT_PLAYER(1)
+	// Turns the player, about 650 steps for a full turn.  The arrow keys and the left stick already walk
+	PORT_BIT(0xff, 0x00, IPT_TRACKBALL_X) PORT_SENSITIVITY(25) PORT_KEYDELTA(12) PORT_PLAYER(1) PORT_CODE(MOUSECODE_X) PORT_CODE(JOYCODE_Z) PORT_CODE_DEC(KEYCODE_A) PORT_CODE_INC(KEYCODE_D)
 
 	PORT_START("TRACKY")
-	PORT_BIT(0xff, 0x00, IPT_TRACKBALL_Y) PORT_SENSITIVITY(1) PORT_KEYDELTA(1) PORT_REVERSE PORT_PLAYER(1)
+	// Doesn't seem to be used in a match
+	PORT_BIT(0xff, 0x00, IPT_TRACKBALL_Y) PORT_SENSITIVITY(25) PORT_KEYDELTA(12) PORT_REVERSE PORT_PLAYER(1) PORT_CODE(MOUSECODE_Y) PORT_CODE_DEC(KEYCODE_W) PORT_CODE_INC(KEYCODE_S)
 INPUT_PORTS_END
 
 
@@ -1382,7 +1467,6 @@ void midzeus_state::midzeus(machine_config &config)
 	// basic machine hardware
 	TMS320C32(config, m_maincpu, 60_MHz_XTAL);
 	m_maincpu->set_addrmap(AS_PROGRAM, &midzeus_state::zeus_map);
-	m_maincpu->set_vblank_int("screen", FUNC(midzeus_state::display_irq));
 
 	NVRAM(config, "nvram", nvram_device::DEFAULT_ALL_1);
 
@@ -1433,7 +1517,6 @@ void midzeus2_state::midzeus2(machine_config &config)
 	// basic machine hardware
 	TMS320C32(config, m_maincpu, 60_MHz_XTAL);
 	m_maincpu->set_addrmap(AS_PROGRAM, &midzeus2_state::zeus2_map);
-	m_maincpu->set_vblank_int("screen", FUNC(midzeus2_state::display_irq));
 
 	NVRAM(config, "nvram", nvram_device::DEFAULT_ALL_1);
 
@@ -1443,6 +1526,7 @@ void midzeus2_state::midzeus2(machine_config &config)
 	m_screen->set_screen_update(m_zeus, FUNC(zeus2_device::screen_update));
 
 	ZEUS2(config, m_zeus, ZEUS2_VIDEO_CLOCK);
+	m_zeus->vsync_callback().set(FUNC(midzeus2_state::vsync_changed));
 	m_zeus->irq_callback().set(FUNC(midzeus2_state::zeus_irq));
 
 	// sound hardware
@@ -1483,6 +1567,8 @@ void crusnexo_state::crusnexo(machine_config &config)
 	m_zeus->set_system_type(zeus2_device::CRUSNEXO);
 
 	m_ioasic->set_upper(472 /* or 476,477,478,110 */ );
+
+	MIDWAY_SHIFTER(config, "shifter");
 }
 
 void thegrid_state::thegrid(machine_config &config)
@@ -1987,7 +2073,7 @@ GAME(  1999, invasnab,   0,        invasn,   invasn,   invasnab_state, empty_ini
 GAME(  1999, invasnab4,  invasnab, invasn,   invasn,   invasnab_state, empty_init, ROT0, "Midway", "Invasion: The Abductors (version 4.0)",               MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE )
 GAME(  1999, invasnab3,  invasnab, invasn,   invasn,   invasnab_state, empty_init, ROT0, "Midway", "Invasion: The Abductors (version 3.0)",               MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE )
 
-GAMEL( 1999, crusnexo,   0,        crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 2.4)",                       MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo )
+GAMEL( 1999, crusnexo,   0,        crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 2.4)",                       MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo )
 GAMEL( 1999, crusnexoa,  crusnexo, crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 2.0)",                       MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo )
 GAMEL( 1999, crusnexoaa, crusnexo, crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 2.0, alternate ROM format)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo )
 GAMEL( 1999, crusnexob,  crusnexo, crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 1.6)",                       MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo )
@@ -1995,6 +2081,6 @@ GAMEL( 1999, crusnexoc,  crusnexo, crusnexo, crusnexo, crusnexo_state, empty_ini
 GAMEL( 1999, crusnexod,  crusnexo, crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 1.0, build 8764)",           MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo ) //  8-Feb-2000
 GAMEL( 1999, crusnexoe,  crusnexo, crusnexo, crusnexo, crusnexo_state, empty_init, ROT0, "Midway", "Cruis'n Exotica (version 1.0, build 8643)",           MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE, layout_crusnexo ) // 31-Jan-2000
 
-GAME(  2000, thegrid,    0,        thegrid,  thegrid,  thegrid_state,  empty_init, ROT0, "Midway", "The Grid (version 1.2)",                              MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE ) // 10/16/00
+GAME(  2000, thegrid,    0,        thegrid,  thegrid,  thegrid_state,  empty_init, ROT0, "Midway", "The Grid (version 1.2)",                              MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE ) // 10/16/00
 GAME(  2000, thegrida,   thegrid,  thegrid,  thegrid,  thegrid_state,  empty_init, ROT0, "Midway", "The Grid (version 1.1)",                              MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE ) // 07/26/00
 GAME(  2000, thegridb,   thegrid,  thegrid,  thegrid,  thegrid_state,  empty_init, ROT0, "Midway", "The Grid (version 1.01)",                             MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_SUPPORTS_SAVE ) // 07/17/00

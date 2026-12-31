@@ -675,10 +675,16 @@ generic_voodoo_device::generic_voodoo_device(const machine_config &mconfig, devi
 	m_tmumem0_in_mb(0),
 	m_tmumem1_in_mb(0),
 	m_status_cycles(0),
+	m_fixed_screen_timing(false),
+	m_dot_clock(0),
+	m_texture_pieces(false),
+	m_decal_tolerance(0),
+	m_nop_wait(true),
 	m_cpu(*this, finder_base::DUMMY_TAG),
 	m_vblank_cb(*this),
 	m_stall_cb(*this),
-	m_pciint_cb(*this)
+	m_pciint_cb(*this),
+	m_vgapass_cb(*this)
 {
 }
 
@@ -849,9 +855,7 @@ int voodoo_1_device::update(bitmap_rgb32 &bitmap, const rectangle &cliprect)
 	if (m_reg.fbi_init1().software_blank())
 	{
 		bitmap.fill(0, cliprect);
-		int changed = m_video_changed;
-		m_video_changed = false;
-		return changed;
+		return video_changed(cliprect);
 	}
 
 	// if the CLUT is dirty, recompute the pens array
@@ -1007,6 +1011,7 @@ void voodoo_1_device::device_start()
 
 	// create the renderer
 	m_renderer = std::make_unique<voodoo_renderer>(machine(), tmu_config, m_shared->rgb565, m_reg, &m_tmu[0].regs(), BIT(m_chipmask, 2) ? &m_tmu[1].regs() : nullptr);
+	m_renderer->set_fbram((u16 *)m_fbram, (m_fbmask + 1) / 2);
 
 	// set up the PCI FIFO
 	m_pci_fifo.configure(m_pci_fifo_mem, 64*2);
@@ -1062,9 +1067,12 @@ void voodoo_1_device::device_post_load()
 	for (tmu_state &tm : m_tmu)
 		tm.post_load();
 
-	// recompute FBI memory FIFO to get the base pointer set
+	// set the base pointer of the FBI memory FIFO; it must not be configured again, as this would drop the commands in it
 	if (m_fbmem_fifo.configured())
-		recompute_fbmem_fifo();
+		m_fbmem_fifo.set_base((u32 *)(m_fbram + m_reg.fbi_init4().memory_fifo_start_row() * 0x1000));
+
+	// draw the picture that belongs to the state
+	m_video_changed = true;
 }
 
 
@@ -1140,6 +1148,14 @@ void voodoo_1_device::register_save(save_proxy &save, u32 total_allocation)
 
 	// pens and CLUT
 	save.save_item(NAME(m_clut));
+
+	// textures loaded in pieces
+	if (m_texture_pieces)
+	{
+		save.save_item(NAME(m_piece_base));
+		save.save_item(NAME(m_piece_addr));
+		save.save_item(NAME(m_piece));
+	}
 }
 
 
@@ -1523,11 +1539,11 @@ u32 voodoo_1_device::internal_lfb_r(offs_t offset)
 	s32 y = offset >> m_lfb_stride;
 	s32 scry = y;
 
-	// effective Y is determined by the Y origin bit
-	scry &= 0x3ff;
+	// effective Y is determined by the Y origin bit; it has 10 bits and wraps around
 	auto const lfbmode = m_reg.lfb_mode();
 	if (lfbmode.y_origin())
 		scry = m_renderer->yorigin() - scry;
+	scry &= 0x3ff;
 
 	// select the target buffer
 	u16 *buffer = lfb_buffer_indirect(lfbmode.read_buffer_select());
@@ -1624,7 +1640,7 @@ void voodoo_1_device::internal_lfb_w(offs_t offset, u32 data, u32 mem_mask)
 		// determine the screen Y
 		s32 scry = y;
 		if (lfbmode.y_origin())
-			scry = m_renderer->yorigin() - y;
+			scry = (m_renderer->yorigin() - y) & 0x3ff;
 
 		// advance pointers to the proper row
 		dest += scry * m_renderer->rowpixels() + x;
@@ -1682,7 +1698,7 @@ void voodoo_1_device::internal_lfb_w(offs_t offset, u32 data, u32 mem_mask)
 		// determine the screen Y
 		s32 scry = y;
 		if (fbzmode.y_origin())
-			scry = m_renderer->yorigin() - y;
+			scry = (m_renderer->yorigin() - y) & 0x3ff;
 
 		// advance pointers to the proper row
 		dest += scry * m_renderer->rowpixels();
@@ -1879,6 +1895,39 @@ u32 voodoo_1_device::expand_lfb_data(reg_lfb_mode const lfbmode, u32 data, rgb_t
 
 
 //-------------------------------------------------
+//  texture_piece_offset - correct the address of
+//  a texture that is loaded in pieces
+//-------------------------------------------------
+
+s32 voodoo_1_device::texture_piece_offset(voodoo_regs &regs, u32 bytes_per_texel)
+{
+	// Silent Scope 2 loads textures in pieces of 0x2000 pixels, each of them from line 0 on, and moves the
+	// base address instead of the line.  The distances show how the real chip stores its textures: squares of
+	// 32x32 pixels in Z order.  It only makes a difference for textures that are 256 pixels wide, because all
+	// others can be stacked.  Here they are stored line by line, so work out where the piece belongs.
+	auto const texlod = regs.texture_lod();
+	if (texlod.lod_aspect() != 0 && !texlod.lod_s_is_wider())
+		return 0;
+
+	auto const distance = [] (u32 piece) { return (BIT(piece, 0) << 11) | (BIT(piece, 1) << 13) | (BIT(piece, 2) << 15); };
+
+	u32 const addr = regs.texture_baseaddr() << 3;
+	if (addr != m_piece_addr)
+	{
+		// is it the next piece of the same texture, or a new one?
+		m_piece++;
+		if (m_piece >= (8 >> texlod.lod_aspect()) || addr != (m_piece_base + (distance(m_piece) * bytes_per_texel)))
+		{
+			m_piece = 0;
+			m_piece_base = addr;
+		}
+		m_piece_addr = addr;
+	}
+	return ((m_piece * 0x2000) - distance(m_piece)) * bytes_per_texel;
+}
+
+
+//-------------------------------------------------
 //  internal_texture_w - handle writes to texture
 //  RAM
 //-------------------------------------------------
@@ -1923,6 +1972,8 @@ void voodoo_1_device::internal_texture_w(offs_t offset, u32 data)
 	if (lod > 8)
 		return;
 	u8 *dest = texture.write_ptr(lod, ts, tt, bytes_per_texel);
+	if (m_texture_pieces && lod == 0)
+		dest += texture_piece_offset(regs, bytes_per_texel);
 
 	// wait for any outstanding work to finish
 	m_renderer->wait("internal_texture_w");
@@ -2290,9 +2341,10 @@ u32 voodoo_1_device::reg_nop_w(u32 chipmask, u32 regnum, u32 data)
 {
 	// NOP should synchronize the pipeline; in theory we can mostly get away without
 	// it, but gtfore06 shows flicker on some golfers if we don't respect it; some
-	// games (notably gradius4) take a noticeable hit when this is present, so it
-	// may be worth adding an option to not block here
-	m_renderer->wait("reg_nop_w");
+	// games (notably gradius4) take a noticeable hit when this is present, so a
+	// driver can turn it off with set_nop_wait; the counters always need it
+	if (m_nop_wait || BIT(data, 0))
+		m_renderer->wait("reg_nop_w");
 
 	if (BIT(data, 0))
 		reset_counters();
@@ -2378,6 +2430,8 @@ u32 voodoo_1_device::reg_fbiinit_w(u32 chipmask, u32 regnum, u32 data)
 			soft_reset();
 		if (regnum == voodoo_regs::reg_fbiInit0 && m_reg.fbi_init0().fifo_reset())
 			m_pci_fifo.reset();
+		if (regnum == voodoo_regs::reg_fbiInit0)
+			m_vgapass_cb(m_reg.fbi_init0().vga_passthru());
 
 		// compute FIFO layout when fbiInit0 or fbiInit4 change
 		if (regnum == voodoo_regs::reg_fbiInit0 || regnum == voodoo_regs::reg_fbiInit4)
@@ -2681,6 +2735,23 @@ void voodoo_1_device::rotate_buffers()
 
 
 //-------------------------------------------------
+//  video_changed -- does this part of the screen
+//  differ from the last time? If the change came
+//  in the middle of the screen, the lines above
+//  it still belong to the old picture. Then the
+//  next picture is a new one, too.
+//-------------------------------------------------
+
+bool voodoo_1_device::video_changed(rectangle const &cliprect)
+{
+	bool const result = m_video_changed || m_video_partial;
+	m_video_partial = result && (cliprect.min_y > screen().visible_area().min_y);
+	m_video_changed = false;
+	return result;
+}
+
+
+//-------------------------------------------------
 //  update_common -- shared update function
 //-------------------------------------------------
 
@@ -2697,8 +2768,7 @@ int voodoo_1_device::update_common(bitmap_rgb32 &bitmap, const rectangle &clipre
 	}
 
 	// reset the video changed flag
-	bool changed = m_video_changed;
-	m_video_changed = false;
+	bool const changed = video_changed(cliprect);
 
 	// select the buffer to draw
 	int drawbuf = m_frontbuf;
@@ -2760,6 +2830,15 @@ void voodoo_1_device::recompute_video_timing(u32 hsyncon, u32 hsyncoff, u32 hvis
 	attoseconds_t medperiod = HZ_TO_ATTOSECONDS(25000) * vtotal;
 	attoseconds_t vgaperiod = HZ_TO_ATTOSECONDS(31500) * vtotal;
 
+	// use the real line rate if the board's dot clock gives one of these
+	if (m_dot_clock != 0)
+	{
+		attoseconds_t const period = HZ_TO_ATTOSECONDS(m_dot_clock) * htotal * vtotal;
+		for (attoseconds_t *standard : { &stdperiod, &medperiod, &vgaperiod })
+			if (std::abs(*standard - period) < (period / 50))
+				*standard = period;
+	}
+
 	// compute a diff against the current refresh period
 	attoseconds_t refresh = screen().frame_period().attoseconds();
 	attoseconds_t stddiff = std::abs(stdperiod - refresh);
@@ -2770,7 +2849,11 @@ void voodoo_1_device::recompute_video_timing(u32 hsyncon, u32 hsyncoff, u32 hvis
 	logerror("Horiz: %d-%d (%d total)  Vert: %d-%d (%d total) -- ", visarea.min_x, visarea.max_x, htotal, visarea.min_y, visarea.max_y, vtotal);
 
 	// configure the screen based on which one matches the closest
-	if (stddiff < meddiff && stddiff < vgadiff)
+	if (m_fixed_screen_timing)
+	{
+		logerror("not used\n");
+	}
+	else if (stddiff < meddiff && stddiff < vgadiff)
 	{
 		screen().configure(htotal, vtotal, visarea, stdperiod);
 		logerror("Standard resolution, %f Hz\n", ATTOSECONDS_TO_HZ(stdperiod));
@@ -3002,6 +3085,9 @@ s32 voodoo_1_device::triangle()
 	poly.stipple = m_reg.stipple();
 	poly.alpharef = m_reg.alpha_mode().alpharef();
 
+	// surfaces that lie in the same plane but come with separately rounded matrices would take turns
+	poly.depthtolerance = (m_reg.alpha_mode().alphablend() && m_reg.fbz_mode().depth_function() == 3) ? m_decal_tolerance : 0;
+
 	// fill in the vertex data
 	voodoo_renderer::vertex_t vert[3];
 	vert[0].x = float(m_reg.ax()) * (1.0f / 16.0f);
@@ -3013,6 +3099,10 @@ s32 voodoo_1_device::triangle()
 
 	// enqueue a triangle
 	s32 pixels = m_renderer->enqueue_triangle(poly, vert);
+
+	// a rotating stipple moves on with every pixel, whether it is used or not
+	if (!m_reg.fbz_mode().stipple_pattern())
+		m_reg.write(voodoo_regs::reg_stipple, rotl_32(m_reg.stipple(), pixels & 31));
 
 	// update stats
 	m_reg.add(voodoo_regs::reg_fbiTrianglesOut, 1);

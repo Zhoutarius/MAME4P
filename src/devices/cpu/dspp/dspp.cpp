@@ -63,17 +63,22 @@ void dspp_device::code_map(address_map &map)
 // TODO: quickie and incomplete
 void dspp_device::data_clio_map(address_map &map)
 {
-	map(0x000, 0x06f).mirror(0x080).ram().share("eimem"); // EI (read only by DSPP)
-//  map(0x0d0, 0x0de) EIFIFO status words
-//  map(0x0e0, 0x0e3) EOFIFO status words
+	map(0x000, 0x06f).ram().share("eimem"); // EI (read only by DSPP)
+	// quick reads from FIFO head, without removing them from the queue (host clears them through EI writes)
+	map(0x070, 0x07e).rw(FUNC(dspp_device::fifo_peek_r), FUNC(dspp_device::fifo_head_w));
+	map(0x080, 0x0cf).ram(); // TODO: really a mirror of EI?
+	// EIFIFO status words
+	map(0x0d0, 0x0de).r(FUNC(dspp_device::fifo_status_r));
+	// EOFIFO status words
+	map(0x0e0, 0x0e3).r(FUNC(dspp_device::outfifo_status_r));
 	map(0x0ea, 0x0ea).r(FUNC(dspp_device::noise_r));
 //  map(0x0eb, 0x0eb) audio output status read
-//  map(0x0ec, 0x0ec) semaphore status read
-//  map(0x0ed, 0x0ed) semaphore data word
+	map(0x0ec, 0x0ec).r(FUNC(dspp_device::semaphore_status_r));
+	map(0x0ed, 0x0ed).r(FUNC(dspp_device::semaphore_data_r));
 	map(0x0ee, 0x0ee).rw(FUNC(dspp_device::pc_r), FUNC(dspp_device::pc_w));
 	map(0x0ef, 0x0ef).rw(FUNC(dspp_device::clock_r), FUNC(dspp_device::clock_w));
-//  map(0x0f0, 0x0fe) input FIFOs
-//  map(0x070, 0x07e) quick reads from FIFO, without removing them from the queue
+	// input FIFOs (reading pops a sample)
+	map(0x0f0, 0x0fe).r(FUNC(dspp_device::fifo_pop_r));
 	map(0x100, 0x1ff).ram().share("imem");
 	map(0x200, 0x2ff).ram().share("imem");
 	map(0x300, 0x3ea).ram().share("eomem"); // write only by DSPP
@@ -84,19 +89,15 @@ void dspp_device::data_clio_map(address_map &map)
 			m_core->m_flag_audlock = BIT(data, 15);
 		})
 	);
-//  map(0x3ec, 0x3ec) semaphore ACK
-//  map(0x3ed, 0x3ed) semaphore write
-	// host CPU irq
-	map(0x3ee, 0x3ee).lw16(NAME([this] (offs_t offset, u16 data) {
-		// TODO: reads word written at $3fb8 on host end
-		m_int_handler(1);
-	}));
-//  map(0x3ef, 0x3ef) clock reload
-	map(0x3ef, 0x3ef).lw16(NAME([] (offs_t offset, u16 data) {
-		// TODO: correct?
-		// output_control_w(1);
-	}));
-//  map(0x3f0, 0x3f3) output FIFO, for audio reverb or data streams
+	map(0x3ec, 0x3ec).w(FUNC(dspp_device::semaphore_ack_w));
+	map(0x3ed, 0x3ed).w(FUNC(dspp_device::semaphore_data_w));
+	// host CPU irq, the word is the audio folio tick counter (read back by the host at $3fb8)
+	map(0x3ee, 0x3ee).rw(FUNC(dspp_device::tick_r), FUNC(dspp_device::tick_w));
+	// clock reload: instruments write $4000 at the top of the frame and read back $0ef
+	// to meter how many cycles the frame took
+	map(0x3ef, 0x3ef).w(FUNC(dspp_device::clock_w));
+	// output FIFOs, for audio reverb or data streams
+	map(0x3f0, 0x3f3).w(FUNC(dspp_device::outfifo_w));
 //  map(0x3fd, 0x3fd) flush output FIFO
 	map(0x3fe, 0x3ff).w(FUNC(dspp_device::output_w));
 }
@@ -156,6 +157,11 @@ dspp_device::dspp_device(
 	m_int_handler(*this),
 	m_dma_read_handler(*this, 0),
 	m_dma_write_handler(*this),
+	m_dma_rollover_handler(*this),
+	m_frame_period(568),
+	m_frame_counter(568),
+	m_frame_sync(false),
+	m_tick(0),
 	m_code_config("code", ENDIANNESS_BIG, 16, 10, -1, code_map_ctor),
 	m_data_config("data", ENDIANNESS_BIG, 16, 10, -1, data_map_ctor),
 	m_output_fifo_start(0),
@@ -208,10 +214,10 @@ void dspp_device::device_start()
 
 	if (m_isdrc)
 	{
+		uint32_t flags = 0;
 		m_cache.allocate_cache(mconfig().options().drc_rwx());
 		m_core = m_cache.alloc_near<dspp_internal_state>();
 
-		uint32_t flags = 0;
 		m_drcuml = std::make_unique<drcuml_state>(*this, m_cache, flags, 1, 16, 0, COMPILE_FORWARDS_BYTES);
 
 		m_drcfe = std::make_unique<frontend>(this, COMPILE_BACKWARDS_BYTES, COMPILE_FORWARDS_BYTES, SINGLE_INSTRUCTION_MODE ? 1 : COMPILE_MAX_SEQUENCE);
@@ -221,11 +227,38 @@ void dspp_device::device_start()
 		m_core = &m_local_core;
 	}
 	memset(m_core, 0, sizeof(dspp_internal_state));
+	m_idle_pc = -1;
+	m_idle_dirty = true;
+	m_idle_armed = false;
+	m_dma_check = true;
 
 	// Get our address spaces
 	space(AS_PROGRAM).cache(m_code_cache);
 	space(AS_PROGRAM).specific(m_code);
 	space(AS_DATA).specific(m_data);
+
+	// The Bulldog data map starts with 0x2e0 words of plain RAM
+	m_data_ram_words = (type() == DSPP_BULLDOG) ? 0x2e0 : 0;
+	if (m_data_ram_words)
+	{
+		m_data_ram = static_cast<uint16_t *>(space(AS_DATA).get_read_ptr(0));
+		if (!m_data_ram)
+			m_data_ram_words = 0;
+	}
+
+	// Decode ahead if everything needed can be reached directly
+	m_code_ram = static_cast<const uint16_t *>(space(AS_PROGRAM).get_read_ptr(0));
+	if (!m_isdrc && m_data_ram_words && m_code_ram)
+	{
+		m_decoded_code = std::make_unique<uint16_t []>(CODE_WORDS);
+		std::copy_n(m_code_ram, CODE_WORDS, m_decoded_code.get());
+		m_decoded = std::make_unique<decoded_op []>(CODE_WORDS + 1);
+		m_decoded[CODE_WORDS].type = DECODED_OTHER; // for addresses past the end
+	}
+
+	// Played until the first program runs
+	std::fill(std::begin(m_outputs), std::end(m_outputs), 0);
+	std::fill(std::begin(m_output_fifo), std::end(m_output_fifo), 0);
 
 	// Register our state for the debugger
 	state_add(DSPP_PC,         "PC",        m_core->m_pc);
@@ -245,6 +278,8 @@ void dspp_device::device_start()
 	save_item(NAME(m_core->m_stack));
 	save_item(NAME(m_core->m_stack_ptr));
 	save_item(NAME(m_core->m_rbase));
+	save_item(NAME(m_core->m_rmap));
+	save_item(NAME(m_core->m_rbase_xor));
 	save_item(NAME(m_core->m_acc));
 	save_item(NAME(m_core->m_tclock));
 
@@ -255,6 +290,13 @@ void dspp_device::device_start()
 	save_item(NAME(m_core->m_flag_exact));
 	save_item(NAME(m_core->m_flag_audlock));
 	save_item(NAME(m_core->m_flag_sleep));
+	save_item(NAME(m_frame_period));
+	save_item(NAME(m_frame_counter));
+	save_item(NAME(m_frame_sync));
+	save_item(NAME(m_tick));
+
+	save_item(NAME(m_semaphore_data));
+	save_item(NAME(m_semaphore_status));
 
 	save_item(NAME(m_outputs));
 	save_item(NAME(m_output_fifo_start));
@@ -306,6 +348,7 @@ void dspp_device::device_start()
 	set_icountptr(m_core->m_icount);
 
 	m_cache_dirty = true;
+
 }
 
 
@@ -320,12 +363,16 @@ void dspp_device::device_reset()
 	m_core->m_stack_ptr = 0;
 	m_output_fifo_start = 0;
 	m_output_fifo_count = 0;
+	m_semaphore_status = 0;
+	m_semaphore_data = 0;
 
 	m_core->m_flag_audlock = 0;
 	m_core->m_flag_sleep = 0;
 	m_core->m_stack_ptr = 0;
 	m_core->m_writeback = ~1; // TODO
-	set_rbase(0, 0);
+	m_frame_counter = m_frame_period;
+	m_frame_sync = false;
+	set_rmap(0, 0);
 
 	// TODO: CLEAR DMA CHANNELS
 
@@ -334,6 +381,14 @@ void dspp_device::device_reset()
 	update_host_interrupt();
 
 	m_cache_dirty = true;
+}
+
+void dspp_bulldog_device::device_reset()
+{
+	dspp_device::device_reset();
+
+	// the register bases are plain addresses here
+	set_rbase(0, 0);
 }
 
 
@@ -438,6 +493,14 @@ uint16_t dspp_device::read_op(offs_t pc)
 
 inline uint16_t dspp_device::read_data(offs_t addr)
 {
+	if (addr < m_data_ram_words)
+		return m_data_ram[addr];
+
+	if (!idle_safe_read(addr))
+	{
+		m_idle_dirty = true;
+		m_dma_check = true;
+	}
 	return m_data.read_word(addr);
 }
 
@@ -448,6 +511,13 @@ inline uint16_t dspp_device::read_data(offs_t addr)
 
 inline void dspp_device::write_data(offs_t addr, uint16_t data)
 {
+	m_idle_dirty = true;
+	if (addr < m_data_ram_words)
+	{
+		m_data_ram[addr] = data;
+		return;
+	}
+	m_dma_check = true;
 	m_data.write_word(addr, data);
 }
 
@@ -687,6 +757,38 @@ inline void dspp_device::set_rbase(uint32_t base, uint32_t addr)
 
 
 //-------------------------------------------------
+//  set_rmap - Set register address map and base
+//-------------------------------------------------
+
+// Rather than Bulldog's four bases, this version builds a register address out of the register number:
+// bit 9 is register bit 3, bit 8 is picked from register bits 3 and 2 by RMAP, bits 2-0 are register
+// bits 2-0, and RBASE is XORed over bits 7-2.  RMAP 0, the only mode the audio folio uses, puts R0-R3
+// in EI memory, R4-R11 in I memory and R12-R15 in EO memory.
+void dspp_device::set_rmap(uint32_t rmap, uint32_t rbase)
+{
+	m_core->m_rmap = rmap;
+	m_core->m_rbase_xor = rbase;
+
+	for (uint32_t group = 0; group < 4; group++)
+	{
+		const bool x = BIT(group, 0);
+		const bool y = BIT(group, 1);
+		bool sel;
+
+		switch (rmap)
+		{
+			case 4:  sel = y; break;
+			case 5:  sel = !y; break;
+			case 6:  sel = x && y; break;
+			case 7:  sel = x || y; break;
+			default: sel = x; break;
+		}
+		m_core->m_rbase[group] = ((y << 9) | (sel << 8) | (x << 2)) ^ rbase;
+	}
+}
+
+
+//-------------------------------------------------
 //  translate_reg - Translate register address
 //-------------------------------------------------
 
@@ -728,6 +830,37 @@ uint32_t dspp_device::execute_max_cycles() const noexcept
 //  execute_run - core execution loop
 //-------------------------------------------------
 
+inline void dspp_device::execute_one(bool check_debugger, bool idle_skip)
+{
+	// Only run if enabled
+	if (m_core->m_dspx_control & DSPX_CONTROL_GWILLING)
+	{
+		if (check_debugger)
+			debugger_instruction_hook(m_core->m_pc);
+
+		const uint16_t pc = m_core->m_pc;
+		m_core->m_op = read_op(m_core->m_pc);
+		//logerror("%04x: %04x\n", (uint16_t)m_core->m_pc, (uint16_t)m_core->m_op);
+		update_pc();
+
+		// Decode and execute
+		if (m_core->m_op & 0x8000)
+		{
+			exec_control();
+
+			// Backward branch (or SLEEP): possibly the end of an idle loop
+			if (idle_skip && m_core->m_pc <= pc)
+				check_idle_loop(m_core->m_pc);
+		}
+		else
+			exec_arithmetic();
+	}
+}
+
+// The complete program executes once per frame and then sleeps,
+// in typical audio DSP fashion.
+// If AUDLOCK is set the frame is restarted by the DAC clock,
+// otherwise the clock counter reload does it.
 void dspp_device::execute_run()
 {
 	if (m_isdrc)
@@ -752,27 +885,511 @@ void dspp_device::execute_run()
 
 	do
 	{
+		const int32_t start = m_core->m_icount;
 		update_ticks();
 		update_fifo_dma();
 
-		// Only run if enabled
-		if (m_core->m_dspx_control & DSPX_CONTROL_GWILLING)
+		if (!m_core->m_flag_sleep)
 		{
-			if (check_debugger)
-				debugger_instruction_hook(m_core->m_pc);
-
-			m_core->m_op = read_op(m_core->m_pc);
-			//logerror("%04x: %04x\n", (uint16_t)m_core->m_pc, (uint16_t)m_core->m_op);
-			update_pc();
-
-			// Decode and execute
-			if (m_core->m_op & 0x8000)
-				exec_control();
-			else
-				exec_arithmetic();
+			execute_one(check_debugger, false);
 		}
 
+		m_frame_counter -= start - m_core->m_icount;
+
+		if (m_frame_sync || (!m_core->m_flag_audlock && m_frame_counter <= 0))
+		{
+			new_frame();
+		}
 	} while (m_core->m_icount > 0);
+}
+
+// Bulldog follows a typical free-running CPU model vs. the original DSPP's
+// "complete program once per frame".
+void dspp_bulldog_device::execute_run()
+{
+	if (m_isdrc)
+	{
+		do
+		{
+			if (m_core->m_dspx_control & DSPX_CONTROL_GWILLING)
+			{
+				execute_run_drc();
+			}
+			else
+			{
+				update_ticks();
+				update_fifo_dma();
+			}
+		} while (m_core->m_icount > 0);
+		return;
+	}
+
+	const bool check_debugger = debugger_enabled();
+
+	// Other devices (and the host CPU) only run between timeslices, so idle
+	// loop detection can't carry over from the previous one
+	m_idle_pc = -1;
+
+	if (can_run_decoded() && !check_debugger)
+	{
+		execute_run_decoded();
+		return;
+	}
+
+	do
+	{
+		update_ticks();
+		update_fifo_dma();
+		execute_one(check_debugger, !check_debugger);
+	} while (m_core->m_icount > 0);
+}
+
+
+//-------------------------------------------------
+//  check_idle_loop - called each time a backward
+//  branch lands on loop_pc.  DSPP programs spin
+//  between sample frames polling the output FIFO
+//  status, which only changes when another device
+//  (the DAC timer) runs - never within this
+//  timeslice.  If a loop iteration wrote nothing,
+//  serviced no DMA, read only plain RAM/status
+//  registers and returned to an identical core
+//  state, every further iteration this timeslice
+//  is identical too, so skip whole iterations,
+//  keeping the cycle count and tick clock exactly
+//  as if they had run.
+//-------------------------------------------------
+
+inline void dspp_device::check_idle_loop(uint16_t loop_pc)
+{
+	if (m_idle_pc != loop_pc || m_idle_dirty)
+	{
+		m_idle_pc = loop_pc;
+		m_idle_dirty = false;
+		m_idle_armed = false;
+	}
+	else
+	{
+		skip_idle_loop();
+	}
+}
+
+void dspp_device::skip_idle_loop()
+{
+	// The last iteration had no side effects.  Compare it with the one before,
+	// if that didn't have any either.
+	if (m_idle_armed)
+	{
+		dspp_internal_state cur;
+		memcpy(&cur, m_core, sizeof(cur));
+		cur.m_icount = m_idle_state.m_icount;
+		cur.m_tclock = m_idle_state.m_tclock;
+
+		const int32_t len = m_idle_state.m_icount - m_core->m_icount;
+		if (len > 0 && m_core->m_icount > len && memcmp(&cur, &m_idle_state, sizeof(cur)) == 0)
+		{
+			// Leave 1..len cycles to run normally so the timeslice ends
+			// exactly where it would have
+			const int32_t skip = ((m_core->m_icount - 1) / len) * len;
+			m_core->m_icount -= skip;
+			m_core->m_tclock -= skip;
+		}
+	}
+
+	m_idle_armed = true;
+	memcpy(&m_idle_state, m_core, sizeof(m_idle_state));
+}
+
+
+//-------------------------------------------------
+//  decode_op - decode an instruction in advance,
+//  if it is one of the common kinds: no register
+//  or indirect operands, and all the operands it
+//  uses are there
+//-------------------------------------------------
+
+void dspp_device::decode_op(uint16_t pc)
+{
+	decoded_op &d = m_decoded[pc];
+	d = decoded_op();
+	d.type = DECODED_OTHER;
+
+	// Leave room for the longest instruction
+	if (pc >= CODE_WORDS - 1 - MAX_DECODED_OPERANDS)
+		return;
+
+	const uint16_t *const code = &m_code_ram[pc];
+	const uint16_t op = d.op = code[0];
+	uint32_t numops = 0;        // operands that go with the instruction
+	uint32_t numreads = 0;      // operands it reads
+	uint8_t type = DECODED_OTHER;
+
+	if (op & 0x8000)
+	{
+		switch ((op >> 13) & 3)
+		{
+			case 0:
+				switch ((op >> 10) & 7)
+				{
+					case 0:
+						switch ((op >> 7) & 7)
+						{
+							case 0: case 6: type = DECODED_NOP; break;
+							case 4:         type = DECODED_RTS; break;
+						}
+						break;
+					case 1: type = DECODED_JUMP; break;
+					case 2: type = DECODED_JSR; break;
+					case 6: type = DECODED_MOVED; numops = numreads = 1; break;
+				}
+				break;
+			case 1: case 2: type = DECODED_BRANCH; break;
+			case 3:         type = DECODED_COMPLEX_BRANCH; break;
+		}
+		d.dest = op & 0x3ff;
+	}
+	else
+	{
+		const uint32_t muxa = (op >> 10) & 3;
+		const uint32_t muxb = (op >> 8) & 3;
+		const bool barrel = (op & 0xf) == 8;
+
+		type = DECODED_ARITHMETIC;
+
+		numops = (op >> 13) & 3;
+		if (numops == 0 && (muxa == 1 || muxa == 2 || muxb == 1 || muxb == 2))
+			numops = 4;
+		if (barrel)
+			++numops;
+
+		if (muxa == 3 || muxb == 3)
+			numreads += BIT(op, 12) ? 2 : 1;
+		if (muxa == 1 || muxa == 2)
+			++numreads;
+		if (muxb == 1 || muxb == 2)
+			++numreads;
+		if (barrel)
+			++numreads;
+	}
+
+	if (type == DECODED_OTHER || numreads > numops || numops > MAX_DECODED_OPERANDS)
+		return;
+
+	uint16_t writeback = NO_ADDRESS;
+	for (uint32_t i = 0; i < numops; ++i)
+	{
+		const uint16_t operand = code[1 + i];
+
+		if ((operand & 0xc000) == 0xc000)
+		{
+			// Immediate value, left justified or sign extended
+			d.imm[i] = (operand & 0x2000) ? ((operand & 0x1fff) << 3) : uint16_t(util::sext(operand, 13));
+			d.addr[i] = NO_ADDRESS;
+			d.src[i] = &d.imm[i];
+		}
+		else if ((operand & 0xe400) == 0x8000)
+		{
+			// Address operand, not indirect
+			d.addr[i] = operand & 0x03ff;
+			if (d.addr[i] < m_data_ram_words)
+				d.src[i] = &m_data_ram[d.addr[i]];
+			else if (i < numreads && type == DECODED_ARITHMETIC)
+				type = DECODED_ARITHMETIC_IO;
+
+			if (operand & 0x0800)
+				writeback = d.addr[i];
+		}
+		else
+		{
+			return;
+		}
+	}
+
+	if (type == DECODED_MOVED)
+	{
+		// The flag would carry over to the next arithmetic instruction
+		if (writeback != NO_ADDRESS)
+			return;
+	}
+	else if (numops)
+	{
+		// The result goes to a flagged operand, or else to the one after those that were read
+		if (writeback != NO_ADDRESS)
+		{
+			d.dest = writeback;
+			d.writeback = true;
+		}
+		else if (numreads < numops)
+		{
+			if (d.addr[numreads] == NO_ADDRESS)
+				return;
+			d.dest = d.addr[numreads];
+		}
+	}
+
+	d.numops = numops;
+	d.next = pc + 1 + numops;
+	d.type = type;
+}
+
+
+//-------------------------------------------------
+//  exec_decoded_arithmetic - the same as
+//  exec_arithmetic(), for a decoded instruction
+//-------------------------------------------------
+
+template <bool Io>
+inline void dspp_device::exec_decoded_arithmetic(const decoded_op &d)
+{
+	dspp_internal_state &core = *m_core;
+	const uint32_t muxa = (d.op >> 10) & 3;
+	const uint32_t muxb = (d.op >> 8) & 3;
+	const uint32_t alu_op = (d.op >> 4) & 0xf;
+	uint32_t barrel_code = d.op & 0xf;
+	uint32_t opidx = 0;
+
+	// Reading a device register can have side effects, so the order matters
+	auto const read_operand =
+			[this, &d, &opidx] () -> uint16_t
+			{
+				const uint32_t i = opidx++;
+				if (Io && !d.src[i])
+					return read_data(d.addr[i]);
+				return *d.src[i];
+			};
+
+	int32_t mul_res = 0;
+	if (muxa == 3 || muxb == 3)
+	{
+		const int32_t op1 = int16_t(read_operand());
+		const int32_t op2 = int16_t(BIT(d.op, 12) ? read_operand() : core.m_acc >> 4);
+		mul_res = (op1 * op2) >> 11;
+	}
+
+	int32_t alu_a = (muxa == 0) ? core.m_acc : (muxa == 3) ? mul_res : (read_operand() << 4);
+	int32_t alu_b = (muxb == 0) ? core.m_acc : (muxb == 3) ? mul_res : (read_operand() << 4);
+	alu_a &= 0xfffff;
+	alu_b &= 0xfffff;
+
+	uint32_t alu_res = 0;
+	bool over = false;
+	bool carry = false;
+
+	switch (alu_op)
+	{
+		case 0: // _TRA
+		case 8: // _TRL
+			alu_res = alu_a;
+			break;
+		case 1: // _NEG
+			alu_res = -alu_b;
+			break;
+		case 2: // _+
+			alu_res = alu_a + alu_b;
+			over = (~(alu_a ^ alu_b) & (alu_a ^ alu_res)) & 0x80000;
+			carry = alu_res & 0x100000;
+			break;
+		case 3: // _+C
+			alu_res = alu_a + (core.m_flag_carry << 4);
+			carry = alu_res & 0x100000;
+			break;
+		case 4: // _-
+			alu_res = alu_a - alu_b;
+			over = ((alu_a ^ alu_b) & (alu_a ^ alu_res)) & 0x80000;
+			carry = alu_res & 0x100000;
+			break;
+		case 5: // _-B
+			alu_res = alu_a - (core.m_flag_carry << 4);
+			carry = alu_res & 0x100000;
+			break;
+		case 6: // _++
+			alu_res = alu_a + 1;
+			over = (~alu_a & alu_res) & 0x80000;
+			break;
+		case 7: // _--
+			alu_res = alu_a - 1;
+			over = (alu_a & ~alu_res) & 0x80000;
+			break;
+		case 9: // _NOT
+			alu_res = ~alu_a;
+			break;
+		case 10: // _AND
+			alu_res = alu_a & alu_b;
+			break;
+		case 11: // _NAND
+			alu_res = ~(alu_a & alu_b);
+			break;
+		case 12: // _OR
+			alu_res = alu_a | alu_b;
+			break;
+		case 13: // _NOR
+			alu_res = ~(alu_a | alu_b);
+			break;
+		case 14: // _XOR
+			alu_res = alu_a ^ alu_b;
+			break;
+		case 15: // _XNOR
+			alu_res = ~(alu_a ^ alu_b);
+			break;
+	}
+
+	const bool neg = alu_res & 0x80000;
+	core.m_flag_over = over;
+	core.m_flag_carry = carry;
+	core.m_flag_neg = neg;
+	core.m_flag_zero = (alu_res & 0xffff0) == 0;
+	core.m_flag_exact = (alu_res & 0xf) == 0;
+
+	// Barrel shift
+	static constexpr uint8_t shifts[8] = { 0, 1, 2, 3, 4, 5, 8, 16 };
+
+	if (barrel_code == 8)
+		barrel_code = read_operand();
+
+	uint32_t acc;
+	if (barrel_code == 0)
+		acc = util::sext(alu_res, 20);
+	else if (barrel_code & 8)
+	{
+		// Right shift, arithmetic or logical
+		const uint32_t shift = shifts[(~barrel_code + 1) & 7];
+		acc = (alu_op < 8) ? (util::sext(alu_res, 20) >> shift) : ((alu_res & 0xfffff) >> shift);
+	}
+	else if ((barrel_code & 7) == 7)
+		acc = over ? (neg ? 0x7ffff : 0xfff80000) : util::sext(alu_res, 20); // Clip and saturate
+	else
+		acc = util::sext(alu_res << shifts[barrel_code & 7], 20);
+	core.m_acc = acc;
+
+	uint16_t dest = d.dest;
+	if (core.m_writeback >= 0)
+	{
+		// Left over from an earlier instruction
+		if (!d.writeback)
+			dest = core.m_writeback;
+		core.m_writeback = -1;
+	}
+	if (dest != NO_ADDRESS)
+		write_data(dest, acc >> 4);
+}
+
+
+//-------------------------------------------------
+//  execute_run_decoded - the same as the plain
+//  interpreter loop, with the common instructions
+//  decoded in advance
+//
+//  Program memory is only written by the host CPU
+//  and DMA requests only depend on the DMA and FIFO
+//  registers.  Neither can change within a
+//  timeslice except through an access to a device
+//  register, so there is no need to look at them
+//  for every instruction.
+//-------------------------------------------------
+
+void dspp_device::execute_run_decoded()
+{
+	dspp_internal_state &core = *m_core;
+
+	if (memcmp(m_decoded_code.get(), m_code_ram, CODE_WORDS * sizeof(uint16_t)))
+	{
+		std::copy_n(m_code_ram, CODE_WORDS, m_decoded_code.get());
+		for (uint32_t i = 0; i < CODE_WORDS; ++i)
+			m_decoded[i].type = DECODED_NONE;
+	}
+
+	m_dma_check = true;
+
+	// Nothing but DMA happens unless enabled
+	if (!(core.m_dspx_control & DSPX_CONTROL_GWILLING))
+	{
+		do
+		{
+			update_ticks();
+			m_dma_check = update_fifo_dma();
+			if (!m_dma_check && core.m_icount > 0)
+			{
+				core.m_tclock -= core.m_icount;
+				core.m_icount = 0;
+			}
+		} while (core.m_icount > 0);
+		return;
+	}
+
+	do
+	{
+		update_ticks();
+		if (m_dma_check)
+			m_dma_check = update_fifo_dma();
+
+		const uint16_t pc = core.m_pc;
+		const decoded_op &d = m_decoded[std::min<uint32_t>(pc, CODE_WORDS)];
+		if (d.type == DECODED_NONE)
+			decode_op(pc);
+
+		if (d.type != DECODED_OTHER)
+		{
+			core.m_pc = d.next;
+			core.m_icount -= d.numops;
+			core.m_tclock -= d.numops;
+		}
+
+		switch (d.type)
+		{
+			case DECODED_ARITHMETIC:
+				exec_decoded_arithmetic<false>(d);
+				continue;
+
+			case DECODED_ARITHMETIC_IO:
+				exec_decoded_arithmetic<true>(d);
+				continue;
+
+			case DECODED_MOVED:
+				write_data(d.dest, d.src[0] ? *d.src[0] : read_data(d.addr[0]));
+				break;
+
+			case DECODED_NOP:
+				continue;
+
+			case DECODED_JUMP:
+				core.m_pc = d.dest;
+				break;
+
+			case DECODED_JSR:
+				push_pc();
+				core.m_pc = d.dest;
+				break;
+
+			case DECODED_RTS:
+				core.m_pc = pop_pc();
+				break;
+
+			case DECODED_BRANCH:
+				core.m_op = d.op;
+				exec_branch();
+				break;
+
+			case DECODED_COMPLEX_BRANCH:
+				core.m_op = d.op;
+				exec_complex_branch();
+				break;
+
+			default:
+				core.m_op = read_op(pc);
+				update_pc();
+				if (!(core.m_op & 0x8000))
+				{
+					exec_arithmetic();
+					continue;
+				}
+				exec_control();
+				break;
+		}
+
+		// Backward branch (or SLEEP): possibly the end of an idle loop
+		if (core.m_pc <= pc)
+			check_idle_loop(core.m_pc);
+	} while (core.m_icount > 0);
 }
 
 
@@ -797,6 +1414,16 @@ inline void dspp_device::exec_super_special()
 			m_core->m_pc = m_core->m_acc >> 4;
 			break;
 		}
+		case 2: // RBASE (not on Bulldog, which has the special op instead)
+		{
+			set_rmap(m_core->m_rmap, (m_core->m_op & 0x3f) << 2);
+			break;
+		}
+		case 3: // RMAP (not on Bulldog)
+		{
+			set_rmap(m_core->m_op & 7, m_core->m_rbase_xor);
+			break;
+		}
 		case 4: // RTS
 		{
 			m_core->m_pc = pop_pc();
@@ -817,9 +1444,7 @@ inline void dspp_device::exec_super_special()
 		}
 
 		case 0: // NOP
-		case 2: // Unused
-		case 3:
-		case 6:
+		case 6: // Unused
 			break;
 	}
 }
@@ -897,7 +1522,7 @@ inline void dspp_device::exec_special()
 //  exec_branch - Execute a branch control op
 //-------------------------------------------------
 
-void dspp_device::exec_branch()
+inline void dspp_device::exec_branch()
 {
 	uint32_t mode = (m_core->m_op >> 13) & 3;
 	uint32_t select = (m_core->m_op >> 12) & 1;
@@ -1479,6 +2104,7 @@ void dspp_device::process_next_dma(int32_t channel)
 			m_dspx_channel_complete &= ~chmask;
 			m_dspx_dmanext_int |= chmask;
 			update_host_interrupt();
+			m_dma_rollover_handler(channel, 1);
 		}
 		else
 		{
@@ -1524,6 +2150,8 @@ void dspp_device::service_output_dma(int32_t channel)
 	if (dma.m_current_count == 0)
 		return;
 
+	m_idle_dirty = true;
+
 	// Transfer a maximum of 4 samples per tick
 	uint32_t count = dma.m_current_count;
 
@@ -1554,6 +2182,8 @@ void dspp_device::service_input_dma(int32_t channel)
 
 	if (dma.m_current_count == 0)
 		return;
+
+	m_idle_dirty = true;
 
 	// Transfer a maximum of 4 samples per tick
 	uint32_t count = dma.m_current_count;
@@ -1611,7 +2241,7 @@ void dspp_device::service_input_dma(int32_t channel)
 //  update_fifo_dma -
 //-------------------------------------------------
 
-void dspp_device::update_fifo_dma()
+bool dspp_device::update_fifo_dma()
 {
 	uint32_t mask = m_dspx_channel_enable & ~m_dspx_channel_complete;
 
@@ -1625,21 +2255,26 @@ void dspp_device::update_fifo_dma()
 		{
 			if (dma.m_depth >= 4)
 			{
+				const bool active = dma.m_current_count != 0;
 				service_output_dma(channel);
-				break;
+				return active;
 			}
 		}
 		else
 		{
 			if (dma.m_depth <= 4)
 			{
+				const bool active = dma.m_current_count != 0;
 				service_input_dma(channel);
-				break;
+				return active;
 			}
 		}
 
 		mask &= (1 << channel) - 1;
 	}
+
+	// nothing to do until something changes
+	return false;
 }
 
 
@@ -1961,7 +2596,49 @@ uint16_t dspp_device::noise_r()
 	return machine().rand();
 }
 
+//-------------------------------------------------
+//  semaphore section
+//-------------------------------------------------
 
+uint16_t dspp_device::semaphore_status_r()
+{
+	return m_semaphore_status;
+}
+
+uint16_t dspp_device::semaphore_data_r()
+{
+	return m_semaphore_data;
+}
+
+template <unsigned N> void dspp_device::semaphore_delayed_write(s32 param)
+{
+	m_semaphore_status = 1 << (3 - N);
+	m_semaphore_data = param & 0xffff;
+}
+
+void dspp_device::host_semaphore_w(uint32_t data)
+{
+	machine().scheduler().synchronize(
+		timer_expired_delegate(FUNC(dspp_device::semaphore_delayed_write<0>), this),
+			unsigned(data & 0xffff));
+}
+
+void dspp_device::host_semaphore_ack_w(uint16_t data)
+{
+	 m_semaphore_status |= 1 << 1;
+}
+
+void dspp_device::semaphore_data_w(uint16_t data)
+{
+	machine().scheduler().synchronize(
+		timer_expired_delegate(FUNC(dspp_device::semaphore_delayed_write<1>), this),
+			unsigned(data & 0xffff));
+}
+
+void dspp_device::semaphore_ack_w(uint16_t data)
+{
+	m_semaphore_status |= 1 << 0;
+}
 
 //**************************************************************************
 //  EXTERNAL INTERFACE AND CONTROL REGISTERS
@@ -1978,7 +2655,8 @@ void dspp_device::host_n_write(offs_t offset, u16 data)
 
 u16 dspp_device::host_eo_read(offs_t offset)
 {
-	return m_data.read_word(offset);
+	// EO memory sits at 0x300 in DSPP data space
+	return m_data.read_word(0x300 + offset);
 }
 
 void dspp_device::host_ei_write(offs_t offset, u16 data)
@@ -1989,13 +2667,161 @@ void dspp_device::host_ei_write(offs_t offset, u16 data)
 // TODO: remaining bits
 void dspp_device::host_gw_control_write(offs_t offset, u16 data)
 {
-	m_core->m_dspx_control = data;
-
-	if (BIT(data, 0))
+	// ---- x--- DSPPError, ---- -x-- DSPPReset, ---- --x- DSPPSleep, ---- ---x DSPPGW
+	if (BIT(data, 2))
 		device_reset();
-	if (data & ~1)
+	m_core->m_dspx_control = BIT(data, 0) ? DSPX_CONTROL_GWILLING : 0;
+	if (data & ~5)
 		logerror("host_gw_control_write: %02x\n", data);
 }
+
+//-------------------------------------------------
+// Audio frame model and host DMA interface
+//-------------------------------------------------
+
+void dspp_device::new_frame()
+{
+	// a DAC sync or a host restart starts a full count, the clock counter carries its overshoot into the next frame
+	m_frame_counter = (m_frame_sync || m_frame_counter > 0) ? m_frame_period : m_frame_counter + m_frame_period;
+	m_frame_sync = false;
+	m_core->m_pc = 0;
+	m_core->m_flag_sleep = 0;
+
+	if (m_output_fifo_count == OUTPUT_FIFO_DEPTH)
+		m_output_fifo_start = (m_output_fifo_start + 2) & OUTPUT_FIFO_MASK;
+	else
+		m_output_fifo_count += 2;
+	const uint32_t end = (m_output_fifo_start + m_output_fifo_count - 2) & OUTPUT_FIFO_MASK;
+	m_output_fifo[(end + 0) & OUTPUT_FIFO_MASK] = m_outputs[0];
+	m_output_fifo[(end + 1) & OUTPUT_FIFO_MASK] = m_outputs[1];
+}
+
+void dspp_device::frame_sync()
+{
+	if (m_core->m_flag_audlock)
+	{
+		m_frame_sync = true;
+	}
+}
+
+void dspp_device::host_tick_reset(bool default_period)
+{
+	if (default_period)
+		m_frame_period = 568;
+	new_frame();
+}
+
+uint16_t dspp_device::tick_r()
+{
+	return m_tick;
+}
+
+void dspp_device::tick_w(uint16_t data)
+{
+	m_tick = data;
+	m_int_handler(1);
+	m_int_handler(0);
+}
+
+uint16_t dspp_device::fifo_peek_r(offs_t offset)
+{
+	fifo_dma &dma = m_fifo_dma[offset];
+	if (dma.m_depth == 0)
+		return dma.m_prev_current;
+	return dma.m_fifo[dma.m_dspi_ptr];
+}
+
+void dspp_device::fifo_head_w(offs_t offset, uint16_t data)
+{
+	m_fifo_dma[offset].m_prev_current = data;
+}
+
+uint16_t dspp_device::fifo_status_r(offs_t offset)
+{
+	// TODO: flags in the upper bits
+	return m_fifo_dma[offset].m_depth;
+}
+
+uint16_t dspp_device::outfifo_status_r(offs_t offset)
+{
+	return m_fifo_dma[16 + offset].m_depth;
+}
+
+uint16_t dspp_device::fifo_pop_r(offs_t offset)
+{
+	if (machine().side_effects_disabled())
+		return fifo_peek_r(offset);
+	fifo_dma &dma = m_fifo_dma[offset];
+	const uint16_t data = read_fifo_to_dspp(offset);
+	dma.m_prev_current = data;
+	return data;
+}
+
+void dspp_device::outfifo_w(offs_t offset, uint16_t data)
+{
+	fifo_dma &dma = m_fifo_dma[16 + offset];
+	if (dma.m_depth < DMA_FIFO_DEPTH)
+		write_dspp_to_fifo(16 + offset, data);
+}
+
+uint16_t dspp_device::host_fifo_status_r(int channel)
+{
+	return m_fifo_dma[channel & 31].m_depth;
+}
+
+void dspp_device::host_fifo_init_w(uint32_t mask)
+{
+	for (int channel = 0; channel < NUM_DMA_CHANNELS; channel++)
+	{
+		if (BIT(mask, channel))
+		{
+			fifo_dma &dma = m_fifo_dma[channel];
+			dma.m_dma_ptr = 0;
+			dma.m_dspi_ptr = 0;
+			dma.m_depth = 0;
+			dma.m_prev_current = 0;
+		}
+	}
+}
+
+/*
+ * Madam DMA stack: address, length, next address, next length.
+ * Lengths are in bytes minus 4, the DSPP side counts 16-bit samples.
+ * Next stays valid once written (a silence buffer loops forever without host intervention).
+ */
+void dspp_device::host_dma_w(int channel, int reg, uint32_t data)
+{
+	fifo_dma &dma = m_fifo_dma[channel & 31];
+	switch (reg & 3)
+	{
+		case 0: dma.m_current_addr = data; break;
+		case 1: dma.m_current_count = (data + 4) >> 1; break;
+		case 2: dma.m_next_addr = data; dma.m_next_valid = 1; dma.m_go_forever = 1; break;
+		case 3: dma.m_next_count = (data + 4) >> 1; dma.m_next_valid = 1; dma.m_go_forever = 1; break;
+	}
+}
+
+uint32_t dspp_device::host_dma_r(int channel, int reg)
+{
+	fifo_dma &dma = m_fifo_dma[channel & 31];
+	switch (reg & 3)
+	{
+		case 0: return dma.m_current_addr;
+		case 1: return (dma.m_current_count << 1) - 4;
+		case 2: return dma.m_next_addr;
+		case 3: return (dma.m_next_count << 1) - 4;
+	}
+	return 0;
+}
+
+void dspp_device::host_channel_enable_w(uint32_t set_mask, uint32_t clr_mask)
+{
+	m_dspx_channel_enable = (m_dspx_channel_enable | set_mask) & ~clr_mask;
+	m_dspx_channel_complete &= ~set_mask;
+	// channels 16-19 are DSPP -> RAM
+	m_dspx_channel_direction = 0x000f0000;
+}
+
 
 //-------------------------------------------------
 //  read_ext_control -

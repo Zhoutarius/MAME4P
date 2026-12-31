@@ -15,6 +15,9 @@ public:
 
 	auto irq_callback() { return m_irq.bind(); }
 
+	// Position of the first visible pixel in the chip's own coordinates, if that is not where the visible area starts
+	void set_left_edge(int x) { m_left_edge = x; }
+
 	void draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect, bool front, tilemap_t* tilemap);
 
 	void draw_back_layer(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
@@ -30,6 +33,7 @@ protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
+	virtual void device_post_load() override ATTR_COLD;
 private:
 	// internal state
 	tilemap_t* m_fg_tilemap;
@@ -46,6 +50,7 @@ private:
 	TILE_GET_INFO_MEMBER(tile_info_bg16);
 
 	devcb_write_line m_irq;
+	int m_left_edge;
 };
 
 DECLARE_DEVICE_TYPE(K001604, k001604_device)

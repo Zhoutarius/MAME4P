@@ -31,6 +31,7 @@ protected:
 	virtual void function_list(uint8_t*& buf) override;
 	virtual bool switches(uint8_t*& buf, uint8_t count_players, uint8_t bytes_per_switch) override;
 	virtual bool coin_counters(uint8_t*& buf, uint8_t count) override;
+	virtual bool coin_add(uint8_t slot, int32_t count) override;
 
 private:
 	required_ioport m_test_port;

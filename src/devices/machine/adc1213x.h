@@ -59,6 +59,7 @@ private:
 	int m_input_shift_reg;
 	int m_output_shift_reg;
 	int m_end_conv;
+	int m_sclk;
 };
 
 

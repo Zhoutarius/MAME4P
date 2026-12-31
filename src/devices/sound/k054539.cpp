@@ -27,6 +27,8 @@ k054539_device::k054539_device(const machine_config &mconfig, const char *tag, d
 	, m_timer(nullptr)
 	, m_timer_handler(*this)
 	, m_apan_cb(*this)
+	, m_aux_cb(*this)
+	, m_effect_sends(false)
 {
 	for(auto & elem : m_gain)
 		elem = 1.0;
@@ -38,26 +40,27 @@ k054539_device::k054539_device(const machine_config &mconfig, const char *tag, d
      00..02: pitch (lsb, mid, msb)
          03: volume (0=max, 0x40=-36dB)
          04: reverb volume (idem)
+             On System GX: volumes of the two effect sends (b4-7 first, b0-3 second, 0=max, f=off)
      05: pan (1-f right, 10 middle, 11-1f left)
      06..07: reverb delay (0=max, current computation non-trusted)
+             On System GX: not a delay, but two parameters of the function selected at 201 b4-5
      08..0a: loop (lsb, mid, msb)
      0c..0e: start (lsb, mid, msb) (and current position ?)
 
    100.1ff: effects?
+     11f, 15f, 19f, 1df: probably volumes of the auxiliary inputs (0=max, 7f=off)
      13f: pan of the analog input (1-1f)
 
    200..20f: 2 bytes/channel, 8 channels
-     00: type (b2-3), reverse (b5)
-     01: loop (b0)
+     00: volume group (b0-1), type (b2-3), reverse (b5)
+     01: loop (b0), unknown function with parameters at 06..07 (b4-5, 0=off)
 
    214: Key on (b0-7 = channel 0-7)
    215: Key off          ""
    225: ?
    227: Timer frequency
-   228: ?
-   229: ?
-   22a: ?
-   22b: ?
+   228..22b: volumes of the volume groups 0-3 (0=max, 7f=off), added to the channel volume
+        System GX sets them once per game, to balance music, effects and voices
    22c: Channel active? (b0-7 = channel 0-7)
    22d: Data read/write port
    22e: ROM/RAM select (00..7f == ROM banks, 80 = Reverb RAM)
@@ -120,13 +123,17 @@ void k054539_device::sound_stream_update(sound_stream &stream)
 	if(!(m_regs[0x22f] & 1))
 		return;
 
+	bool const reverb = !(m_flags & DISABLE_REVERB) && !m_effect_sends;
+
 	for(int sample = 0; sample != stream.samples(); sample++) {
 		double lval, rval;
-		if(!(m_flags & DISABLE_REVERB))
+		double fxval[2] = { 0.0, 0.0 };
+		if(reverb)
 			lval = rval = rbase[m_reverb_pos];
 		else
 			lval = rval = 0;
-		rbase[m_reverb_pos] = 0;
+		if(!m_effect_sends)
+			rbase[m_reverb_pos] = 0;
 
 		for(int ch=0; ch<8; ch++) {
 			if(BIT(m_regs[0x22c], ch)) {
@@ -137,6 +144,8 @@ void k054539_device::sound_stream_update(sound_stream &stream)
 				int delta = base1[0x00] | (base1[0x01] << 8) | (base1[0x02] << 16);
 
 				int vol = base1[0x03];
+				if(m_effect_sends)
+					vol = std::min(vol + m_regs[0x228 + (base2[0] & 3)], 255);
 
 				int bval = vol + base1[0x04];
 				if(bval > 255)
@@ -284,7 +293,17 @@ void k054539_device::sound_stream_update(sound_stream &stream)
 				}
 				lval += cur_val * lvol;
 				rval += cur_val * rvol;
-				rbase[(rdelta + m_reverb_pos) & 0x1fff] += int16_t(cur_val*rbvol);
+				if(m_effect_sends) {
+					// Each half of the register is a volume for the output to the effects chip.
+					// TODO: 8 steps of the normal volume for each step here is a guess.
+					for(int i=0; i<2; i++) {
+						int const send = (base1[0x04] >> (i ? 0 : 4)) & 0xf;
+						if(send != 0xf)
+							fxval[i] += cur_val * std::min(m_voltab[std::min(vol + send*8, 255)] * cur_gain, VOL_CAP);
+					}
+				}
+				else
+					rbase[(rdelta + m_reverb_pos) & 0x1fff] += int16_t(cur_val*rbvol);
 
 				chan->pos = cur_pos;
 				chan->pfrac = cur_pfrac;
@@ -302,6 +321,10 @@ void k054539_device::sound_stream_update(sound_stream &stream)
 		m_reverb_pos = (m_reverb_pos + 1) & 0x1fff;
 		stream.put_int(0, sample, lval, 32768);
 		stream.put_int(1, sample, rval, 32768);
+		if(m_effect_sends) {
+			stream.put_int_clamp(2, sample, fxval[0], 32768);
+			stream.put_int_clamp(3, sample, fxval[1], 32768);
+		}
 	}
 }
 
@@ -326,7 +349,7 @@ void k054539_device::init_chip()
 	m_timer_state = 0;
 	memset(&m_ram[0], 0, 0x8000);
 
-	m_stream = stream_alloc(0, 2, clock() / 384);
+	m_stream = stream_alloc(0, m_effect_sends ? 4 : 2, clock() / 384);
 
 	save_item(NAME(m_voltab));
 	save_item(NAME(m_pantab));
@@ -341,6 +364,11 @@ void k054539_device::init_chip()
 	save_item(NAME(m_rom_addr));
 
 	save_item(NAME(m_timer_state));
+
+	save_item(STRUCT_MEMBER(m_channels, pos));
+	save_item(STRUCT_MEMBER(m_channels, pfrac));
+	save_item(STRUCT_MEMBER(m_channels, val));
+	save_item(STRUCT_MEMBER(m_channels, pval));
 }
 
 void k054539_device::write(offs_t offset, u8 data)
@@ -468,10 +496,21 @@ void k054539_device::write(offs_t offset, u8 data)
 	}
 
 	m_regs[offset] = data;
+
+	if((offset & ~0xc0) == 0x11f)
+		update_aux_volume(BIT(offset, 6, 2));
+}
+
+void k054539_device::update_aux_volume(int input)
+{
+	if(!m_aux_cb.isnull())
+		m_aux_cb(input, m_voltab[m_regs[0x11f + 0x40*input]]);
 }
 
 void k054539_device::device_post_load()
 {
+	for(int i=0; i<4; i++)
+		update_aux_volume(i);
 }
 
 u8 k054539_device::read(offs_t offset)
@@ -504,6 +543,7 @@ void k054539_device::device_start()
 
 	// resolve delegates
 	m_apan_cb.resolve();
+	m_aux_cb.resolve();
 
 	/*
 	    I've tried various equations on volume control but none worked consistently.

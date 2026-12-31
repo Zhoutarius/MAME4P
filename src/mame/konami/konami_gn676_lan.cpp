@@ -91,6 +91,16 @@ region/cab type and aren't interchangable with the NWK-TR versions.
 #include "emu.h"
 #include "konami_gn676_lan.h"
 
+#include "emuopts.h"
+
+#include "asio.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <random>
+#include <vector>
 
 //#define VERBOSE (LOG_GENERAL)
 
@@ -101,6 +111,216 @@ region/cab type and aren't interchangable with the NWK-TR versions.
 
 DEFINE_DEVICE_TYPE(KONAMI_GN676A_LAN, konami_gn676a_lan_device, "konami_gn676a_lan", "Konami GN676-PWB(H)A Network PCB")
 DEFINE_DEVICE_TYPE(KONAMI_GN676B_LAN, konami_gn676b_lan_device, "konami_gn676b_lan", "Konami GN676-PWB(H)B Network PCB")
+
+/*
+    The cable to the other cabinets, four at most.  Copies of MAME send each other the packets by UDP,
+    with the same options as the FireWire link in tsb12lv01a.cpp: every copy needs the addresses of all
+    others, separated by commas and with a port if it isn't -comm_remoteport.  There is no cable with
+    the default options.  Each cabinet needs its own Network ID in the game's test menu.
+
+    What the registers do was worked out from Thrill Drive's program:
+
+      01, 02    address in the RAM: node << 12, plus buffer * size of a buffer
+      03        data
+      04        bit 0 = network on
+      05        own node, 0 to 3
+      06, 07    2 bits for each of 8 nodes: 1 = nothing received, 2 = another error, 0 = fine.  The
+                program writes a field back with both bits inverted after reading it
+      0b        size of a buffer in units of 16 bytes: 0x20 in Thrill Drive, 0x11 in both Racing Jams
+      0c - 0f   4 bits for each node.  Bits 0 and 1: the buffer that the board has filled last, or the
+                one it sends.  Bits 2 and 3: the buffer that the program reads, or has filled last
+      1c, 1d    length of a packet, perhaps.  0x1fc in Thrill Drive, but 0x117 in both Racing Jams, more
+                than a buffer holds.  Whole buffers are sent here
+
+    Each node has three buffers, so that neither side has to wait for the other.  A packet has a serial
+    number and a checksum, and the games expect that some get lost: nothing is sent again here.
+
+      magic, checksum of the firmware, random number, serial number, node, size; data
+*/
+class konami_gn676_lan_device::cable
+{
+public:
+	static constexpr unsigned NODES = 8;
+	static constexpr unsigned BUFFER_SIZE = 0x550; // three fit into the memory of a node
+
+	cable(emu_options const &options) : m_socket(m_context)
+	{
+		std::string const hosts = options.comm_remotehost();
+		std::string const localport = options.comm_localport();
+		std::string const remoteport = options.comm_remoteport();
+		if ((hosts.empty() || (hosts == "127.0.0.1")) && (localport == remoteport))
+			return;
+
+		std::error_code err;
+		asio::ip::udp::resolver resolver(m_context);
+		for (size_t start = 0; start <= hosts.length(); )
+		{
+			size_t const end = std::min(hosts.find(',', start), hosts.length());
+			std::string const entry = hosts.substr(start, end - start);
+			start = end + 1;
+			size_t const colon = entry.find(':');
+			std::string const port = (colon == std::string::npos) ? remoteport : entry.substr(colon + 1);
+			auto const found = resolver.resolve(asio::ip::udp::v4(), entry.substr(0, colon), port, err);
+			if (err || found.empty())
+				osd_printf_error("Link: address %s not found\n", entry);
+			else
+				m_remotes.push_back(found.begin()->endpoint());
+		}
+		auto const local = asio::ip::make_address_v4(options.comm_localhost(), err);
+		if (!err)
+			m_socket.open(asio::ip::udp::v4(), err);
+		if (!err)
+			m_socket.bind(asio::ip::udp::endpoint(local, atoi(localport.c_str())), err);
+		if (!err)
+			m_socket.non_blocking(true, err);
+		if (err)
+			osd_printf_error("Link: can't use port %s: %s\n", localport, err.message());
+		m_id = std::random_device()();
+		m_ok = !err && !m_remotes.empty();
+	}
+
+	bool ok() const { return m_ok; }
+
+	bool alive(unsigned node) const
+	{
+		return m_peers[node].known && (std::chrono::steady_clock::now() - m_peers[node].heard < std::chrono::seconds(2));
+	}
+
+	void send(uint32_t firmware, unsigned node, uint8_t const *data, unsigned size)
+	{
+		std::array<uint32_t, HEADER> head{ MAGIC, firmware, m_id, ++m_serial, node, size };
+		for (uint32_t &word : head)
+			word = big_endianize_int32(word);
+		std::array<asio::const_buffer, 2> const out{ asio::buffer(head), asio::buffer(data, size) };
+		for (auto const &remote : m_remotes)
+		{
+			std::error_code err;
+			m_socket.send_to(out, remote, 0, err);
+			// it's normal that nobody listens there yet
+			if (err && (err != asio::error::connection_refused) && (err != asio::error::would_block) && (err != m_error))
+			{
+				m_error = err;
+				osd_printf_error("Link: can't send to %s: %s\n", remote.address().to_string(), err.message());
+			}
+		}
+	}
+
+	template <typename T> void poll(uint32_t firmware, unsigned own_node, T &&receive)
+	{
+		std::array<uint32_t, HEADER> head;
+		std::array<uint8_t, BUFFER_SIZE> data;
+		for (int errors = 0; errors < 16; )
+		{
+			std::error_code err;
+			asio::ip::udp::endpoint from;
+			std::array<asio::mutable_buffer, 2> const in{ asio::buffer(head), asio::buffer(data) };
+			size_t const length = m_socket.receive_from(in, from, 0, err);
+			if ((err == asio::error::would_block) || (err == asio::error::try_again))
+				break;
+			if (err)
+			{
+				errors++; // nobody listens at one of the addresses yet
+				continue;
+			}
+			if (length < sizeof(head))
+				continue;
+			for (uint32_t &word : head)
+				word = big_endianize_int32(word);
+			auto const [magic, sender_firmware, id, serial, node, size] = head;
+			if ((magic != MAGIC) || (sender_firmware != firmware) || (id == m_id) || (node >= NODES) || (size > BUFFER_SIZE) || (length != sizeof(head) + size))
+				continue;
+			if (node == own_node)
+			{
+				if (!m_conflict)
+					osd_printf_warning("Link: another cabinet has the same network ID, %u\n", node + 1);
+				m_conflict = true;
+				continue;
+			}
+			peer &other = m_peers[node];
+			if (other.known && (other.id == id) && (int32_t(serial - other.serial) <= 0))
+				continue; // overtaken by a newer one
+			if (!alive(node))
+				osd_printf_info("Link: cabinet %u is connected\n", node + 1);
+			other.known = true;
+			other.id = id;
+			other.serial = serial;
+			other.heard = std::chrono::steady_clock::now();
+			receive(node, data.data(), size);
+		}
+	}
+
+private:
+	static constexpr uint32_t MAGIC = 0x4d34504b;
+	static constexpr unsigned HEADER = 6;
+
+	struct peer
+	{
+		bool known = false;
+		uint32_t id = 0;
+		uint32_t serial = 0;
+		std::chrono::steady_clock::time_point heard;
+	};
+
+	asio::io_context m_context;
+	asio::ip::udp::socket m_socket;
+	std::vector<asio::ip::udp::endpoint> m_remotes;
+	std::array<peer, NODES> m_peers;
+	std::error_code m_error;
+	uint32_t m_id = 0;
+	uint32_t m_serial = 0;
+	bool m_conflict = false;
+	bool m_ok = false;
+};
+
+konami_gn676_lan_device::~konami_gn676_lan_device()
+{
+}
+
+bool konami_gn676_lan_device::linked() const
+{
+	return m_cable && !m_fpga_waiting_firmware && !m_fpga_is_stubbed && BIT(m_lanc2_reg[4], 0);
+}
+
+void konami_gn676_lan_device::poll_cable()
+{
+	m_cable->poll(m_fpga_firmware_crc, m_network_id,
+			[this] (unsigned node, uint8_t const *data, unsigned size)
+			{
+				// use the buffer that is neither the newest nor the one that the program reads
+				if (size != std::min<unsigned>(m_lanc2_reg[0x0b] << 4, cable::BUFFER_SIZE))
+					return;
+				uint8_t &select = m_lanc2_reg[0x0c + (node >> 1)];
+				unsigned const shift = (node & 1) * 4;
+				unsigned const newest = BIT(select, shift, 2);
+				unsigned const reading = BIT(select, shift + 2, 2);
+				unsigned buffer = 0;
+				while ((buffer == newest) || (buffer == reading))
+					buffer++;
+				std::copy_n(data, size, &m_lanc2_ram[(node << 12) + buffer * size]);
+				select = (select & ~(3 << shift)) | (buffer << shift);
+			});
+}
+
+void konami_gn676_lan_device::write_buffer_select(offs_t offset, uint8_t data)
+{
+	// the program can only change its own half of each field
+	uint8_t &select = m_lanc2_reg[offset];
+	uint8_t const old = select;
+	select = (old & 0x33) | (data & 0xcc);
+
+	unsigned const node = m_network_id;
+	if ((node < cable::NODES) && (offset == 0x0c + (node >> 1)))
+	{
+		unsigned const shift = (node & 1) * 4;
+		unsigned const buffer = BIT(select, shift + 2, 2);
+		if ((buffer != BIT(old, shift + 2, 2)) && (buffer < 3))
+		{
+			select = (select & ~(3 << shift)) | (buffer << shift);
+			unsigned const size = std::min<unsigned>(m_lanc2_reg[0x0b] << 4, cable::BUFFER_SIZE);
+			m_cable->send(m_fpga_firmware_crc, node, &m_lanc2_ram[(node << 12) + buffer * size], size);
+		}
+	}
+}
 
 konami_gn676_lan_device::konami_gn676_lan_device(const machine_config &mconfig, const device_type type, const char *tag, device_t *owner, uint32_t clock)
 	: device_t(mconfig, type, tag, owner, clock),
@@ -127,6 +347,10 @@ void konami_gn676b_lan_device::device_add_mconfig(machine_config &config)
 void konami_gn676_lan_device::device_start()
 {
 	m_lanc2_ram = std::make_unique<uint8_t[]>(0x8000);
+
+	m_cable = std::make_unique<cable>(machine().options());
+	if (!m_cable->ok())
+		m_cable.reset();
 
 	save_item(NAME(m_lanc2_ram_r));
 	save_item(NAME(m_lanc2_ram_w));
@@ -230,8 +454,10 @@ uint8_t konami_gn676_lan_device::lanc2_r(offs_t offset)
 			r = m_lanc2_ram[m_lanc2_ram_r];
 			m_lanc2_ram_r = (m_lanc2_ram_r + 1) & 0x7fff;
 
-			if (!m_fpga_is_stubbed)
-				r = 0xff; // HACK: network traffic isn't implemented so give dummy data
+			// without a cable, give dummy data, except in Racing Jam's power-on test of this memory,
+			// before the network is enabled
+			if (!m_cable && !m_fpga_is_stubbed && BIT(m_lanc2_reg[4], 0))
+				r = 0xff;
 			break;
 
 		case 6:
@@ -243,7 +469,16 @@ uint8_t konami_gn676_lan_device::lanc2_r(offs_t offset)
 				m_lanc2_reg[offset]++;
 			}
 			else
-				r = 0x55; // HACK: force clients to show as disconnected
+			{
+				r = 0x55; // nothing received
+				if (linked())
+				{
+					poll_cable();
+					for (unsigned i = 0; i < 4; i++)
+						if (m_cable->alive((offset - 6) * 4 + i))
+							r &= ~(3 << (i * 2));
+				}
+			}
 			break;
 
 		case 9:
@@ -260,7 +495,13 @@ uint8_t konami_gn676_lan_device::lanc2_r(offs_t offset)
 
 		case 0x0c:
 		case 0x0d:
-			// Used with reg 6/7 to determine info about clients
+		case 0x0e:
+		case 0x0f:
+			if (linked())
+			{
+				poll_cable();
+				r = m_lanc2_reg[offset];
+			}
 			break;
 
 		case 0x10:
@@ -284,6 +525,12 @@ void konami_gn676_lan_device::lanc2_w(offs_t offset, uint8_t data)
 	}
 
 	LOG("%s: lanc2_w: wrote %02X to %08X\n", tag(), data, offset, machine().describe_context());
+
+	if (linked() && (offset >= 0x0c) && (offset <= 0x0f))
+	{
+		write_buffer_select(offset, data);
+		return;
+	}
 
 	m_lanc2_reg[offset] = data;
 

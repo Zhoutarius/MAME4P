@@ -42,8 +42,23 @@ void i386_device::x87_set_tag(int reg, int tag)
 	m_x87_tw |= (tag << shift);
 }
 
-void i386_device::x87_write_stack(int i, extFloat80_t value, bool update_tag)
+// With the recompiler all calculations have 53 bits instead of 64, no matter which of the
+// two executes an instruction: the results must not depend on what has been recompiled when.
+int i386_device::x87_precision() const
 {
+	int const pc = (m_x87_cw >> X87_CW_PC_SHIFT) & X87_CW_PC_MASK;
+	return (m_x87_double && pc == X87_CW_PC_EXTEND) ? X87_CW_PC_DOUBLE : pc;
+}
+
+// exact: for moving 64-bit integers and 80-bit numbers around without losing any bits
+void i386_device::x87_write_stack(int i, extFloat80_t value, bool update_tag, bool exact)
+{
+	if (m_x87_double && !exact)
+	{
+		auto const flags = softfloat_exceptionFlags;
+		value = f64_to_extF80(extF80_to_f64(value));
+		softfloat_exceptionFlags = flags;
+	}
 	ST(i) = value;
 
 	if (update_tag)
@@ -246,17 +261,32 @@ void i386_device::x87_reset()
  *
  *************************************/
 
+// 24 bits, but all exponents
+extFloat80_t i386_device::x87_round_single(extFloat80_t value)
+{
+	extF80_roundingPrecision = 32;
+	extFloat80_t const result = extF80_mul(value, fx80_one);
+	extF80_roundingPrecision = 80;
+	return result;
+}
+
 extFloat80_t i386_device::x87_add(extFloat80_t a, extFloat80_t b)
 {
 	extFloat80_t result = { 0 };
 
-	switch ((m_x87_cw >> X87_CW_PC_SHIFT) & X87_CW_PC_MASK)
+	switch (x87_precision())
 	{
 		case X87_CW_PC_SINGLE:
 		{
-			float32_t a32 = extF80_to_f32(a);
-			float32_t b32 = extF80_to_f32(b);
-			result = f32_to_extF80(f32_add(a32, b32));
+			// only the result has 24 bits, not the operands
+			if (m_x87_double)
+				result = x87_round_single(f64_to_extF80(f64_add(extF80_to_f64(a), extF80_to_f64(b))));
+			else
+			{
+				extF80_roundingPrecision = 32;
+				result = extF80_add(a, b);
+				extF80_roundingPrecision = 80;
+			}
 			break;
 		}
 		case X87_CW_PC_DOUBLE:
@@ -280,13 +310,19 @@ extFloat80_t i386_device::x87_sub(extFloat80_t a, extFloat80_t b)
 {
 	extFloat80_t result = { 0 };
 
-	switch ((m_x87_cw >> X87_CW_PC_SHIFT) & X87_CW_PC_MASK)
+	switch (x87_precision())
 	{
 		case X87_CW_PC_SINGLE:
 		{
-			float32_t a32 = extF80_to_f32(a);
-			float32_t b32 = extF80_to_f32(b);
-			result = f32_to_extF80(f32_sub(a32, b32));
+			// only the result has 24 bits, not the operands
+			if (m_x87_double)
+				result = x87_round_single(f64_to_extF80(f64_sub(extF80_to_f64(a), extF80_to_f64(b))));
+			else
+			{
+				extF80_roundingPrecision = 32;
+				result = extF80_sub(a, b);
+				extF80_roundingPrecision = 80;
+			}
 			break;
 		}
 		case X87_CW_PC_DOUBLE:
@@ -310,13 +346,19 @@ extFloat80_t i386_device::x87_mul(extFloat80_t a, extFloat80_t b)
 {
 	extFloat80_t val = { 0 };
 
-	switch ((m_x87_cw >> X87_CW_PC_SHIFT) & X87_CW_PC_MASK)
+	switch (x87_precision())
 	{
 		case X87_CW_PC_SINGLE:
 		{
-			float32_t a32 = extF80_to_f32(a);
-			float32_t b32 = extF80_to_f32(b);
-			val = f32_to_extF80(f32_mul(a32, b32));
+			// only the result has 24 bits, not the operands
+			if (m_x87_double)
+				val = x87_round_single(f64_to_extF80(f64_mul(extF80_to_f64(a), extF80_to_f64(b))));
+			else
+			{
+				extF80_roundingPrecision = 32;
+				val = extF80_mul(a, b);
+				extF80_roundingPrecision = 80;
+			}
 			break;
 		}
 		case X87_CW_PC_DOUBLE:
@@ -341,13 +383,19 @@ extFloat80_t i386_device::x87_div(extFloat80_t a, extFloat80_t b)
 {
 	extFloat80_t val = { 0 };
 
-	switch ((m_x87_cw >> X87_CW_PC_SHIFT) & X87_CW_PC_MASK)
+	switch (x87_precision())
 	{
 		case X87_CW_PC_SINGLE:
 		{
-			float32_t a32 = extF80_to_f32(a);
-			float32_t b32 = extF80_to_f32(b);
-			val = f32_to_extF80(f32_div(a32, b32));
+			// only the result has 24 bits, not the operands
+			if (m_x87_double)
+				val = x87_round_single(f64_to_extF80(f64_div(extF80_to_f64(a), extF80_to_f64(b))));
+			else
+			{
+				extF80_roundingPrecision = 32;
+				val = extF80_div(a, b);
+				extF80_roundingPrecision = 80;
+			}
 			break;
 		}
 		case X87_CW_PC_DOUBLE:
@@ -2351,9 +2399,18 @@ void i386_device::x87_fsqrt(uint8_t modrm)
 			m_x87_sw |= X87_SW_IE;
 			result = fx80_inan;
 		}
+		else if (m_x87_double)
+		{
+			result = f64_to_extF80(f64_sqrt(extF80_to_f64(value)));
+			if (x87_precision() == X87_CW_PC_SINGLE)
+				result = x87_round_single(result);
+		}
 		else
 		{
+			if (x87_precision() == X87_CW_PC_SINGLE)
+				extF80_roundingPrecision = 32;
 			result = extF80_sqrt(value);
+			extF80_roundingPrecision = 80;
 		}
 	}
 
@@ -2767,7 +2824,7 @@ void i386_device::x87_fld_m80real(uint8_t modrm)
 	if (x87_check_exceptions())
 	{
 		x87_set_stack_top(ST_TO_PHYS(7));
-		x87_write_stack(0, value, true);
+		x87_write_stack(0, value, true, true);
 	}
 
 	CYCLES(6);
@@ -2876,7 +2933,7 @@ void i386_device::x87_fild_m64int(uint8_t modrm)
 	if (x87_check_exceptions())
 	{
 		x87_set_stack_top(ST_TO_PHYS(7));
-		x87_write_stack(0, value, true);
+		x87_write_stack(0, value, true, true);
 	}
 
 	CYCLES(10);
@@ -4958,7 +5015,7 @@ void i386_device::x87_frstor(uint8_t modrm)
 	}
 
 	for (int i = 0; i < 8; ++i)
-		x87_write_stack(i, READ80(ea + i*10), false);
+		x87_write_stack(i, READ80(ea + i*10), false, true);
 
 	CYCLES((m_cr[0] & CR0_PE) ? 34 : 44);
 }
@@ -5052,6 +5109,8 @@ void i386_device::x87_invalid(uint8_t modrm)
 
 void i386_device::i386_x87_group_d8()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5063,6 +5122,8 @@ void i386_device::i386_x87_group_d8()
 
 void i386_device::i386_x87_group_d9()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5074,6 +5135,8 @@ void i386_device::i386_x87_group_d9()
 
 void i386_device::i386_x87_group_da()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5085,6 +5148,8 @@ void i386_device::i386_x87_group_da()
 
 void i386_device::i386_x87_group_db()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5096,6 +5161,8 @@ void i386_device::i386_x87_group_db()
 
 void i386_device::i386_x87_group_dc()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5107,6 +5174,8 @@ void i386_device::i386_x87_group_dc()
 
 void i386_device::i386_x87_group_dd()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5118,6 +5187,8 @@ void i386_device::i386_x87_group_dd()
 
 void i386_device::i386_x87_group_de()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);
@@ -5129,6 +5200,8 @@ void i386_device::i386_x87_group_de()
 
 void i386_device::i386_x87_group_df()
 {
+	if (m_drc)
+		m_drc->fpu_to_interpreter();
 	if (m_cr[0] & (CR0_TS | CR0_EM))
 	{
 		i386_trap(FAULT_NM, 0);

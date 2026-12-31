@@ -2350,6 +2350,26 @@ void i386_device::i386_int()               // Opcode 0xcd
 	int interrupt = FETCH();
 	CYCLES(CYCLES_INT);
 	m_ext = 0; // not an external interrupt
+
+	// Usual in virtual 8086 mode: there is no gate for this interrupt or privilege level, and the monitor
+	// program gets a general protection fault for every call of DOS and the BIOS. i386_trap would do the same
+	// by throwing an exception, but that takes much longer than the whole rest.
+	if (PROTECTED_MODE && m_CPL)
+	{
+		int const entry = interrupt * 8;
+		uint32_t const v2 = READ32PL(m_idtr.base + entry + 4, 0);
+		int const type = BIT(v2, 8, 5);
+		if (entry >= m_idtr.limit || !(type == 0x05 || type == 0x06 || type == 0x07 || type == 0x0e || type == 0x0f) || BIT(v2, 13, 2) < m_CPL)
+		{
+			m_lock = false;
+			debugger_exception_hook(interrupt);
+			m_cycles -= 4;
+			m_ext = 1;
+			i386_trap_with_error(FAULT_GP, 0, 0, entry + 2);
+			return;
+		}
+	}
+
 	i386_trap(interrupt, 1);
 	m_ext = 1;
 }

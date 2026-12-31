@@ -14,6 +14,7 @@ class intelfsh_device : public device_t,
 {
 public:
 	uint8_t *base() { return &m_data[0]; }
+	uint32_t size() const { return m_size; }
 
 	bool is_ready();
 
@@ -62,9 +63,9 @@ protected:
 	uint16_t                 m_byte_count;
 	bool                     m_sdp;
 
-	uint8_t                  m_write_buffer[32];
-	uint32_t                 m_write_buffer_start_address;
-	uint32_t                 m_write_buffer_count;
+	uint8_t                  m_write_buffer[32] = { };
+	uint32_t                 m_write_buffer_start_address = 0;
+	uint32_t                 m_write_buffer_count = 0;
 
 	bool                     m_fast_mode;
 };
@@ -191,6 +192,12 @@ class atmel_29c020_device : public intelfsh8_device
 {
 public:
 	atmel_29c020_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+};
+
+class sharp_lh28f004s_device : public intelfsh8_device
+{
+public:
+	sharp_lh28f004s_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
 class sharp_lh28f016s_device : public intelfsh8_device
@@ -421,6 +428,7 @@ public:
 
 // device type definition
 DECLARE_DEVICE_TYPE(INTEL_28F016S5,          intel_28f016s5_device)
+DECLARE_DEVICE_TYPE(SHARP_LH28F004S,         sharp_lh28f004s_device)
 DECLARE_DEVICE_TYPE(SHARP_LH28F016S,         sharp_lh28f016s_device)
 DECLARE_DEVICE_TYPE(SHARP_LH28F016S_16BIT,   sharp_lh28f016s_16bit_device)
 DECLARE_DEVICE_TYPE(ATMEL_29C010,            atmel_29c010_device)

@@ -560,6 +560,7 @@ void ppc_device::device_start()
 	m_cache.allocate_cache(mconfig().options().drc_rwx());
 	m_core = m_cache.alloc_near<internal_ppc_state>();
 	memset(m_core, 0, sizeof(internal_ppc_state));
+	m_core->fprf_result = FPRF_RESULT_NONE;
 
 	// init bitmap of which logical pages have compiled code
 	m_codepage_bits.assign(CODEPAGE_SIZE, 0);    // 0x1'0000'0000 / 4096 = 0x10'0000
@@ -594,6 +595,9 @@ void ppc_device::device_start()
 	std::fill(std::begin(m_exception), std::end(m_exception), nullptr);
 	std::fill(std::begin(m_exception_norecover), std::end(m_exception_norecover), nullptr);
 	m_fpscr_finish = nullptr;
+	m_fpscr_sync = nullptr;
+	m_fpscr_summary = nullptr;
+	std::fill(std::begin(m_fp_special), std::end(m_fp_special), nullptr);
 	m_code_write_reset = nullptr;
 
 	/* initialize the implementation state tables */
@@ -694,6 +698,8 @@ void ppc_device::device_start()
 	m_pit_reload = 0;
 	m_irqstate = 0;
 	memset(m_buffered_dma_rate, 0, sizeof(m_buffered_dma_rate));
+	memset(m_dma_request, 0, sizeof(m_dma_request));
+	memset(m_dma_active, 0, sizeof(m_dma_active));
 	m_system_clock = 0;
 	m_cpu_clock = 0;
 	m_tb_zero_cycles = 0;
@@ -847,7 +853,7 @@ void ppc_device::device_start()
 
 	for (int regnum = 0; regnum < 32; regnum++)
 		state_add(PPC_F0 + regnum, string_format("F%d", regnum).c_str(), m_core->f[regnum]).formatstr("%12s");
-	state_add(PPC_FPSCR, "FPSCR", m_core->fpscr).formatstr("%08X");
+	state_add(PPC_FPSCR, "FPSCR", m_core->fpscr).callimport().callexport().formatstr("%08X");
 
 	state_add(STATE_GENPC, "GENPC", m_core->pc).noshow();
 	state_add(STATE_GENPCBASE, "CURPC", m_core->pc).noshow();
@@ -948,11 +954,6 @@ void ppc_device::device_start()
 		static_generate_nocode_handler();
 		static_generate_out_of_cycles();
 		static_generate_tlb_mismatch();
-		// 601 has a unified cache, so code can self-modify without icbi.
-		// PPCDRC_STRICT_601_SELF_MODIFY causes the write accessors to watch for stores
-		// to compiled code pages.
-		if (m_flavor == PPC_MODEL_601 && (m_drcoptions & PPCDRC_STRICT_601_SELF_MODIFY))
-			static_generate_code_write_reset();
 		if (m_cap & PPCCAP_603_MMU)
 			static_generate_swap_tgpr();
 
@@ -977,10 +978,40 @@ void ppc_device::device_start()
 			static_generate_exception(EXCEPTION_DTLBMISSS, true,  "exception_dtlb_miss_store");
 		}
 
-		// add the shared floating-point status-flag finalizer
+		// add the shared floating-point status-flag handling
 		static_generate_fpscr_finish();
+		static_generate_fp_special();
 
-		/* add subroutines for memory accesses */
+	}
+	catch (drcuml_block::abort_compilation &)
+	{
+		fatalerror("Error generating PPC static handlers\n");
+	}
+
+	/* mark the cache dirty so it is updated on next execute */
+	m_cache_dirty = true;
+}
+
+/*-------------------------------------------------
+    static_generate_memory_handlers - generate the
+    memory accessor subroutines.  These bake in
+    the fast RAM regions, so they are generated at
+    the first reset, after the driver has added
+    its fast RAM regions
+-------------------------------------------------*/
+
+void ppc_device::static_generate_memory_handlers()
+{
+	try
+	{
+		// the write accessors dispatch to this, so it follows the same option value
+		// 601 has a unified cache, so code can self-modify without icbi.
+		// PPCDRC_STRICT_601_SELF_MODIFY causes the write accessors to watch for stores
+		// to compiled code pages.
+		if (m_flavor == PPC_MODEL_601 && (m_drcoptions & PPCDRC_STRICT_601_SELF_MODIFY))
+			static_generate_code_write_reset();
+
+		// add subroutines for memory accesses
 		for (int mode = 0; mode < 8; mode++)
 		{
 			static_generate_memory_accessor(mode, 1, false, false, false, "read8", m_read8[mode], nullptr);
@@ -1009,9 +1040,33 @@ void ppc_device::device_start()
 	{
 		fatalerror("Error generating PPC static handlers\n");
 	}
+}
 
-	/* mark the cache dirty so it is updated on next execute */
-	m_cache_dirty = true;
+
+/*-------------------------------------------------
+    fpscr_sync - fold a deferred FPRF result into
+    the FPSCR; the result is always finite.  This
+    must classify like the FPRF tail of the DRC's
+    fpscr_finish
+-------------------------------------------------*/
+
+void ppc_device::fpscr_sync()
+{
+	uint64_t const bits = m_core->fprf_result;
+	if (bits == FPRF_RESULT_NONE)
+		return;
+	m_core->fprf_result = FPRF_RESULT_NONE;
+
+	uint64_t const magnitude = bits & 0x7fffffffffffffffULL;
+	bool const negative = BIT(bits, 63);
+	uint32_t fprf;
+	if (magnitude == 0)
+		fprf = negative ? FPRF_NEG_ZERO : FPRF_POS_ZERO;
+	else if (magnitude < 0x0010000000000000ULL)
+		fprf = negative ? FPRF_NEG_DENORM : FPRF_POS_DENORM;
+	else
+		fprf = negative ? FPRF_NEG_NORMAL : FPRF_POS_NORMAL;
+	m_core->fpscr = (m_core->fpscr & ~FPRF_MASK) | fprf;
 }
 
 void ppc_device::state_export(const device_state_entry &entry)
@@ -1037,6 +1092,10 @@ void ppc_device::state_export(const device_state_entry &entry)
 		case PPC_DEC:
 			m_debugger_temp = get_decrementer();
 			break;
+
+		case PPC_FPSCR:
+			fpscr_sync();
+			break;
 	}
 }
 
@@ -1044,6 +1103,10 @@ void ppc_device::state_import(const device_state_entry &entry)
 {
 	switch (entry.index())
 	{
+		case PPC_FPSCR:
+			m_core->fprf_result = FPRF_RESULT_NONE;
+			break;
+
 		case PPC_CR:
 			set_cr(m_debugger_temp);
 			break;
@@ -1212,12 +1275,57 @@ void ppc_device::device_stop()
 
 
 /*-------------------------------------------------
+    device_pre_save - fold any deferred FPRF into
+    the FPSCR, so the state holds its architected
+    value
+-------------------------------------------------*/
+
+void ppc_device::device_pre_save()
+{
+	fpscr_sync();
+}
+
+
+/*-------------------------------------------------
+    device_post_load - rebuild the DRC mode, which
+    is only updated when the MSR changes, and drop
+    compiled code, as memory may hold other code
+-------------------------------------------------*/
+
+void ppc_device::device_post_load()
+{
+	m_core->fprf_result = FPRF_RESULT_NONE;
+
+	// same as generate_update_mode()
+	const uint32_t msr = m_core->msr;
+	uint32_t mode = (m_flavor == PPC_MODEL_601) ? BIT(m_core->spr[SPR603_HID0], 3) : (msr & MSR_LE);
+	if ((m_cap & PPCCAP_OEA) || (m_flavor == PPC_MODEL_403GCX))
+		mode |= (msr & MSROEA_DR) ? 0x02 : 0;
+	if (m_cap & PPCCAP_4XX)
+		mode |= (msr & MSR4XX_PE) ? 0x02 : 0;
+	mode |= (msr & MSR_PR) ? 0x04 : 0;
+	m_core->mode = mode;
+
+	m_cache_dirty = true;
+}
+
+
+/*-------------------------------------------------
     ppccom_reset - reset the state of all the
     registers
 -------------------------------------------------*/
 
 void ppc_device::device_reset()
 {
+	m_core->fprf_result = FPRF_RESULT_NONE;
+
+	// the memory accessors are generated once, after the driver has added its fast RAM regions
+	if (!m_read8[0])
+	{
+		static_generate_memory_handlers();
+		m_cache_dirty = true;
+	}
+
 	/* initialize the OEA state */
 	if (m_cap & PPCCAP_OEA)
 	{
@@ -1541,6 +1649,29 @@ void ppc_device::ppccom_tlb_fill()
 
 
 /*-------------------------------------------------
+    compile_time_tlb_fill - fill the fetch TLB
+    entry for a page the recompiler is about to
+    validate, without disturbing the 603 miss
+    registers the translation also writes
+-------------------------------------------------*/
+
+void ppc_device::compile_time_tlb_fill(offs_t pc)
+{
+	uint32_t const cmp = m_core->mmu603_cmp;
+	uint32_t const hash0 = m_core->mmu603_hash[0];
+	uint32_t const hash1 = m_core->mmu603_hash[1];
+
+	offs_t address = pc;
+	if (ppccom_translate_address_internal(TR_FETCH, false, address) <= 1)
+		vtlb_fill(pc, address, TR_FETCH);
+
+	m_core->mmu603_cmp = cmp;
+	m_core->mmu603_hash[0] = hash0;
+	m_core->mmu603_hash[1] = hash1;
+}
+
+
+/*-------------------------------------------------
     ppccom_tlb_flush - flush the entire TLB,
     including fixed entries
 -------------------------------------------------*/
@@ -1606,11 +1737,79 @@ bool ppc_device::invalidate_code_range(offs_t start, offs_t end)
 		if (BIT(m_codepage_bits[page >> 3], page & 7))
 		{
 			m_drcuml->hash_invalidate_range(page << 12, (page << 12) | 0xfff);
+			m_code_snapshots.erase(page);
 			invalidated = true;
 		}
 		page++;
 	}
 	return invalidated;
+}
+
+
+/*-------------------------------------------------
+    snapshot_code_page - remember the contents of
+    a page the DRC has just compiled code from
+    (see icache_flash_invalidate)
+-------------------------------------------------*/
+
+void ppc_device::snapshot_code_page(uint32_t page, uint32_t physbase)
+{
+	auto const [it, inserted] = m_code_snapshots.try_emplace(page);
+	if (!inserted && it->second.physbase == physbase)
+		return;
+
+	code_page_snapshot &snap = it->second;
+	snap.physbase = physbase;
+	if (!snap.words)
+		snap.words = std::make_unique<uint32_t []>(0x1000 / 4);
+
+	// Copy the page straight out of host memory when it is plain RAM or ROM
+	// (the common case), otherwise fetch it a word at a time.
+	const void *const src = (m_cap & PPCCAP_4XX) ? m_cache32.read_ptr(physbase) : m_cache64.read_ptr(physbase);
+	snap.raw = src != nullptr;
+	if (snap.raw)
+	{
+		memcpy(snap.words.get(), src, 0x1000);
+		return;
+	}
+	for (int i = 0; i < 0x1000 / 4; i++)
+		snap.words[i] = m_pr32(physbase + i * 4);
+}
+
+
+/*-------------------------------------------------
+    icache_flash_invalidate - HID0[ICFI] was set:
+    discard compiled code for every page whose
+    bytes changed since it was compiled.  Returns
+    true if anything was invalidated.
+-------------------------------------------------*/
+
+bool ppc_device::icache_flash_invalidate()
+{
+	std::vector<uint32_t> changed;
+	for (auto const &[page, snap] : m_code_snapshots)
+	{
+		if (snap.raw)
+		{
+			const void *const src = (m_cap & PPCCAP_4XX) ? m_cache32.read_ptr(snap.physbase) : m_cache64.read_ptr(snap.physbase);
+			if (!src || memcmp(snap.words.get(), src, 0x1000))
+				changed.push_back(page);
+			continue;
+		}
+
+		for (int i = 0; i < 0x1000 / 4; i++)
+		{
+			if (snap.words[i] != m_pr32(snap.physbase + i * 4))
+			{
+				changed.push_back(page);
+				break;
+			}
+		}
+	}
+
+	for (uint32_t page : changed)
+		invalidate_code_range(page << 12, (page << 12) | 0xfff);
+	return !changed.empty();
 }
 
 
@@ -2093,8 +2292,18 @@ void ppc_device::ppccom_execute_mtspr()
 				return;
 
 			/* write-through no-ops */
-			case SPR603_RPA:
 			case SPR603_HID0:
+			{
+				m_core->spr[m_core->param0] = m_core->param1;
+
+				// Setting ICFI invalidates the whole instruction cache.  Tell the
+				// DRC (via param1) whether compiled code was discarded, so it can
+				// leave the current block like it does after an icbi.
+				const bool icfi = m_core->param1 & 0x00000800;
+				m_core->param1 = (icfi && icache_flash_invalidate()) ? 1 : 0;
+				return;
+			}
+			case SPR603_RPA:
 			case SPR603_HID1:
 			case SPR603_IABR:
 			case SPR603_HID2:
@@ -2601,19 +2810,24 @@ bool ppc_device::ppc4xx_dma_decrement_count(int dmachan)
 
 		ppc4xx_dma_update_irq_states();
 
-		int64_t numdata = dmaregs[DCR4XX_DMACT0];
-		if (numdata == 0)
-			numdata = 65536;
+		// a peripheral that asks for its data just goes on with the next block
+		if (m_buffered_dma_rate[dmachan] != 0)
+		{
+			int64_t numdata = dmaregs[DCR4XX_DMACT0];
+			if (numdata == 0)
+				numdata = 65536;
 
-		int64_t time = (numdata * 1000000) / m_buffered_dma_rate[dmachan];
+			int64_t time = (numdata * 1000000) / m_buffered_dma_rate[dmachan];
 
-		m_buffered_dma_timer[dmachan]->adjust(attotime::from_usec(time), dmachan);
+			m_buffered_dma_timer[dmachan]->adjust(attotime::from_usec(time), dmachan);
+		}
 	}
 	else
 	{
 		/* set the complete bit and handle interrupts */
 		m_dcr[DCR4XX_DMASR] |= 1 << (31 - dmachan);
 	//  m_dcr[DCR4XX_DMASR] |= 1 << (27 - dmachan);
+		m_dma_active[dmachan] = 0;
 		ppc4xx_dma_update_irq_states();
 
 		m_buffered_dma_timer[dmachan]->adjust(attotime::never, false);
@@ -2727,6 +2941,61 @@ TIMER_CALLBACK_MEMBER( ppc_device::ppc4xx_buffered_dma_callback )
 
 
 /*-------------------------------------------------
+    ppc4xx_dma_service_request - transfer data for
+    an external peripheral, for as long as it asks
+    for it
+-------------------------------------------------*/
+
+void ppc_device::ppc4xx_dma_service_request(int dmachan)
+{
+	static const uint8_t dma_transfer_width[4] = { 1, 2, 4, 16 };
+	uint32_t *dmaregs = &m_dcr[8 * dmachan];
+
+	while (m_dma_request[dmachan] && m_dma_active[dmachan] && (dmaregs[DCR4XX_DMACR0] & PPC4XX_DMACR_CE))
+	{
+		const uint8_t width = dma_transfer_width[(dmaregs[DCR4XX_DMACR0] & PPC4XX_DMACR_PW_MASK) >> 26];
+		const uint32_t mem_mask = (width < 4) ? ((1U << (width * 8)) - 1) : 0xffffffff;
+
+		// the memory address is in the destination address register in both directions
+		const uint32_t address = dmaregs[DCR4XX_DMADA0];
+		if (dmaregs[DCR4XX_DMACR0] & PPC4XX_DMACR_DAI)
+			dmaregs[DCR4XX_DMADA0] += width;
+
+		if (dmaregs[DCR4XX_DMACR0] & PPC4XX_DMACR_TD)
+		{
+			/* peripheral to memory */
+			uint32_t data = 0;
+			if (!m_ext_dma_read_cb[dmachan].isnull())
+				data = (m_ext_dma_read_cb[dmachan])(*m_program, width, mem_mask);
+
+			switch (width)
+			{
+				case 1: m_program->write_byte(address, data); break;
+				case 2: m_program->write_word(address, data); break;
+				default: m_program->write_dword(address, data); break;
+			}
+		}
+		else
+		{
+			/* memory to peripheral */
+			uint32_t data;
+			switch (width)
+			{
+				case 1: data = m_program->read_byte(address); break;
+				case 2: data = m_program->read_word(address); break;
+				default: data = m_program->read_dword(address); break;
+			}
+
+			if (!m_ext_dma_write_cb[dmachan].isnull())
+				(m_ext_dma_write_cb[dmachan])(width, data);
+		}
+
+		ppc4xx_dma_decrement_count(dmachan);
+	}
+}
+
+
+/*-------------------------------------------------
     ppc4xx_dma_fetch_transmit_byte - fetch a byte
     to send to a peripheral
 -------------------------------------------------*/
@@ -2802,6 +3071,13 @@ void ppc_device::ppc4xx_dma_exec(int dmachan)
 			if (((dmaregs[DCR4XX_DMACR0] & PPC4XX_DMACR_PL) >> 28) == 0)
 			{
 				/* buffered DMA with external peripheral */
+
+				if (m_buffered_dma_rate[dmachan] == 0)
+				{
+					m_dma_active[dmachan] = 1;
+					ppc4xx_dma_service_request(dmachan);
+					break;
+				}
 
 				int64_t numdata = dmaregs[DCR4XX_DMACT0];
 				if (numdata == 0)
@@ -3219,8 +3495,27 @@ void ppc4xx_device::ppc4xx_set_dma_read_handler(int channel, read32_delegate cal
 
 void ppc4xx_device::ppc4xx_set_dma_write_handler(int channel, write32sm_delegate callback, int rate)
 {
+	// leave these out of the save states of boards that don't use external DMA, for compatibility
+	if (std::all_of(std::begin(m_ext_dma_write_cb), std::end(m_ext_dma_write_cb), [] (const write32sm_delegate &cb) { return cb.isnull(); }))
+	{
+		save_item(NAME(m_dma_request));
+		save_item(NAME(m_dma_active));
+	}
+
 	m_ext_dma_write_cb[channel] = callback;
 	m_buffered_dma_rate[channel] = rate;
+}
+
+
+/*-------------------------------------------------
+    ppc4xx_set_dma_request - PowerPC 4XX-specific
+    external DMA request line
+-------------------------------------------------*/
+
+void ppc4xx_device::ppc4xx_set_dma_request(int channel, int state)
+{
+	m_dma_request[channel] = (state != CLEAR_LINE) ? 1 : 0;
+	ppc4xx_dma_service_request(channel);
 }
 
 /*-------------------------------------------------

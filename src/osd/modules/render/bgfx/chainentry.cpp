@@ -13,6 +13,7 @@
 
 #include <bgfx/bgfx.h>
 #include <bx/math.h>
+#include <algorithm>
 #include <cmath>
 
 #include "chainentry.h"
@@ -72,6 +73,12 @@ void bgfx_chain_entry::submit(int view, chain_manager::screen_prim &prim, textur
 		return;
 	}
 
+	// Restore every uniform on this pass's (possibly shared/cached, see the comment on
+	// reset_uniforms_to_default) effect to its JSON-declared default BEFORE applying this pass's own
+	// bindings below - otherwise a uniform this pass doesn't explicitly rebind could keep whatever
+	// value a different pass/chain last left on the shared effect instance.
+	m_effect->reset_uniforms_to_default();
+
 	for (bgfx_input_pair* input : m_inputs)
 	{
 		input->bind(m_effect, screen);
@@ -88,7 +95,13 @@ void bgfx_chain_entry::submit(int view, chain_manager::screen_prim &prim, textur
 	}
 
 	bgfx::TransientVertexBuffer buffer;
-	put_screen_buffer(view_width, view_height, tint, &buffer);
+	if (!put_screen_buffer(view_width, view_height, tint, &buffer))
+	{
+		// Transient buffers are shared by every submit in the frame.  A chain pass becoming
+		// active at runtime (for example Deconvergence when a convergence slider leaves zero)
+		// can exhaust the remaining space.  Never pass an uninitialised handle to bgfx.
+		return;
+	}
 	bgfx::setVertexBuffer(0, &buffer);
 
 	setup_auto_uniforms(prim, textures, screen_count, view_width, view_height, screen_width, screen_height, screen_scale_x, screen_scale_y, screen_offset_x, screen_offset_y,
@@ -100,6 +113,13 @@ void bgfx_chain_entry::submit(int view, chain_manager::screen_prim &prim, textur
 		{
 			uniform->bind();
 		}
+	}
+
+	// Apply any runtime uniform overrides (e.g. a per-frame CPU-computed value) on top.
+	for (auto& [uname, uvals] : m_uniform_overrides)
+	{
+		bgfx_uniform* u = m_effect->uniform(uname);
+		if (u) u->set(const_cast<float*>(uvals.data()), sizeof(float) * 4);
 	}
 
 	m_effect->submit(view);
@@ -154,8 +174,12 @@ void bgfx_chain_entry::setup_screensize_uniforms(texture_manager& textures, uint
 	if (m_inputs.size() > 0)
 	{
 		std::string name = m_inputs[0]->texture() + std::to_string(screen);
-		width = float(textures.provider(name)->width());
-		height = float(textures.provider(name)->height());
+		bgfx_texture_handle_provider* prov = textures.provider(name);
+		if (prov != nullptr)
+		{
+			width = float(prov->width());
+			height = float(prov->height());
+		}
 	}
 
 	bgfx_uniform* screen_dims = m_effect->uniform("u_screen_dims");
@@ -181,6 +205,13 @@ void bgfx_chain_entry::setup_screenscale_uniforms(float screen_scale_x, float sc
 		float values[2] = { screen_scale_x, screen_scale_y };
 		screen_scale->set(values, sizeof(float) * 2);
 	}
+}
+
+void bgfx_chain_entry::set_uniform(const std::string& uname, const float* vals, int count)
+{
+	auto& arr = m_uniform_overrides[uname];
+	arr.fill(0.0f);
+	std::copy_n(vals, std::min(count, 4), arr.begin());
 }
 
 void bgfx_chain_entry::setup_screenoffset_uniforms(float screen_offset_x, float screen_offset_y)
@@ -265,7 +296,7 @@ void bgfx_chain_entry::setup_quaddims_uniform(chain_manager::screen_prim &prim) 
 	bgfx_uniform* quad_dims_uniform = m_effect->uniform("u_quad_dims");
 	if (quad_dims_uniform != nullptr)
 	{
-		float values[2] = { float(prim.m_quad_width), float(prim.m_quad_height) };
+		float values[2] = { float(prim.m_content_width), float(prim.m_content_height) };
 		quad_dims_uniform->set(values, sizeof(float) * 2);
 	}
 }
@@ -306,7 +337,10 @@ bool bgfx_chain_entry::setup_view(texture_manager &textures, int view, uint16_t 
 	const bgfx::Caps* caps = bgfx::getCaps();
 
 	std::string name = m_inputs[0]->texture() + std::to_string(screen);
-	const float right_ratio = float(textures.provider(name)->width()) / textures.provider(name)->rowpixels();
+	bgfx_texture_handle_provider* first_prov = textures.provider(name);
+	if (first_prov == nullptr)
+		return false;
+	const float right_ratio = float(first_prov->width()) / first_prov->rowpixels();
 
 	float projMat[16];
 	bx::mtxOrtho(projMat, 0.0f, right_ratio, 1.0f, 0.0f, 0.0f, 100.0f, 0.0f, caps->homogeneousDepth);
@@ -316,7 +350,7 @@ bool bgfx_chain_entry::setup_view(texture_manager &textures, int view, uint16_t 
 	return true;
 }
 
-void bgfx_chain_entry::put_screen_buffer(uint16_t screen_width, uint16_t screen_height, uint32_t screen_tint, bgfx::TransientVertexBuffer* buffer) const
+bool bgfx_chain_entry::put_screen_buffer(uint16_t screen_width, uint16_t screen_height, uint32_t screen_tint, bgfx::TransientVertexBuffer* buffer) const
 {
 	if (6 == bgfx::getAvailTransientVertexBuffer(6, ScreenVertex::ms_decl))
 	{
@@ -324,7 +358,7 @@ void bgfx_chain_entry::put_screen_buffer(uint16_t screen_width, uint16_t screen_
 	}
 	else
 	{
-		return;
+		return false;
 	}
 
 	auto* vertex = reinterpret_cast<ScreenVertex*>(buffer->data);
@@ -382,6 +416,7 @@ void bgfx_chain_entry::put_screen_buffer(uint16_t screen_width, uint16_t screen_
 	vertex[5].m_rgba = screen_tint;
 	vertex[5].m_u = u[0];
 	vertex[5].m_v = v[0];
+	return true;
 }
 
 bool bgfx_chain_entry::skip()

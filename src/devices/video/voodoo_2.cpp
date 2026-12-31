@@ -844,6 +844,10 @@ void voodoo_2_device::soft_reset()
 {
 	voodoo_1_device::soft_reset();
 	m_cmdfifo.set_enable(0);
+
+	// When 3dfx's start-up code tests the texture memory (sst1InitCalcTClkDelay), it leaves the chroma range turned on.
+	// It resets the chip after that, but never writes this register again, and games then use the plain chroma key.
+	m_reg.write(voodoo_regs::reg_chromaRange, 0);
 }
 
 
@@ -1122,6 +1126,30 @@ u32 voodoo_2_device::reg_begin_tri_w(u32 chipmask, u32 regnum, u32 data)
 
 
 //-------------------------------------------------
+//  reg_blt_w -- write to one of the registers
+//  that can start a command of the 2D unit
+//-------------------------------------------------
+
+u32 voodoo_2_device::reg_blt_w(u32 chipmask, u32 regnum, u32 data)
+{
+	if (!BIT(chipmask, 0))
+		return 0;
+
+	m_reg.write(regnum, data);
+	if (!BIT(data, 31))
+		return 0;
+
+	u32 const command = BIT(m_reg.read(voodoo_regs::reg_bltCommand), 0, 3);
+	if (command == 3)
+		return sgram_fill();
+
+	logerror("Unimplemented 2D command %u: bltCommand = %08X, bltDstXY = %08X, bltSize = %08X\n", command,
+			m_reg.read(voodoo_regs::reg_bltCommand), m_reg.read(voodoo_regs::reg_bltDstXY), m_reg.read(voodoo_regs::reg_bltSize));
+	return 0;
+}
+
+
+//-------------------------------------------------
 //  cmdfifo_register_w -- handle a register write
 //  from the cmdfifo
 //-------------------------------------------------
@@ -1201,6 +1229,37 @@ void voodoo_2_device::recompute_video_memory()
 				 (m_reg.fbi_init1().x_video_tiles() << 1) |
 				 (m_reg.fbi_init1().x_video_tiles_bit5() << 5);
 	recompute_video_memory_common(config, xtiles * 32);
+}
+
+
+//-------------------------------------------------
+//  sgram_fill - fill pages of the frame buffer
+//  memory with one color. Glide clears the screen
+//  that way as long as the clip window covers its
+//  whole width, and all of the memory at the start.
+//-------------------------------------------------
+
+s32 voodoo_2_device::sgram_fill()
+{
+	// A page has 512 columns of 64 bits. Both sizes are given as one less.
+	static constexpr u32 PAGE_BYTES = 0x1000;
+	u32 const start = m_reg.read(voodoo_regs::reg_bltDstXY);
+	u32 const size = m_reg.read(voodoo_regs::reg_bltSize);
+	u32 const column = BIT(start, 0, 9);
+	u32 const columns = std::min(BIT(size, 0, 9) + 1, 512 - column);
+	u32 const first = BIT(start, 16, 10);
+	u32 const last = std::min(first + BIT(size, 16, 10), m_fbmask / PAGE_BYTES);
+	u16 const color = m_reg.read(voodoo_regs::reg_bltColor) & 0xffff;
+
+	// In the chip, a page is a tile of 64x32 pixels. Here, the memory is linear. That makes no difference as long as whole
+	// rows of tiles are filled, and Glide does nothing else.
+	m_renderer->wait("sgram_fill");
+	for (u32 page = first; page <= last; page++)
+		std::fill_n(reinterpret_cast<u16 *>(m_fbram + page * PAGE_BYTES) + column * 4, columns * 4, color);
+	m_video_changed = true;
+
+	// 16 pixels per clock
+	return (last >= first) ? ((last - first + 1) * columns / 4) : 0;
 }
 
 
@@ -1667,12 +1726,12 @@ static_register_table_entry<voodoo_2_device> const voodoo_2_device::s_register_t
 	RESERVED_ENTRY                                                                             // 2dc
 	//             name             rd handler   wr handler  bits chips     sync?     fifo?
 	REGISTER_ENTRY(bltSrcXY,        passive,     passive,     27, FBI,      NOSYNC,   FIFO)    // 2e0
-	REGISTER_ENTRY(bltDstXY,        passive,     passive,     32, FBI,      NOSYNC,   FIFO)    // 2e4
-	REGISTER_ENTRY(bltSize,         passive,     passive,     32, FBI,      NOSYNC,   FIFO)    // 2e8
+	REGISTER_ENTRY(bltDstXY,        passive,     blt,         32, FBI,      NOSYNC,   FIFO)    // 2e4
+	REGISTER_ENTRY(bltSize,         passive,     blt,         32, FBI,      NOSYNC,   FIFO)    // 2e8
 	REGISTER_ENTRY(bltRop,          passive,     passive,     16, FBI,      NOSYNC,   FIFO)    // 2ec
 	REGISTER_ENTRY(bltColor,        passive,     passive,     32, FBI,      NOSYNC,   FIFO)    // 2f0
 	RESERVED_ENTRY                                                                             // 2f4
-	REGISTER_ENTRY(bltCommand,      passive,     unimplemented,32,FBI,      NOSYNC,   FIFO)    // 2f8
+	REGISTER_ENTRY(bltCommand,      passive,     blt,         32, FBI,      NOSYNC,   FIFO)    // 2f8
 	REGISTER_ENTRY(bltData,         invalid,     passive,     32, FBI,      NOSYNC,   FIFO)    // 2fc
 	//             name             rd handler   wr handler  bits chips     sync?     fifo?
 	REGISTER_ENTRY(textureMode,     invalid,     texture,     32, TREX,     NOSYNC,   FIFO)    // 300

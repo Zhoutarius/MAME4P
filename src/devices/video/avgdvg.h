@@ -33,6 +33,17 @@ public:
 	void set_flip_x(bool flip) { m_flip_x = flip; }
 	void set_flip_y(bool flip) { m_flip_y = flip; }
 
+	// The generator and the CPU share the vector memory through a multiplexer, and on the boards
+	// that arbitrate it the CPU's access is the one that wins: the select also inhibits the
+	// generator's state-machine clock for that period, so the sweep is lengthened by the CPU's
+	// traffic. Major Havoc's Alpha addressing vector RAM raises STRETCHa, which both stretches F0a
+	// (the CPU's own cost, see OPTION_VECTOR_CLOCK_STRETCH) and drives VMEMEN into the state
+	// machine's clock gate (SP-252 sheet 6B, 5C LS27 pin 11). A driver calls this from the same
+	// access with the time the generator loses, in its OWN clock's terms - the two clocks are
+	// unrelated, so a duration is the only unit that carries across. Ignored while the generator is
+	// halted: there is no clock to inhibit then.
+	void stall(const attotime &dur);
+
 protected:
 	static constexpr unsigned MAXVECT = 10000;
 
@@ -43,6 +54,9 @@ protected:
 		int intensity;
 		int arg1; int arg2;
 		int status;
+		u8 clip_latched;    // VGCLIP: which edges the hardware re-sampled here (window_edge bits)
+		float beam_energy;  // normalized (0..1) raw beam energy, or < 0 when the device has none
+		attotime t0, t1;    // absolute machine time the beam spent drawing this event (never = untimed)
 	};
 
 	avgdvg_device_base(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock);
@@ -73,12 +87,37 @@ protected:
 	void vg_set_halt(int dummy);
 
 	void vg_flush();
-	void vg_add_point_buf(int x, int y, rgb_t color, int intensity);
-	void vg_add_clip(int xmin, int ymin, int xmax, int ymax);
+	void vg_flush_list_end();
+	void vg_add_point_buf(int x, int y, rgb_t color, int intensity, float beam_energy = -1.0f);
+	void vg_add_clip(int xmin, int ymin, int xmax, int ymax, u8 latched = 0);
 
 	required_device<vector_device> m_vector;
 	required_address_space m_memspace;
 	offs_t m_membase;
+
+	// Clip-window sample-and-hold model. The hardware latches the CURRENT beam position into a
+	// 1000pF mylar cap through an LF13201 analog switch, buffers it with a JFET-input follower and
+	// compares the live position against it - so a window edge is not a fixed voltage but a held
+	// sample, and it wanders as the cap droops. window_clip() reproduces that; with the options at 0
+	// it returns the latched value unchanged (ideal hold = stock).
+	//
+	// Major Havoc holds ONE edge (ymin; the other three are constants in its vg_add_clip call) with
+	// TL082 + LM819. Battlezone runs the same circuit twice: HST latches (xmax, ymin) and LST latches
+	// (xmin, ymax), each at the instant its own switch opens, so all four edges are held - same
+	// analog switch and the same 1000pF cap, TL084 + LM319 around it. Each edge therefore needs its
+	// own sample time, bias and dielectric memory: Battlezone re-latches ymin part-way through the
+	// frame while the other three hold for the whole of it, so they droop by different amounts.
+	enum : u8 { WINDOW_XMIN = 1, WINDOW_YMIN = 2, WINDOW_XMAX = 4, WINDOW_YMAX = 8 };
+	static constexpr int WINDOW_EDGES = 4;               // index order: xmin, ymin, xmax, ymax
+	u8 m_window_hold_edges = 0;                          // which edges this variant holds; 0 = no circuit
+	bool m_window_sampled[WINDOW_EDGES] = { false, false, false, false };
+	attotime m_window_sample_time[WINDOW_EDGES] = { attotime::never, attotime::never, attotime::never, attotime::never };
+	int m_window_hold_bias[WINDOW_EDGES] = { 0, 0, 0, 0 };   // offset decided when the switch opened
+	int m_window_da_mem[WINDOW_EDGES] = { 0, 0, 0, 0 };      // relaxed memory of earlier held values
+
+	int window_clip(int edge, int value, const attotime &when) const;
+	void window_latch(int edge, int value, const attotime &when);
+	double window_percent_unit() const;                  // 1% of screen height in clip units
 
 	int m_xmin, m_ymin;
 	int m_xcenter, m_ycenter;
@@ -108,10 +147,23 @@ private:
 	TIMER_CALLBACK_MEMBER(vg_set_halt_callback);
 	TIMER_CALLBACK_MEMBER(run_state_machine);
 
+	void vg_flush_reset();
+
 	required_region_ptr<u8> m_prom;
 	emu_timer *m_vg_run_timer, *m_vg_halt_timer;
 
+	// Time owed to stall() but not yet paid out. Settled when the state machine re-arms its timer,
+	// so the sweep gets the whole delay while a slice stays indivisible.
+	attotime m_stall_pending;
+
 	bool m_flip_x, m_flip_y;
+
+	// Resumable vg_flush state (clip window + beam position chain). Persists across vg_flush
+	// calls; re-primed at each list boundary for the stock one-flush-per-list behaviour.
+	int m_flush_cx0, m_flush_cy0, m_flush_cx1, m_flush_cy1;
+
+	int m_flush_xs, m_flush_ys;
+	bool m_flush_primed;
 };
 
 
@@ -241,6 +293,8 @@ public:
 	avg_quantum_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
 
 protected:
+	virtual void device_start() override ATTR_COLD;
+
 	virtual int handler_0() override;
 	virtual int handler_1() override;
 	virtual int handler_2() override;
@@ -254,6 +308,7 @@ protected:
 
 private:
 	required_shared_ptr<u16> m_colorram;
+	bool m_color_bleed = true;
 };
 
 

@@ -52,6 +52,8 @@ class device_ata_interface : public device_interface
 {
 public:
 	virtual uint16_t read_dma() = 0;
+	// Many words at once, up to the end of a sector. Returns the number of bytes, 0 if they have to be read one by one.
+	virtual uint32_t read_dma_block(uint8_t *buffer, uint32_t bytes) { return 0; }
 	virtual uint16_t read_cs0(offs_t offset, uint16_t mem_mask = 0xffff) = 0;
 	virtual uint16_t read_cs1(offs_t offset, uint16_t mem_mask = 0xffff) = 0;
 

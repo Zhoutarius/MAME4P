@@ -31,6 +31,7 @@ public:
 
 	// device_ata_interface implementation
 	virtual uint16_t read_dma() override { return dma_r(); }
+	virtual uint32_t read_dma_block(uint8_t *buffer, uint32_t bytes) override { return dma_block_r(buffer, bytes); }
 	virtual uint16_t read_cs0(offs_t offset, uint16_t mem_mask) override { return command_r(offset); }
 	virtual uint16_t read_cs1(offs_t offset, uint16_t mem_mask) override { return control_r(offset); }
 

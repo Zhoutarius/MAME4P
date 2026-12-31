@@ -120,6 +120,34 @@
 #define OPTION_BEAM_DOT_SIZE        "beam_dot_size"
 #define OPTION_BEAM_INTENSITY_WEIGHT   "beam_intensity_weight"
 #define OPTION_FLICKER              "flicker"
+#define OPTION_VECTOR_OVERSCAN_X    "vector_overscan_x"
+#define OPTION_VECTOR_OVERSCAN_Y    "vector_overscan_y"
+#define OPTION_VECTOR_BLANK_LEAK    "vector_blank_leak"
+#define OPTION_VECTOR_COLOR_BLEED   "vector_color_bleed"
+#define OPTION_VECTOR_CLOCK_STRETCH "vector_clock_stretch"
+#define OPTION_VECTOR_VG_STALL      "vector_vg_stall"
+#define OPTION_VECTOR_CCPU_DWELL    "vector_ccpu_dwell"
+#define OPTION_VECTOR_CCPU_RATE     "vector_ccpu_rate"
+#define OPTION_VECTOR_BEAM_WINDOW   "vector_beam_window"
+#define OPTION_VECTOR_BEAM_IDLE_MS  "vector_beam_idle_ms"
+#define OPTION_VECTOR_LIST_SYNC     "vector_list_sync"
+#define OPTION_VECTOR_QUALITY       "vector_quality"
+#define OPTION_VECTOR_WINDOW_SCATTER    "vector_window_scatter"
+#define OPTION_VECTOR_WINDOW_DROOP  "vector_window_droop"
+#define OPTION_VECTOR_WINDOW_MEMORY "vector_window_memory"
+#define OPTION_VECTOR_WINDOW_JITTER "vector_window_jitter"
+#define OPTION_VECTOR_WINDOW_BIAS   "vector_window_bias"
+#define OPTION_VECTOR_EVENT_DUMP    "vector_event_dump"
+#define OPTION_VECTOR_RECORD        "vector_record"
+#define OPTION_VECTOR_PLAYBACK      "vector_playback"
+#define OPTION_VECTOR_PLAYBACK_END  "vector_playback_end"
+#define OPTION_VECTOR_PLAYBACK_START "vector_playback_start"
+#define OPTION_VECTOR_PLAYBACK_PAUSE "vector_playback_pause"
+#define OPTION_VECTOR_PLAYBACK_ADVANCE "vector_playback_advance"
+#define OPTION_VECTOR_PLAYBACK_DECAY "vector_playback_decay"
+#define OPTION_VECTOR_PLAYBACK_OVERLAY "vector_playback_overlay"
+#define OPTION_VECTOR_PRESENT_RATE  "vector_present_rate"
+#define OPTION_VECTOR_PHOSPHOR_RATE "vector_phosphor_rate"
 
 // core sound options
 #define OPTION_SAMPLERATE           "samplerate"
@@ -179,6 +207,15 @@
 #define OPTION_RTC_TIME             "rtc"
 
 // core comm options
+#define OPTION_RUN_AHEAD            "run_ahead"
+#define OPTION_SUPERSAMPLE          "supersample"
+#define OPTION_NETPLAY_HOST         "netplay_host"
+#define OPTION_NETPLAY_JOIN         "netplay_join"
+#define OPTION_NETPLAY_PLAYERS      "netplay_players"
+#define OPTION_NETPLAY_HASH_EVERY   "netplay_hash_every"
+#define OPTION_NETPLAY_TRACKERS     "netplay_trackers"
+#define OPTION_NETPLAY_STUN         "netplay_stun"
+#define OPTION_NETPLAY_LOGS         "netplay_logs"
 #define OPTION_COMM_LOCAL_HOST      "comm_localhost"
 #define OPTION_COMM_LOCAL_PORT      "comm_localport"
 #define OPTION_COMM_REMOTE_HOST     "comm_remotehost"
@@ -406,6 +443,46 @@ public:
 	float beam_dot_size() const { return float_value(OPTION_BEAM_DOT_SIZE); }
 	float beam_intensity_weight() const { return float_value(OPTION_BEAM_INTENSITY_WEIGHT); }
 	float flicker() const { return float_value(OPTION_FLICKER); }
+	float vector_overscan_x() const { return float_value(OPTION_VECTOR_OVERSCAN_X); }
+	float vector_overscan_y() const { return float_value(OPTION_VECTOR_OVERSCAN_Y); }
+	float vector_blank_leak() const { return float_value(OPTION_VECTOR_BLANK_LEAK); }
+	bool vector_color_bleed() const { return bool_value(OPTION_VECTOR_COLOR_BLEED); }
+	float vector_clock_stretch() const { return float_value(OPTION_VECTOR_CLOCK_STRETCH); }
+	float vector_vg_stall() const { return float_value(OPTION_VECTOR_VG_STALL); }
+	float vector_ccpu_dwell() const { return float_value(OPTION_VECTOR_CCPU_DWELL); }
+	float vector_ccpu_rate() const { return float_value(OPTION_VECTOR_CCPU_RATE); }
+	bool vector_beam_window() const { return bool_value(OPTION_VECTOR_BEAM_WINDOW); }
+	// Milliseconds the beam may stay parked (no new list) before nothing more is deposited:
+	// < 0 = follow the chain's phosphor_total_ms, 0 = off. See vector_beam_idle_ms() in emuopts.cpp.
+	double vector_beam_idle_ms() const;
+	// Publish a vector beam list at the presentation rate instead of waiting for the next emulated
+	// screen update; see screen_device::vector_present_refresh.
+	bool vector_list_sync() const { return bool_value(OPTION_VECTOR_LIST_SYNC); }
+	const char *vector_quality() const { return value(OPTION_VECTOR_QUALITY); }
+	// Fills the five settings -vector_quality stands for and returns true, or returns false when no
+	// preset is named. Callers apply a value only where the underlying option is still at its default,
+	// so naming a preset and then overriding one of its parts on the command line does what it reads like.
+	// present_rate follows vector_present_rate's own convention: -1 is auto, 0 is off, otherwise Hz.
+	// rgb_spot is the per-channel beam spot: it has no command-line option of its own, so the renderer
+	// applies it as a clamp on the chain slider.
+	bool vector_quality_preset(float &render_scale, float &output_scale, bool &beam_window, int &present_rate, bool &rgb_spot) const;
+	bool vector_window_scatter() const { return bool_value(OPTION_VECTOR_WINDOW_SCATTER); }
+	float vector_window_droop() const { return float_value(OPTION_VECTOR_WINDOW_DROOP); }
+	float vector_window_memory() const { return float_value(OPTION_VECTOR_WINDOW_MEMORY); }
+	float vector_window_jitter() const { return float_value(OPTION_VECTOR_WINDOW_JITTER); }
+	float vector_window_bias() const { return float_value(OPTION_VECTOR_WINDOW_BIAS); }
+	const char *vector_event_dump() const { return value(OPTION_VECTOR_EVENT_DUMP); }
+	const char *vector_record() const { return value(OPTION_VECTOR_RECORD); }
+	const char *vector_playback() const { return value(OPTION_VECTOR_PLAYBACK); }
+	// 0 = hold the last frame, 1 = exit, 2 = loop back to the first frame.
+	int vector_playback_end() const { return int_value(OPTION_VECTOR_PLAYBACK_END); }
+	int vector_playback_start() const { return int_value(OPTION_VECTOR_PLAYBACK_START); }
+	bool vector_playback_pause() const { return bool_value(OPTION_VECTOR_PLAYBACK_PAUSE); }
+	int vector_playback_advance() const { return int_value(OPTION_VECTOR_PLAYBACK_ADVANCE); }
+	int vector_playback_decay() const { return int_value(OPTION_VECTOR_PLAYBACK_DECAY); }
+	bool vector_playback_overlay() const { return bool_value(OPTION_VECTOR_PLAYBACK_OVERLAY); }
+	int vector_present_rate() const;
+	int vector_phosphor_rate() const { return int_value(OPTION_VECTOR_PHOSPHOR_RATE); }
 
 	// core sound options
 	int sample_rate() const { return int_value(OPTION_SAMPLERATE); }
@@ -463,6 +540,15 @@ public:
 	const char *rtc_time() const { return value(OPTION_RTC_TIME); }
 
 	// core comm options
+	int run_ahead() const { return int_value(OPTION_RUN_AHEAD); }
+	int supersample() const { return int_value(OPTION_SUPERSAMPLE); }
+	int netplay_host_port() const { return int_value(OPTION_NETPLAY_HOST); }
+	const char *netplay_join() const { return value(OPTION_NETPLAY_JOIN); }
+	int netplay_players() const { return int_value(OPTION_NETPLAY_PLAYERS); }
+	int netplay_hash_every() const { return int_value(OPTION_NETPLAY_HASH_EVERY); }
+	const char *netplay_trackers() const { return value(OPTION_NETPLAY_TRACKERS); }
+	const char *netplay_stun() const { return value(OPTION_NETPLAY_STUN); }
+	const char *netplay_logs() const { return value(OPTION_NETPLAY_LOGS); }
 	const char *comm_localhost() const { return value(OPTION_COMM_LOCAL_HOST); }
 	const char *comm_localport() const { return value(OPTION_COMM_LOCAL_PORT); }
 	const char *comm_remotehost() const { return value(OPTION_COMM_REMOTE_HOST); }

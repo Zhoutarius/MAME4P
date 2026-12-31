@@ -39,10 +39,31 @@ bgfx_target* target_reader::read_from_value(
 	uint32_t mode = uint32_t(get_enum_from_value(value, "mode", TARGET_STYLE_NATIVE, STYLE_NAMES, STYLE_COUNT));
 	bool bilinear = get_bool(value, "bilinear", true);
 	bool double_buffer = get_bool(value, "doublebuffer", true);
-	int scale = 1;
+
+	// Allow the target format to be specified in the chain JSON.
+	// The HLSL-D3D-compatible bloom needs RGBA16F for the bloom_sum target (to avoid clamping at 1.0).
+	// Defaults to BGRA8 when unspecified.
+	bgfx::TextureFormat::Enum format = bgfx::TextureFormat::BGRA8;
+	if (value.HasMember("format") && value["format"].IsString())
+	{
+		std::string fmt_str = value["format"].GetString();
+		if      (fmt_str == "RGBA16F") format = bgfx::TextureFormat::RGBA16F;
+		else if (fmt_str == "RGBA32F") format = bgfx::TextureFormat::RGBA32F;
+		else if (fmt_str == "RGBA16")  format = bgfx::TextureFormat::RGBA16;
+		else if (fmt_str == "RG11B10F") format = bgfx::TextureFormat::RG11B10F;
+		else if (fmt_str == "RGBA8")   format = bgfx::TextureFormat::RGBA8;
+		else if (fmt_str == "BGRA8")   format = bgfx::TextureFormat::BGRA8;
+		else
+		{
+			READER_WARN(false, "%sTarget '%s': unknown format '%s', falling back to BGRA8\n", prefix, target_name, fmt_str);
+		}
+	}
+	float scale = 1.0f;
 	if (value.HasMember("scale"))
 	{
-		scale = int(floor(value["scale"].GetDouble() + 0.5));
+		// fractional scales (e.g. 0.5 for half-resolution) are allowed
+		scale = float(value["scale"].GetDouble());
+		if (!READER_CHECK(scale > 0.0f, "%sTarget '%s': Value 'scale' must be positive\n", prefix, target_name)) return nullptr;
 	}
 	bool use_user_prescale = get_bool(value, "user_prescale", false);
 
@@ -87,7 +108,31 @@ bgfx_target* target_reader::read_from_value(
 			break;
 	}
 
-	return chains.targets().create_target(std::move(target_name), bgfx::TextureFormat::BGRA8, width, height, xprescale, yprescale, mode, double_buffer, bilinear, scale, screen_index);
+	// "scale_reference": makes "scale" a fraction of a picture this many pixels wide instead of a
+	// fraction of the window. A blur pyramid wants this - with plain window fractions its level
+	// count is fixed, so the deepest level's texel spans a constant share of the WINDOW and its
+	// reach across the picture therefore grows as the window shrinks, which is exactly what makes
+	// a glow tuned in a window look wrong in fullscreen.
+	uint16_t reference_width = 0;
+	if (value.HasMember("scale_reference"))
+	{
+		if (!READER_CHECK(value["scale_reference"].IsNumber(), "%sValue 'scale_reference' must be a number\n", prefix)) return nullptr;
+		const double requested = value["scale_reference"].GetDouble();
+		if (!READER_CHECK(requested >= 1.0 && requested <= 16384.0, "%sValue 'scale_reference' must be 1..16384\n", prefix)) return nullptr;
+		if (!READER_CHECK(mode == TARGET_STYLE_NATIVE, "%sTarget '%s': 'scale_reference' only applies to native-type targets\n", prefix, target_name)) return nullptr;
+		reference_width = uint16_t(requested);
+	}
+
+	// "attachments": how many colour attachments this target carries (default 1, all one format).
+	uint32_t attachments = 1;
+	if (value.HasMember("attachments"))
+	{
+		if (!READER_CHECK(value["attachments"].IsNumber(), "%sValue 'attachments' must be a number\n", prefix)) return nullptr;
+		const int requested = int(value["attachments"].GetDouble());
+		if (!READER_CHECK(requested >= 1 && requested <= 4, "%sValue 'attachments' must be 1..4\n", prefix)) return nullptr;
+		attachments = uint32_t(requested);
+	}
+	return chains.targets().create_target(std::move(target_name), format, width, height, xprescale, yprescale, mode, double_buffer, bilinear, scale, screen_index, attachments, reference_width);
 }
 
 bool target_reader::validate_parameters(const Value& value, const std::string &prefix)

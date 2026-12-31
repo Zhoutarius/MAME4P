@@ -207,6 +207,9 @@ void pit_counter_device::device_reset()
 
 inline void pit_counter_device::adjust_timer(attotime target)
 {
+	if (downcast<pit8253_device *>(owner())->m_polled_output[m_index])
+		target = attotime::never;
+
 //  if (target != m_next_update)
 	{
 		m_next_update = target;

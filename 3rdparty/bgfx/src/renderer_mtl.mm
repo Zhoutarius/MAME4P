@@ -663,6 +663,18 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 					? BGFX_CAPS_DRAW_INDIRECT
 					: 0
 					;
+
+				// HDR/EDR present support (MAME vector-crt fork): a CAMetalLayer can drive the display
+				// in Extended Dynamic Range (wantsExtendedDynamicRangeContent + an extended-linear
+				// colorspace) from macOS 10.15. Advertise BGFX_CAPS_HDR10 so a caller's HDR reset is
+				// honoured instead of being dropped to SDR; the swapchain is then configured for EDR
+				// (RGBA16Float + extendedLinearSRGB) in SwapChainMtl::resize. Unlike the DXGI path this
+				// is NOT HDR10/PQ - the EDR layer is extended-linear - but the cap name is what the
+				// portable layer keys off of. Degrades gracefully on non-EDR displays.
+				if (@available(macOS 10.15, *) )
+				{
+					g_caps.supported |= BGFX_CAPS_HDR10;
+				}
 			}
 
 			g_caps.limits.maxTextureLayers = 2048;
@@ -826,6 +838,12 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 
 		void shutdown()
 		{
+			// Resource updates pending at shutdown leave a blit encoder open, since submit is skipped
+			// once RendererShutdownBegin has run.
+			endEncoding();
+			m_cmd.kick(false, true);
+			m_commandBuffer = 0;
+
 			m_occlusionQuery.postReset();
 			m_gpuTimer.shutdown();
 
@@ -1145,8 +1163,7 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 #if BX_PLATFORM_OSX
             m_blitCommandEncoder = getBlitCommandEncoder();
             m_blitCommandEncoder.synchronizeResource(m_screenshotTarget);
-            m_blitCommandEncoder.endEncoding();
-            m_blitCommandEncoder = 0;
+            endBlitEncoding();
 #endif  // BX_PLATFORM_OSX
 
 			m_cmd.kick(false, true);
@@ -2459,7 +2476,10 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 					m_commandBuffer = m_cmd.alloc();
 				}
 
+				// Retained, since it can stay open past the end of renderFrame's autorelease pool
+				// when submit is skipped (e.g. resource updates pending at shutdown).
 				m_blitCommandEncoder = m_commandBuffer.blitCommandEncoder();
+				retain(m_blitCommandEncoder);
 			}
 
 			return m_blitCommandEncoder;
@@ -2479,10 +2499,15 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 				m_computeCommandEncoder = 0;
 			}
 
+			endBlitEncoding();
+		}
+
+		void endBlitEncoding()
+		{
 			if (0 != m_blitCommandEncoder)
 			{
 				m_blitCommandEncoder.endEncoding();
-				m_blitCommandEncoder = 0;
+				MTL_RELEASE(m_blitCommandEncoder);
 			}
 		}
 
@@ -3211,6 +3236,13 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 
 	SwapChainMtl::~SwapChainMtl()
 	{
+		cancelDrawableRequest();
+		if (nil != m_drawableQueue)
+		{
+			dispatch_release(m_drawableQueue);
+			dispatch_release(m_drawableReady);
+		}
+
 		MTL_RELEASE(m_metalLayer);
 		MTL_RELEASE(m_drawable);
 		MTL_RELEASE(m_drawableTexture);
@@ -3333,6 +3365,9 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 
 	void SwapChainMtl::resize(FrameBufferMtl &_frameBuffer, uint32_t _width, uint32_t _height, uint32_t _flags, uint32_t _maximumDrawableCount)
 	{
+		// it would have the old size, and the layer must not be changed while the other thread uses it
+		cancelDrawableRequest();
+
 		const int32_t sampleCount = s_msaa[(_flags&BGFX_RESET_MSAA_MASK)>>BGFX_RESET_MSAA_SHIFT];
 
 #if BX_PLATFORM_OSX
@@ -3349,6 +3384,31 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 #endif // BX_PLATFORM_OSX
 
 		m_metalLayer.drawableSize = CGSizeMake(_width, _height);
+#if BX_PLATFORM_OSX
+		// HDR/EDR (MAME vector-crt fork): an HDR reset on macOS drives the display in Extended
+		// Dynamic Range. Unlike Windows HDR10 (PQ / Rec.2020 in RGB10A2), macOS EDR uses an
+		// extended-linear float framebuffer: 1.0 is SDR reference white and values up to the
+		// display's headroom are HDR. The present pass writes LINEAR values (no PQ); the layer
+		// colorspace tells the compositor how to map them, so it also renders correctly on non-EDR
+		// displays (the >1.0 portion just clips). See fs_vector_hdr_present's EDR branch.
+		bool edrConfigured = false;
+		if (_flags & BGFX_RESET_HDR10)
+		{
+			// @available must stand alone (clang -Wunsupported-availability-guard), so it is nested
+			// rather than &&-combined with the flag test above.
+			if (@available(macOS 10.15, *) )
+			{
+				m_metalLayer.pixelFormat = MTLPixelFormatRGBA16Float;
+				m_metalLayer.wantsExtendedDynamicRangeContent = YES;
+				CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+				m_metalLayer.colorspace = colorSpace;
+				CGColorSpaceRelease(colorSpace);
+				BX_TRACE("Metal: EDR swapchain enabled (RGBA16Float, extendedLinearSRGB, wantsEDR=YES).");
+				edrConfigured = true;
+			}
+		}
+		if (!edrConfigured)
+#endif // BX_PLATFORM_OSX
 		m_metalLayer.pixelFormat = (_flags & BGFX_RESET_SRGB_BACKBUFFER)
 			? MTLPixelFormatBGRA8Unorm_sRGB
 			: MTLPixelFormatBGRA8Unorm
@@ -3426,16 +3486,63 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 		_frameBuffer.m_pixelFormatHash = murmur.end();
 	}
 
+	// MAME4P: nextDrawable waits for up to a second while the window server keeps all drawables.  That
+	// happens once in the first seconds after a window is opened, and stopped the emulation and the sound.
+	// So another thread waits for the drawable, and a picture is left out if there is none after 10 ms.
+	id <CAMetalDrawable> SwapChainMtl::acquireDrawable()
+	{
+		if (nil == m_drawableQueue)
+		{
+			m_drawableQueue = dispatch_queue_create("bgfx.nextDrawable", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0) );
+			m_drawableReady = dispatch_semaphore_create(0);
+		}
+
+		if (!m_drawableRequested)
+		{
+			m_drawableRequested = true;
+			dispatch_async(m_drawableQueue, ^{
+				@autoreleasepool
+				{
+					m_requestedDrawable = m_metalLayer.nextDrawable;
+					if (nil != m_requestedDrawable)
+					{
+						retain(m_requestedDrawable);
+					}
+				}
+				dispatch_semaphore_signal(m_drawableReady);
+			});
+		}
+
+		if (0 != dispatch_semaphore_wait(m_drawableReady, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC) ) )
+		{
+			return nil; // the request stays for the next picture
+		}
+
+		id <CAMetalDrawable> drawable = m_requestedDrawable;
+		m_requestedDrawable = nil;
+		m_drawableRequested = false;
+		return drawable;
+	}
+
+	void SwapChainMtl::cancelDrawableRequest()
+	{
+		if (m_drawableRequested)
+		{
+			dispatch_semaphore_wait(m_drawableReady, DISPATCH_TIME_FOREVER);
+			MTL_RELEASE(m_requestedDrawable);
+			m_drawableRequested = false;
+		}
+	}
+
 	id <MTLTexture> SwapChainMtl::currentDrawableTexture()
 	{
 		if (NULL == m_drawableTexture)
 		{
-			m_drawable = m_metalLayer.nextDrawable;
+			m_drawable = acquireDrawable(); // retained, to be useable at 'flip'
 			if (m_drawable != NULL)
 			{
 				m_drawableTexture = m_drawable.texture;
 				retain(m_drawableTexture);
-				retain(m_drawable); // keep alive to be useable at 'flip'
 			}
 			else
 			{
@@ -3870,11 +3977,7 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 			}
 		}
 
-		if (0 != m_blitCommandEncoder)
-		{
-			m_blitCommandEncoder.endEncoding();
-			m_blitCommandEncoder = 0;
-		}
+		endBlitEncoding();
 	}
 
 	void RendererContextMtl::submit(Frame* _render, ClearQuad& _clearQuad, TextVideoMemBlitter& _textVideoMemBlitter)
@@ -3893,11 +3996,7 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 
 		m_gpuTimer.addHandlers(m_commandBuffer);
 
-		if (m_blitCommandEncoder)
-		{
-			m_blitCommandEncoder.endEncoding();
-			m_blitCommandEncoder = 0;
-		}
+		endBlitEncoding();
 
 		updateResolution(_render->m_resolution);
 

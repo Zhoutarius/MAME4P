@@ -8,6 +8,11 @@
 #include "emu.h"
 #include "cdda.h"
 
+#include "multibyte.h"
+
+#include <algorithm>
+#include <vector>
+
 static constexpr int MAX_SECTORS = 4;
 static constexpr int MAX_SCAN_SECTORS = 2;
 
@@ -194,6 +199,76 @@ int cdda_device::audio_ended()
 
 
 /*-------------------------------------------------
+    sector_is_empty - returns if a sector has
+    nothing but digital silence
+-------------------------------------------------*/
+
+bool cdda_device::sector_is_empty(uint32_t lba)
+{
+	std::vector<uint8_t> data(cdrom_file::MAX_SECTOR_DATA);
+
+	return m_disc->read_data(lba, data.data(), cdrom_file::CD_TRACK_AUDIO) &&
+			std::all_of(data.begin(), data.end(), [] (uint8_t value) { return !value; });
+}
+
+/*-------------------------------------------------
+    fill_gap - replaces the samples of a sector
+    that are missing from a known bad dump
+-------------------------------------------------*/
+
+void cdda_device::fill_gap(uint32_t lba, uint8_t *data)
+{
+	constexpr int32_t SECTOR_SAMPLES = cdrom_file::MAX_SECTOR_DATA / 4;
+	constexpr int32_t FADE_SAMPLES = 441; // of the sectors before and after the gap
+
+	if (!m_num_gap_fills)
+		return;
+
+	const uint32_t track = m_disc->get_track(lba);
+	const uint32_t track_start = m_disc->get_track_start(track);
+	const uint32_t sector = lba - track_start;
+
+	for (const gap_fill *fill = m_gap_fills; fill != m_gap_fills + m_num_gap_fills; ++fill)
+	{
+		if (fill->track != track + 1 || sector + 1 < fill->start || sector > fill->start + fill->sectors)
+			continue;
+
+		// leave good dumps alone
+		if (!sector_is_empty(track_start + fill->start) || !sector_is_empty(track_start + fill->start + fill->sectors - 1))
+			return;
+
+		// the replacement doesn't start at the start of a sector
+		const int64_t source = int64_t(lba) * SECTOR_SAMPLES + fill->offset;
+		std::vector<uint8_t> other(cdrom_file::MAX_SECTOR_DATA * 2);
+		for (int i = 0; i < 2; i++)
+			if (!m_disc->read_data(source / SECTOR_SAMPLES + i, &other[cdrom_file::MAX_SECTOR_DATA * i], cdrom_file::CD_TRACK_AUDIO))
+				return;
+
+		const uint8_t *src = &other[(source % SECTOR_SAMPLES) * 4];
+		for (int32_t i = 0; i < SECTOR_SAMPLES; i++)
+		{
+			int32_t level = FADE_SAMPLES;
+			if (sector < fill->start)
+				level = std::max(i - (SECTOR_SAMPLES - FADE_SAMPLES), 0);
+			else if (sector >= fill->start + fill->sectors)
+				level = std::max(FADE_SAMPLES - i, 0);
+
+			const int32_t total = fill->sectors * SECTOR_SAMPLES;
+			const int32_t done = std::clamp((int32_t(sector) - int32_t(fill->start)) * SECTOR_SAMPLES + i, 0, total);
+			const int32_t volume = fill->level_start + (int32_t(fill->level_end) - fill->level_start) * done / total;
+
+			for (int32_t pos = i * 4; pos < (i + 1) * 4; pos += 2)
+			{
+				const int32_t here = int16_t(get_u16be(&data[pos]));
+				const int32_t there = int16_t(get_u16be(&src[pos])) * volume / 100;
+				put_u16be(&data[pos], uint16_t(here + (there - here) * level / FADE_SAMPLES));
+			}
+		}
+		return;
+	}
+}
+
+/*-------------------------------------------------
     get_audio_data - reads Red Book data off
     the disc if playback is in progress and
     converts it to 2 16-bit 44.1 kHz streams
@@ -261,6 +336,7 @@ void cdda_device::get_audio_data(sound_stream &stream)
 				else
 				{
 					m_disc->read_data(m_audio_lba, &m_audio_cache[cdrom_file::MAX_SECTOR_DATA * i], cdrom_file::CD_TRACK_AUDIO);
+					fill_gap(m_audio_lba, &m_audio_cache[cdrom_file::MAX_SECTOR_DATA * i]);
 				}
 
 				if (!m_audio_scan)
@@ -310,5 +386,7 @@ cdda_device::cdda_device(const machine_config &mconfig, const char *tag, device_
 	, m_disc(*this, finder_base::DUMMY_TAG)
 	, m_stream(nullptr)
 	, m_audio_end_cb(*this)
+	, m_gap_fills(nullptr)
+	, m_num_gap_fills(0)
 {
 }

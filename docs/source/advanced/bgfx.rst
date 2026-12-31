@@ -169,9 +169,200 @@ bgfx_screen_chains
 
     Note that the commas are on the outside edges, and any colons are in the
     middle.
+bgfx_output_scale
+    Sets the VecBeam HDR composite resolution relative to the output window.
+    The default is ``1.0``.  Values from ``0.25`` through ``1.0`` are accepted;
+    for example, ``0.5`` composites the vector image, artwork and user interface
+    and performs HDR/SDR output conversion at half the window width and height,
+    then linearly upscales the result to the physical window.
+
+    This option is independent of the display mode and works in both windowed
+    and full-screen modes.  It only applies to vector chains that provide the
+    VecBeam ``screen_hdr`` target.  The analytic vector renderer uses the lower
+    of ``bgfx_output_scale`` and ``bgfx_render_scale`` rather than multiplying
+    them, so setting both to ``0.5`` does not reduce the vector image to quarter
+    size.
+bgfx_render_scale
+    Sets the internal resolution scale for the analytic vector renderer and its
+    native BGFX chain targets.  The default is ``1.0``.  For example, ``0.5``
+    processes the vector chain at half the window width and height while keeping
+    the final output, user interface and artwork at full window resolution.
+    Target scales declared by a chain are applied on top of this value.
+
+    The vector FBO supersampling factor is applied after this scale.  For the
+    lowest fill-rate cost, use ``-bgfx_render_scale 0.5``
+    ``-bgfx_vec_supersample 1`` together.
+
 bgfx_shadow_mask
     This specifies the shadow mask effect PNG file.  By default this is
     **slot-mask.png**.
+
+
+VecBeamMAME analytic vector chains
+----------------------------------
+
+VecBeamMAME provides three calibrated standard BGFX chains for vector screens:
+
+* ``vector-color``
+* ``vector-monochrome``
+* ``vector-vectrex``
+
+Select the chain in the video options menu, or specify it with
+``-video bgfx -bgfx_screen_chains chain-name``.  The chain defaults include the
+current *Star Wars*, *Asteroids* and Vectrex calibration work.  Per-system CFG
+slider values continue to override the chain defaults.
+
+VecBeamMAME automatically selects the matching standard chain for known colour,
+monochrome and Vectrex systems.  If it is unavailable or cannot be loaded, the
+minimal ``default-vector`` chain is used as a safety fallback.  Existing CFG
+files using the former ``*-balanced`` names are migrated while loading.
+
+Vectrex two-sided overlay optics
+--------------------------------
+
+The ``vector-vectrex`` chain can composite the rear white print and front
+coloured resin of a physical Vectrex overlay separately.  Layout element
+references tagged ``optical-role="vectrex-white"`` provide the white-ink mask;
+references tagged ``optical-role="vectrex-color"`` provide the coloured-resin
+RGB and density mask.  Untagged surface printing and bezel elements remain
+ordinary MAME artwork and are composed after the optical layers.  See
+:ref:`layfile-parts-views` for the layout syntax and fallback behaviour.
+
+``Overlay Resin Diffusion Strength`` and ``Overlay Resin Diffusion Radius``
+control weak lateral light transport behind the print.  Large radii use a
+downsampled multi-pass filter to avoid a visible sampling grid.  A box prefilter
+averages each destination block before the blur samples it, because the blur
+taps sit a whole destination texel apart and would otherwise point-sample the
+vector image and carry the sampling comb through as a lattice.  The reach is
+four times radius over the square root of the pass count whatever the scale, so
+a coarser target buys a tighter tap spacing without shortening the halo.  The
+scale is therefore derived from radius and pass count together, as the smallest
+power of two that holds the spacing at one destination texel or under, capped at
+an eighth: only the largest radii end up slightly over one texel.
+``Overlay Resin Diffusion Curve`` shapes the nine-tap profile as
+``exp(-(abs(k)/2.5)^curve)``.  A curve of 2.0 is the Gaussian the filter used
+previously, while lower values narrow the core and lift the outer taps, giving
+the peaked centre and long shallow floor that scattering in a diffusing plate
+produces.  The floor survives the repeated passes because an exponential tail
+stays exponential under self-convolution.  Lowering the curve also widens the
+half-maximum slightly, so the radius may want trimming to compensate.
+
+White transmission and ambient reflection, coloured-resin optical density,
+unlit resin level, and highlight colour release have independent controls.
+The operation takes place in the linear HDR composite before HDR/SDR
+presentation.
+
+``Overlay Color Optical Density`` is a true optical density.  The coloured
+element RGB is the resin transmission at unit density -- the single-pass
+transmission, which is the square root of how the plate looks over a white
+ground, since light measured that way crosses the resin twice.  Transmission
+through the plate follows Beer-Lambert absorption, so a density of d transmits
+``base**d`` per channel.  Values above 1 therefore keep deepening the tint
+instead of saturating at the authored colour, and values below 1 thin it
+exponentially rather than linearly.  ``Overlay Highlight Color Release`` thins
+the effective density rather than fading the filter toward white.  Because a
+channel authored as nearly opaque stays nearly opaque at any appreciable
+density, the hue of a strongly tinted plate is set by the authored RGB; adjust
+that RGB, not the density, to let a channel leak through.
+
+The light paths differ in how many times they cross the resin, and the
+composite follows that.  CRT light reaches the viewer through the plate once,
+as does screen light scattered forward by the rear white ink.  Room light
+reflected off that ink crosses on the way in as well, so it is filtered twice
+and an unlit white print settles at the square of the transmission, matching a
+real plate on a white ground.  ``Overlay Resin Dark Level`` describes the plate
+itself rather than light passing through it, so it is tinted at the configured
+density and without the highlight release, keeping it a floor.
+
+``Room Ambient (Overlay/Bezel)`` is a common illumination multiplier for the
+overlay's reflected white component, ordinary layout artwork/bezel luminance,
+and CRT-face ambient.  It deliberately does not dim the MAME UI.  The material
+controls such as ``Overlay Ambient Light`` and ``Ambient Level`` remain local
+response controls and are multiplied by the common room value.
+
+``Phosphor Color`` colours not only the persistent beam core but also its
+post-phosphor glow, halation, glass scatter, convergence bloom and bezel
+reflection.  This prevents a cyan Vectrex phosphor from acquiring a white halo
+at high intensity.  ``Isolated Dwell Dot Minimum (px)`` supplies an independent
+size floor for free-standing zero-length dwell spots (for example the smallest
+*Mine Storm* mines); connected line-end and junction dots are excluded.  A
+value of zero disables the size floor.
+
+The standard Vectrex defaults are calibrated from the reference
+``vectrex.cfg``: cyan-white phosphor RGB is ``0.50, 0.70, 1.00``, the isolated
+dwell-dot minimum is ``3.0 px``, and room ambient is ``0.50``.  The calibrated
+overlay uses diffusion ``0.70``, white reflectance ``0.50``, colour density
+``7.2``, rear-resin scatter ``1.55``, dark level ``0.03``, ambient light
+``0.50``, and no highlight colour release.  Saved per-system slider values
+still take precedence over these chain defaults.
+
+Overload beam geometry is also independent from optical bloom in this chain.
+``Overload Width Add (px)`` enables the additional geometric width, while
+``Overload Width Steepness`` and ``Overload Width Center`` shape its normalized
+logistic response.  A zero width addition preserves the legacy Vectrex width
+transfer.  ``Overload Width/Bloom Link`` defaults to ``Independent`` for
+Vectrex, allowing ``Overload Bloom`` to be reduced without changing geometric
+beam width.  Existing chains that do not provide the link control retain their
+previous linked behaviour.
+
+Overload-driven HV droop
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+HV droop globally dims and defocuses the vectors to represent EHT supply sag.
+Ordinary lines do not contribute to the effect.  The analytic renderer
+integrates only the energy above ``Overload Threshold`` for non-point line
+primitives:
+
+.. code-block:: text
+
+    overload load =
+        sum(max(line energy - overload threshold, 0)
+            * line length / reference screen width)
+
+    droop load =
+        clamp((peak-tracked overload load - HV Droop Overload Onset)
+              / HV Droop Load Ref, 0, 1)
+
+``HV Droop (dim+defocus)``
+    Sets the maximum effect strength.  At 1.0 and full load, line deposits are
+    dimmed by up to 40% and the spot sigma gains approximately 2.5 pixels at
+    the 1920-pixel reference width.
+
+``HV Droop Overload Onset``
+    Rejects isolated overload.  A total overload at or below the onset has
+    exactly no global dimming or defocus.
+
+``HV Droop Load Ref``
+    Sets the additional overload above the onset required to reach full droop.
+
+The load source is active only when ``Overdrive (hot core)`` is enabled.
+Stationary dwell points are excluded, preventing a single hot dot or bullet
+from dimming the whole face.  The peak-tracked value decays after a mass
+overload event to model supply recovery.
+
+Glow and point optics
+~~~~~~~~~~~~~~~~~~~~~
+
+``Glow Narrow`` and ``Glow Wide`` provide the near and broad line glow.  The
+extended wide-glow reach replaces the separate local Convergence Bloom effect,
+so the local bloom and its tuning controls are not exposed by the vector
+chains.
+
+The standard chains retain ``Convergence Global Bloom`` and
+``Convergence Global Coverage``.  This path responds only to a large connected
+overload region and produces a broad full-face scatter, without adding a local
+convergence halo to compact objects.
+
+For chains with point optics, the slider menu groups the controls in this
+order:
+
+#. Halation gain and ring controls
+#. Starburst gain, count, length, randomness, width and angle
+#. Ordinary analytic glow controls
+
+Deflection Dynamics and its settle/damping controls are not exposed by the
+vector chains.  Vector geometry therefore follows the source trajectory
+without the optional renderer-side second-order deflection simulation.
 
 
 Tweaking BGFX HLSL Settings inside MAME

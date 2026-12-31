@@ -16,7 +16,9 @@
 
 #include <bgfx/bgfx.h>
 
+#include <array>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "inputpair.h"
@@ -42,9 +44,14 @@ public:
 		float screen_scale_x, float screen_scale_y, float screen_offset_x, float screen_offset_y, uint32_t rotation_type, bool swap_xy, int32_t screen);
 
 	// Getters
-	std::string name() const { return m_name; }
+	const std::string& name() const { return m_name; }
+	const std::string& output() const { return m_output; }
 	std::vector<bgfx_input_pair*>& inputs() { return m_inputs; }
 	bool skip();
+
+	// Override a named uniform's value at submit time (used to feed a per-frame CPU-computed value,
+	// e.g. the accumulated monitor-glow amount, into a pass). Applied on top of the regular uniforms.
+	void set_uniform(const std::string& name, const float* vals, int count = 4);
 
 private:
 	void setup_auto_uniforms(chain_manager::screen_prim &prim, texture_manager& textures, uint16_t screen_count, uint16_t view_width, uint16_t view_height,
@@ -65,7 +72,7 @@ private:
 
 	bool setup_view(texture_manager& textures, int view, uint16_t screen_width, uint16_t screen_height, int32_t screen,
 		uint16_t &out_view_width, uint16_t &out_view_height) const;
-	void put_screen_buffer(uint16_t screen_width, uint16_t screen_height, uint32_t screen_tint, bgfx::TransientVertexBuffer* buffer) const;
+	bool put_screen_buffer(uint16_t screen_width, uint16_t screen_height, uint32_t screen_tint, bgfx::TransientVertexBuffer* buffer) const;
 
 	std::string                         m_name;
 	bgfx_effect*                        m_effect;
@@ -76,6 +83,7 @@ private:
 	target_manager&                     m_targets;
 	std::string                         m_output;
 	bool                                m_apply_tint;
+	std::unordered_map<std::string, std::array<float, 4>> m_uniform_overrides;
 };
 
 #endif // __DRAWBGFX_CHAIN_ENTRY__

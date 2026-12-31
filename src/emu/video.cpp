@@ -16,6 +16,7 @@
 #include "fileio.h"
 #include "main.h"
 #include "output.h"
+#include "rollback.h"
 #include "screen.h"
 
 #include "ui/uimain.h"
@@ -31,6 +32,24 @@
 
 #include <bit>
 #include <cstdio>
+
+// -vector_beam_window unless -vector_quality named a preset and the option was left alone. A preset
+// is a starting point, so anything given explicitly outranks it.
+static bool beam_window_wanted(running_machine &machine)
+{
+	float render_scale = 0.0f, output_scale = 0.0f;
+	bool preset_window = false;
+	int preset_present_rate = 0;
+	bool preset_rgb_spot = true;
+	if (machine.options().vector_quality_preset(render_scale, output_scale, preset_window, preset_present_rate, preset_rgb_spot))
+	{
+		auto const entry = machine.options().get_entry(OPTION_VECTOR_BEAM_WINDOW);
+		if (entry && (entry->priority() <= OPTION_PRIORITY_DEFAULT))
+			return preset_window;
+	}
+	return machine.options().vector_beam_window();
+}
+
 
 
 //**************************************************************************
@@ -81,6 +100,12 @@ static void video_notifier_callback(void *param, osd::output_item const &output,
 video_manager::video_manager(running_machine &machine)
 	: m_machine(machine)
 	, m_screenless_frame_timer(nullptr)
+	, m_vector_present_timer(nullptr)
+	, m_vector_present_rate(0)
+	, m_vector_present_hz(0.0)
+	, m_vector_present_auto(false)
+	, m_vector_presenting(false)
+	, m_vector_list_sync(false)
 	, m_output_changed(false)
 	, m_throttle_last_ticks(0)
 	, m_throttle_realtime(attotime::zero)
@@ -179,6 +204,71 @@ video_manager::video_manager(running_machine &machine)
 		m_screenless_frame_timer->adjust(screen_device::DEFAULT_FRAME_PERIOD, 0, screen_device::DEFAULT_FRAME_PERIOD);
 		machine.output().add_global_notifier(video_notifier_callback, this);
 	}
+	else
+	{
+		int configured_present_rate = machine.options().vector_present_rate();
+		const auto rate_entry = machine.options().get_entry(OPTION_VECTOR_PRESENT_RATE);
+		const bool rate_is_default = !rate_entry || rate_entry->priority() <= OPTION_PRIORITY_DEFAULT;
+
+		// -vector_quality names a present rate too, since the rate decides how many times a second the
+		// phosphor and monitor chain runs. Like the rest of the preset it only fills a rate that was
+		// left alone.
+		bool present_rate_from_preset = false;
+		if (rate_is_default)
+		{
+			float preset_render = 0.0f, preset_output = 0.0f;
+			bool preset_window = false;
+			int preset_rate = 0;
+			bool preset_rgb_spot = true;
+			if (machine.options().vector_quality_preset(preset_render, preset_output, preset_window, preset_rate, preset_rgb_spot))
+			{
+				configured_present_rate = preset_rate;
+				present_rate_from_preset = true;
+			}
+		}
+
+		// The beam time window deposits one presentation interval's worth of the sweep per present,
+		// so it has no slices to work with unless the host-rate present loop is running. Asking for
+		// the window is therefore also asking for that loop: at vector_present_rate 0 (the default)
+		// the window would otherwise be silently inert, which is the whole feature gone. An explicit
+		// rate - including an explicit 0 - is left exactly as the user set it. This still fires for
+		// -vector_quality low with the window asked for by hand, which is the same bargain.
+		bool present_rate_from_window = false;
+		if (configured_present_rate == 0 && rate_is_default
+			&& beam_window_wanted(machine))
+		{
+			configured_present_rate = -1;   // auto
+			present_rate_from_window = true;
+		}
+		// Only meaningful with the presentation loop running: without it there is exactly one present
+		// per emulated screen update, which is the very cadence this works around.
+		m_vector_list_sync = machine.options().vector_list_sync();
+		// this timer follows the host's display, and timers are in the state: the players of a netplay
+		// session would differ
+		if (rollback_session::requested(machine.options()))
+			configured_present_rate = 0;
+		m_vector_present_auto = configured_present_rate < 0;
+		m_vector_present_rate = m_vector_present_auto ? 60U : u32(std::clamp(configured_present_rate, 0, 360));
+		m_vector_present_hz = double(m_vector_present_rate);
+		bool have_vector_screen = false;
+		for (screen_device &screen : screen_device_enumerator(machine.root_device()))
+			have_vector_screen = have_vector_screen || (screen.screen_type() == SCREEN_TYPE_VECTOR);
+
+		if (m_vector_present_rate && have_vector_screen)
+		{
+			m_vector_present_timer = machine.scheduler().timer_alloc(timer_expired_delegate(FUNC(video_manager::vector_present_update_callback), this));
+			m_vector_present_timer->adjust(vector_present_period());
+			// Reported at info level, like the HDR peak: the presentation rate decides how finely a
+			// beam sweep can be sliced for display, so it belongs with the other numbers the user
+			// should see without having to ask for -verbose.
+			const char *const rate_source = present_rate_from_window
+				? " (requested by vector_beam_window)"
+				: (present_rate_from_preset ? " (from -vector_quality)" : "");
+			osd_printf_info("Vector presentation timer enabled at %s%u Hz%s\n",
+				m_vector_present_auto ? "auto, initial " : "", m_vector_present_rate,
+				rate_source);
+		}
+	}
 }
 
 
@@ -189,6 +279,10 @@ video_manager::video_manager(running_machine &machine)
 
 void video_manager::set_frameskip(int frameskip)
 {
+	// in a netplay session every frame is drawn: what is computed while drawing is in the state
+	if (machine().in_netplay_session())
+		return;
+
 	if (0 > frameskip)
 	{
 		// -1 means autoframeskip
@@ -213,11 +307,30 @@ void video_manager::set_frameskip(int frameskip)
 
 void video_manager::frame_update(bool from_debugger)
 {
+	// rollback resimulation: only the per-frame notifiers (input sampling) run,
+	// after the end of the drawing for the screens that draw this frame
+	if (m_resimulating && !from_debugger)
+	{
+		for (screen_device &screen : screen_device_enumerator(machine().root_device()))
+			screen.update_partial(screen.visible_area().bottom());
+		machine().call_notifiers(MACHINE_NOTIFY_FRAME);
+		return;
+	}
+
 	// only render sound and video if we're in the running phase
 	machine_phase const phase = machine().phase();
 	bool skipped_it = m_skipping_this_frame;
 	bool const update_screens = (phase == machine_phase::RUNNING) && (!machine().paused() || machine().options().update_in_pause());
 	bool anything_changed = update_screens && finish_screen_updates();
+	// The first host-rate presentation after an actual emulated screen update must run the complete
+	// vector chain. frame_update itself may run more often than a vector screen's refresh (Star Wars
+	// is about 41 Hz while the general update path can run at 60 Hz); resetting on every call promoted
+	// unchanged retained lists to fresh sources and repeated the expensive per-vector CPU preparation
+	// up to 60 times per second. update_quads reports a due vector screen update as changed even when
+	// the device retained the same display list, which is still a real CRT redraw and must remain a
+	// source presentation.
+	if (anything_changed && m_vector_present_timer)
+		m_vector_presenting = false;
 
 	// update inputs and draw the user interface
 	machine().osd().input_update(true);
@@ -234,20 +347,27 @@ void video_manager::frame_update(bool from_debugger)
 	else
 		m_empty_skip_count = 0;
 
-	// if we're throttling, synchronize before rendering
 	attotime current_time = machine().time();
-	if (!from_debugger && phase > machine_phase::INIT && !m_low_latency && effective_throttle())
-		update_throttle(current_time);
-
-	// ask the OSD to update
+	if (!vector_present_active())
 	{
-		auto profile = g_profiler.start(PROFILER_BLIT);
-		machine().osd().update(!from_debugger && skipped_it);
-	}
+		// This is a normal OSD update (including pause, fast-forward and -nothrottle), never a cached
+		// vector re-presentation.
+		m_vector_presenting = false;
 
-	// we synchronize after rendering instead of before, if low latency mode is enabled
-	if (!from_debugger && phase > machine_phase::INIT && m_low_latency && effective_throttle())
-		update_throttle(current_time);
+		// if we're throttling, synchronize before rendering
+		if (!from_debugger && phase > machine_phase::INIT && !m_low_latency && effective_throttle())
+			update_throttle(current_time);
+
+		// ask the OSD to update
+		{
+			auto profile = g_profiler.start(PROFILER_BLIT);
+			machine().osd().update(!from_debugger && skipped_it);
+		}
+
+		// we synchronize after rendering instead of before, if low latency mode is enabled
+		if (!from_debugger && phase > machine_phase::INIT && m_low_latency && effective_throttle())
+			update_throttle(current_time);
+	}
 
 	machine().osd().input_update(false);
 	emulator_info::periodic_check();
@@ -527,12 +647,63 @@ void video_manager::screenless_update_callback(s32 param)
 
 
 //-------------------------------------------------
+//  vector_present_update_callback - submit the
+//  latest committed vector frame at the requested
+//  presentation rate without advancing a machine
+//  frame
+//-------------------------------------------------
+
+void video_manager::vector_present_update_callback(s32 param)
+{
+	update_vector_present_rate();
+	if (!m_resimulating && vector_present_active())
+		present_update(machine().time());
+
+	// Use a one-shot timer so speed changes are reflected without accumulating
+	// phase error from the previous effective emulation rate.
+	m_vector_present_timer->adjust(vector_present_period());
+}
+
+
+//-------------------------------------------------
+//  update_vector_present_rate - resolve an auto
+//  presentation rate after the OSD renderer has
+//  published its active monitor refresh
+//-------------------------------------------------
+
+void video_manager::update_vector_present_rate()
+{
+	if (!m_vector_present_auto)
+		return;
+
+	const float monitor_rate = machine().render().max_update_rate();
+	if (monitor_rate <= 1.0f)
+		return;
+
+	// The timer runs at the exact refresh: a panel at 119.879 Hz fed a 120 Hz timer drifts by one
+	// present every eight seconds. The whole-Hz value is only for the rate comparisons elsewhere.
+	const double resolved = std::clamp(double(monitor_rate), 1.0, 360.0);
+	if (resolved != m_vector_present_hz)
+	{
+		osd_printf_info("Vector presentation rate auto-detected at %.3f Hz (%.3f ms)\n",
+			resolved, 1000.0 / resolved);
+		m_vector_present_hz = resolved;
+		m_vector_present_rate = u32(std::clamp(int(std::lround(resolved)), 1, 360));
+	}
+}
+
+
+//-------------------------------------------------
 //  postload - callback for resetting things after
 //  state has been loaded
 //-------------------------------------------------
 
 void video_manager::postload()
 {
+	// run-ahead goes back a frame for every one it shows: time as displayed still goes on
+	if (machine().rollback() && machine().rollback()->loading())
+		return;
+
 	attotime const emutime = machine().time();
 	for (const auto &x : m_movie_recordings)
 		x->set_next_frame_time(emutime);
@@ -595,6 +766,93 @@ inline bool video_manager::effective_throttle() const
 
 	// otherwise, it's up to the user
 	return throttled();
+}
+
+
+//-------------------------------------------------
+//  vector_present_active - return whether the
+//  independent vector presentation clock owns OSD
+//  updates at the current instant
+//-------------------------------------------------
+
+inline bool video_manager::vector_present_active() const
+{
+	// The UI is rendered by frame_update and nothing else. Handing OSD updates to the presentation
+	// timer while it has something on screen decouples the two: the container is rebuilt once per
+	// emulated frame, the timer presents several times in between, and whichever presents land
+	// outside the rebuilt window show a list without it.
+	//
+	// This is NOT a reason to stand the timer down. Two attempts did - first whenever the UI
+	// container held anything, then whenever a menu was open - and both cost far more than they
+	// bought: with the timer off the beam time window still engages, so a pass receives one present
+	// instead of three, the window deposits the single slice that present covers, and the rest of the
+	// sweep is never drawn. Measured on a Vectrex overlay at 165 Hz with a popmessage up, every one
+	// of 297 passes deposited 221 of 511 vectors. 57% of the image gone for as long as anything was
+	// on screen - the frame counter, a popmessage, the menu - on any title, and only with the window
+	// on, which is why a machine that runs without it never showed it.
+	//
+	// The UI is drawn from the same primitive list every present, so it holds still on its own: the
+	// message region measured a standard deviation of 0.000 across 221 frames with the timer left
+	// running. Whatever the quad-count alternation behind the original change was, it was not this.
+	return m_vector_present_timer
+		&& (machine().phase() == machine_phase::RUNNING)
+		&& !machine().paused()
+		&& !m_fastforward
+		&& effective_throttle();
+}
+
+
+//-------------------------------------------------
+//  vector_present_period - convert one host
+//  presentation interval to emulated time
+//-------------------------------------------------
+
+attotime video_manager::vector_present_period() const
+{
+	// update_throttle maps emulated time through m_speed. Scheduling this
+	// amount of emulated time therefore retains a constant real presentation
+	// rate for slow-motion and other non-default speed settings.
+	double const emulated_hz = (m_vector_present_hz * 1000.0) / double(std::max<u32>(m_speed, 1));
+	return attotime::from_hz(emulated_hz);
+}
+
+
+//-------------------------------------------------
+//  present_update - perform an OSD-only update
+//  without screen commits, input polling, machine
+//  frame notification or frameskip accounting
+//-------------------------------------------------
+
+void video_manager::present_update(attotime current_time)
+{
+	if (!m_low_latency && effective_throttle())
+		update_throttle(current_time);
+
+	{
+		auto profile = g_profiler.start(PROFILER_BLIT);
+		// A vector beam list produced since the last emulated screen update goes out now instead of
+		// waiting for the next one, which cuts the quantum on a pass's apparent lifetime from one
+		// emulated refresh period to one presentation interval (see
+		// screen_device::vector_present_refresh). It runs here, rather than at the producer, because
+		// this is the point immediately before the OSD reads the render containers.
+		if (m_vector_list_sync)
+		{
+			bool republished = false;
+			for (screen_device &screen : screen_device_enumerator(machine().root_device()))
+				republished = screen.vector_present_refresh() || republished;
+			// Not a repeat of an already cached presentation any more: the renderer has to rebuild
+			// its primitive list and treat this as a fresh source.
+			if (republished)
+				m_vector_presenting = false;
+		}
+		machine().osd().update(false);
+		// A complete chain presentation is now cached. Any additional timer callback before the
+		// next emulated screen update is a repeat and can use the lightweight path.
+		m_vector_presenting = true;
+	}
+
+	if (m_low_latency && effective_throttle())
+		update_throttle(current_time);
 }
 
 
@@ -808,6 +1066,7 @@ osd_ticks_t video_manager::throttle_until_ticks(osd_ticks_t target_ticks)
 	// loop until we reach our target
 	auto profile = g_profiler.start(PROFILER_IDLE);
 	osd_ticks_t current_ticks = osd_ticks();
+	osd_ticks_t const start_ticks = current_ticks;
 	while (current_ticks < target_ticks)
 	{
 		// compute how much time to sleep for, taking into account the average oversleep
@@ -843,6 +1102,7 @@ osd_ticks_t video_manager::throttle_until_ticks(osd_ticks_t target_ticks)
 		current_ticks = new_ticks;
 	}
 
+	m_idle_ticks += current_ticks - start_ticks;
 	return current_ticks;
 }
 

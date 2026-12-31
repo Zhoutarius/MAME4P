@@ -32,7 +32,8 @@ protected:
 	// device-level overrides
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
-	virtual void device_clock_changed() override { reset_internal_state(); }
+	virtual void device_clock_changed() override;
+	virtual void device_post_load() override ATTR_COLD;
 	void reset_internal_state();
 
 private:
@@ -41,6 +42,10 @@ private:
 	uint16_t  m_hc,m_hfp,m_hbp;
 	uint16_t  m_vc,m_vfp,m_vbp;
 	uint8_t   m_vsw,m_hsw;
+
+	// the values before the last clock change, until a register is written
+	bool      m_clock_changed;
+	uint16_t  m_old_values[8];
 
 	devcb_write_line   m_int1_en_cb;
 	devcb_write_line   m_int2_en_cb;

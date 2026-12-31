@@ -27,6 +27,7 @@ tms57002_device::tms57002_device(const machine_config &mconfig, const char *tag,
 	, m_dready_callback(*this)
 	, m_pc0_callback(*this)
 	, m_empty_callback(*this)
+	, m_bio_callback(*this, 1)
 	, program_config("program", ENDIANNESS_LITTLE, 32, 8, -2, address_map_constructor(FUNC(tms57002_device::internal_pgm), this))
 	, data_config("data", ENDIANNESS_LITTLE, 8, 20)
 {
@@ -39,6 +40,8 @@ std::unique_ptr<util::disasm_interface> tms57002_device::create_disassembler()
 
 void tms57002_device::pload_w(int state)
 {
+	update_stream();
+
 	u8 olds = sti;
 	if (state)
 		sti &= ~IN_PLOAD;
@@ -58,6 +61,8 @@ void tms57002_device::pload_w(int state)
 
 void tms57002_device::cload_w(int state)
 {
+	update_stream();
+
 	u8 olds = sti;
 	if (state)
 		sti &= ~IN_CLOAD;
@@ -103,6 +108,8 @@ void tms57002_device::device_reset()
 
 void tms57002_device::data_w(u8 data)
 {
+	update_stream();
+
 	switch (sti & (IN_PLOAD|IN_CLOAD))
 	{
 	case 0:
@@ -169,6 +176,8 @@ void tms57002_device::data_w(u8 data)
 
 u8 tms57002_device::data_r()
 {
+	update_stream();
+
 	u8 res;
 	if (!(sti & S_HOST))
 		return 0xff;
@@ -187,6 +196,7 @@ u8 tms57002_device::data_r()
 
 int tms57002_device::dready_r()
 {
+	update_stream();
 	return sti & S_HOST ? 0 : 1;
 }
 
@@ -197,6 +207,7 @@ void tms57002_device::update_dready()
 
 int tms57002_device::pc0_r()
 {
+	update_stream();
 	return pc == 0 ? 0 : 1;
 }
 
@@ -207,6 +218,7 @@ void tms57002_device::update_pc0()
 
 int tms57002_device::empty_r()
 {
+	update_stream();
 	return (update_counter_head == update_counter_tail);
 }
 
@@ -836,13 +848,19 @@ int tms57002_device::decode_get_pc()
 
 void tms57002_device::execute_run()
 {
+	run();
+}
+
+void tms57002_device::run()
+{
 	int ipc = -1;
 
 	while(icount > 0 && !(sti & (S_IDLE | IN_PLOAD /*| IN_CLOAD*/)))
 	{
 		int iipc;
 
-		debugger_instruction_hook(pc);
+		if (!m_run_in_stream)
+			debugger_instruction_hook(pc);
 
 		if (ipc == -1)
 			ipc = decode_get_pc();
@@ -922,20 +940,28 @@ void tms57002_device::execute_run()
 
 void tms57002_device::sound_stream_update(sound_stream &stream)
 {
-	assert(stream.samples() == 1);
+	assert(m_run_in_stream || (stream.samples() == 1));
 
-	sound_stream::sample_t in_scale = 32768.0 * ((st0 & ST0_SIM) ? 256.0 : 1.0);
-	si[0] = s32(stream.get(0, 0) * in_scale) & 0xffffff;
-	si[1] = s32(stream.get(1, 0) * in_scale) & 0xffffff;
-	si[2] = s32(stream.get(2, 0) * in_scale) & 0xffffff;
-	si[3] = s32(stream.get(3, 0) * in_scale) & 0xffffff;
+	bool const run_here = m_run_in_stream && !suspended(SUSPEND_REASON_RESET);
+	int const cycles = m_run_in_stream ? (clock() / stream.sample_rate()) : 0;
 
-	stream.put(0, 0, s32(so[0] << 8) /  2147483648.0);
-	stream.put(1, 0, s32(so[1] << 8) /  2147483648.0);
-	stream.put(2, 0, s32(so[2] << 8) /  2147483648.0);
-	stream.put(3, 0, s32(so[3] << 8) /  2147483648.0);
+	for (int sample = 0; sample < stream.samples(); sample++)
+	{
+		sound_stream::sample_t in_scale = 32768.0 * ((st0 & ST0_SIM) ? 256.0 : 1.0);
+		for (int channel = 0; channel < 4; channel++)
+		{
+			si[channel] = s32(stream.get(channel, sample) * in_scale) & 0xffffff;
+			stream.put(channel, sample, s32(so[channel] << 8) / 2147483648.0);
+		}
 
-	sync_w(1);
+		sync_w(1);
+
+		if (run_here)
+		{
+			icount = cycles;
+			run();
+		}
+	}
 }
 
 void tms57002_device::device_start()
@@ -968,7 +994,7 @@ void tms57002_device::device_start()
 	state_add(TMS57002_HOST3, "HOST3",  host[3]);
 
 	set_icountptr(icount);
-	stream_alloc(4, 4, SAMPLE_RATE_INPUT_ADAPTIVE, STREAM_SYNCHRONOUS);
+	m_stream = stream_alloc(4, 4, SAMPLE_RATE_INPUT_ADAPTIVE, m_run_in_stream ? STREAM_DEFAULT_FLAGS : STREAM_SYNCHRONOUS);
 
 	save_item(NAME(macc));
 	save_item(NAME(macc_read));

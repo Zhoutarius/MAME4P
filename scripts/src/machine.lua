@@ -1102,6 +1102,18 @@ end
 
 ---------------------------------------------------
 --
+--@src/devices/machine/com20020.h,MACHINES["COM20020"] = true
+---------------------------------------------------
+
+if MACHINES["COM20020"] then
+	files {
+		MAME_DIR .. "src/devices/machine/com20020.cpp",
+		MAME_DIR .. "src/devices/machine/com20020.h",
+	}
+end
+
+---------------------------------------------------
+--
 --@src/devices/machine/com52c50.h,MACHINES["COM52C50"] = true
 ---------------------------------------------------
 
@@ -1286,6 +1298,18 @@ if MACHINES["DS1994"] then
 	files {
 		MAME_DIR .. "src/devices/machine/ds1994.cpp",
 		MAME_DIR .. "src/devices/machine/ds1994.h",
+	}
+end
+
+---------------------------------------------------
+--
+--@src/devices/machine/max1617.h,MACHINES["MAX1617"] = true
+---------------------------------------------------
+
+if MACHINES["MAX1617"] then
+	files {
+		MAME_DIR .. "src/devices/machine/max1617.cpp",
+		MAME_DIR .. "src/devices/machine/max1617.h",
 	}
 end
 
@@ -2946,6 +2970,7 @@ if MACHINES["PCI"] then
 		MAME_DIR .. "src/devices/machine/pci-apic.h",
 		MAME_DIR .. "src/devices/machine/pci-smbus.cpp",
 		MAME_DIR .. "src/devices/machine/pci-smbus.h",
+		MAME_DIR .. "src/devices/machine/smbustgt.h",
 		MAME_DIR .. "src/devices/machine/i82541.cpp",
 		MAME_DIR .. "src/devices/machine/i82541.h",
 		MAME_DIR .. "src/devices/machine/i82875p.cpp",

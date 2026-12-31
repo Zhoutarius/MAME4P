@@ -35,6 +35,10 @@ public:
 	void set_boot_mode(const sharc_boot_mode boot_mode) { m_boot_mode = boot_mode; }
 	void enable_recompiler();
 
+	// With the recompiler, DMA moves everything at once.  By default that is at the end; for programs that
+	// already work with the first words while the rest is still on its way, it has to be at the start.
+	void set_dma_at_start(bool at_start) { m_dma_at_start = at_start; }
+
 	void external_iop_write(offs_t address, uint32_t data);
 	void external_dma_write(offs_t address, uint64_t data);
 
@@ -308,6 +312,8 @@ private:
 	bool m_write_stalled_pending;
 	bool m_input_update_pending;
 	bool m_enable_drc;
+	bool m_dma_at_start;
+	bool m_dma_start_deferred;
 
 	static std::string disassemble_one(uint32_t pc, uint64_t opcode) ATTR_COLD;
 	void build_opcode_table() ATTR_COLD;
@@ -328,6 +334,8 @@ private:
 	void schedule_chained_dma_op(int channel, uint32_t dma_chain_ptr, int chained_direction);
 	void schedule_dma_op(int channel, uint32_t src, uint32_t dst, int src_modifier, int dst_modifier, int src_count, int dst_count, int pmode);
 	void dma_op(int channel);
+	void dma_copy(int channel);
+	void start_dma_timer(int channel);
 	void sharc_dma_exec(int channel);
 	void dma_run_cycle(int channel);
 	void add_systemreg_write_latency_effect(int sysreg, uint32_t data, uint32_t prev_data);

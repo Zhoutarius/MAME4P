@@ -7,10 +7,14 @@
 
 #include "machine/x76f041.h"
 
+#include <memory>
+
 class konami_gn676_lan_device : public device_t
 {
 public:
-	static constexpr feature_type unemulated_features() { return feature::LAN; }
+	static constexpr feature_type imperfect_features() { return feature::LAN; }
+
+	virtual ~konami_gn676_lan_device();
 
 	uint8_t lanc1_r(offs_t offset);
 	void lanc1_w(offs_t offset, uint8_t data);
@@ -28,6 +32,13 @@ protected:
 	optional_device<x76f041_device> m_x76f041;
 
 private:
+	class cable;
+
+	bool linked() const;
+	void poll_cable();
+	void write_buffer_select(offs_t offset, uint8_t data);
+
+	std::unique_ptr<cable> m_cable;
 	std::unique_ptr<uint8_t[]> m_lanc2_ram;
 
 	uint8_t m_lanc2_reg[0x20];

@@ -770,7 +770,8 @@ public:
 		m_value(value) { }
 
 	constexpr u32 raw() const     { return m_value; }
-	constexpr u32 xwidth() const  { return BIT(m_value, 0, Rev1 ? 10 : 11); }
+	// 3dfx's own software writes the width minus one, Konami's the width; the odd pixel is not seen there
+	constexpr u32 xwidth() const  { return (BIT(m_value, 0, Rev1 ? 10 : 11) + 1) & ~1; }
 	constexpr u32 yheight() const { return BIT(m_value, 16, Rev1 ? 10 : 11); }
 
 private:

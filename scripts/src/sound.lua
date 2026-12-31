@@ -1545,6 +1545,18 @@ if SOUNDS["ZSG2"] then
 end
 
 ---------------------------------------------------
+-- ZOOM ZFX-2
+--@src/devices/sound/zfx2.h,SOUNDS["ZFX2"] = true
+---------------------------------------------------
+
+if SOUNDS["ZFX2"] then
+	files {
+		MAME_DIR .. "src/devices/sound/zfx2.cpp",
+		MAME_DIR .. "src/devices/sound/zfx2.h",
+	}
+end
+
+---------------------------------------------------
 -- VRC6
 --@src/devices/sound/vrc6.h,SOUNDS["VRC6"] = true
 ---------------------------------------------------

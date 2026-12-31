@@ -202,6 +202,8 @@ class fdc37m707_device : public fdc37c93x_device
 public:
 	fdc37m707_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 	~fdc37m707_device() {}
+
+	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
 };
 
 DECLARE_DEVICE_TYPE(FDC37C93X, fdc37c93x_device);

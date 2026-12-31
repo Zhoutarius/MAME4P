@@ -232,6 +232,50 @@ void adsp21062_device::frontend::insert_loop(const LOOP_DESCRIPTOR &loopdesc)
 	}
 }
 
+void adsp21062_device::frontend::find_loop(uint32_t pc, uint64_t opcode)
+{
+	if ((opcode >> 45) & 7)
+		return;
+
+	uint32_t const subop = op_get_subop(opcode);
+	if ((subop < 0x0c) || (subop > 0x0e))
+		return;
+
+	int const offset = util::sext(opcode & 0xffffff, 24);
+
+	LOOP_DESCRIPTOR loop;
+	loop.start_pc = pc + 1;
+	loop.end_pc = pc + offset;
+	if (subop != 0x0e)          // do until counter expired
+	{
+		loop.astat_check_pc = 0xffffffff;
+		loop.type = LOOP_TYPE_COUNTER;
+		loop.condition = 0;
+	}
+	else                        // do until
+	{
+		loop.type = LOOP_TYPE_CONDITIONAL;
+		loop.condition = op_get_cond(opcode);
+
+		int const jump_diff = loop.end_pc - loop.start_pc;
+		if (jump_diff >= 2)
+			loop.astat_check_pc = loop.end_pc - 2;
+		else if (jump_diff == 1)
+			loop.astat_check_pc = loop.end_pc - 1;
+		else
+			loop.astat_check_pc = loop.end_pc;
+	}
+
+	insert_loop(loop);
+}
+
+void adsp21062_device::frontend::find_running_loop(uint32_t start_pc)
+{
+	uint32_t const pc = start_pc - 1;
+	if ((pc >> 17) == 0x1)
+		find_loop(pc, m_sharc->pm_read48(pc));
+}
+
 bool adsp21062_device::frontend::is_loop_evaluation(uint32_t pc)
 {
 	uint32_t l2 = pc >> 17;
@@ -551,16 +595,7 @@ bool adsp21062_device::frontend::describe(opcode_desc &desc, const opcode_desc *
 
 				case 0x0c:          // do until counter expired             |000|01100|
 				{
-					int const offset = util::sext(opcode & 0xffffff, 24);
-
-					LOOP_DESCRIPTOR loop;
-					loop.start_pc = desc.pc + 1;
-					loop.end_pc = desc.pc + offset;
-					loop.astat_check_pc = 0xffffffff;
-					loop.type = LOOP_TYPE_COUNTER;
-					loop.condition = 0;
-
-					insert_loop(loop);
+					find_loop(desc.pc, opcode);
 					break;
 				}
 
@@ -570,45 +605,13 @@ bool adsp21062_device::frontend::describe(opcode_desc &desc, const opcode_desc *
 					if (!describe_ureg_access(desc, ureg, UREG_READ))
 						return false;
 
-					int const offset = util::sext(opcode & 0xffffff, 24);
-
-					LOOP_DESCRIPTOR loop;
-					loop.start_pc = desc.pc + 1;
-					loop.end_pc = desc.pc + offset;
-					loop.astat_check_pc = 0xffffffff;
-					loop.type = LOOP_TYPE_COUNTER;
-					loop.condition = 0;
-
-					insert_loop(loop);
+					find_loop(desc.pc, opcode);
 					break;
 				}
 
 				case 0x0e:          // do until                             |000|01110|
 				{
-					int const offset = util::sext(opcode & 0xffffff, 24);
-					int const cond = op_get_cond(opcode);
-
-					LOOP_DESCRIPTOR loop;
-					loop.start_pc = desc.pc + 1;
-					loop.end_pc = desc.pc + offset;
-					loop.type = LOOP_TYPE_CONDITIONAL;
-					loop.condition = cond;
-
-					/*
-					loop.astat_check_pc = loop.end_pc - 2;
-					if (loop.astat_check_pc < loop.start_pc)
-					    fatalerror("describe_compute: conditional loop < 2 at %08X", desc.pc);
-					    */
-
-					int jump_diff = loop.end_pc - loop.start_pc;
-					if (jump_diff >= 2)
-						loop.astat_check_pc = loop.end_pc - 2;
-					else if (jump_diff == 1)
-						loop.astat_check_pc = loop.end_pc - 1;
-					else
-						loop.astat_check_pc = loop.end_pc;
-
-					insert_loop(loop);
+					find_loop(desc.pc, opcode);
 					break;
 				}
 

@@ -220,6 +220,7 @@ protected:
 	u32 reg_fbiinit5_7_w(u32 chipmask, u32 regnum, u32 data);
 	u32 reg_draw_tri_w(u32 chipmask, u32 regnum, u32 data);
 	u32 reg_begin_tri_w(u32 chipmask, u32 regnum, u32 data);
+	u32 reg_blt_w(u32 chipmask, u32 regnum, u32 data);
 
 	// command FIFO-specific write handlers
 	virtual u32 cmdfifo_register_w(u32 offset, u32 data);
@@ -236,6 +237,7 @@ protected:
 	s32 begin_triangle();
 	s32 draw_triangle();
 	s32 setup_and_draw_triangle();
+	s32 sgram_fill();
 
 	// internal state
 	u8 m_sverts = 0;                         // number of vertices ready

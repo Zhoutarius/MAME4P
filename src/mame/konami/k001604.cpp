@@ -162,7 +162,8 @@ k001604_device::k001604_device(const machine_config &mconfig, const char *tag, d
 	m_fg_char_ram(nullptr),
 	m_bg_char_ram(nullptr),
 	m_reg(nullptr),
-	m_irq(*this)
+	m_irq(*this),
+	m_left_edge(-1)
 {
 }
 
@@ -233,6 +234,18 @@ void k001604_device::device_reset()
 	memset(m_bg_char_ram.get(), 0, 0x80000);
 	memset(m_tile_ram.get(), 0, 0x8000);
 	memset(m_reg.get(), 0, 0x400);
+}
+
+//-------------------------------------------------
+//  device_post_load - after loading a save state
+//-------------------------------------------------
+
+void k001604_device::device_post_load()
+{
+	// the decoded characters are still those from before loading (device_gfx_interface
+	// only takes care of the ones from a GFXDECODE table)
+	for (int i = 0; i < 3; i++)
+		gfx(i)->mark_all_dirty();
 }
 
 /*****************************************************************************
@@ -326,6 +339,8 @@ void k001604_device::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, c
 		incyy = (int32_t)((int16_t)(m_reg[0x0a] >> 16)) << 5;
 	}
 
+	int const left_edge = (m_left_edge >= 0) ? m_left_edge : visarea.min_x;
+
 	bitmap_ind16& pixmap = tilemap->pixmap();
 	const rgb_t* clut = palette().palette()->entry_list_raw();
 
@@ -334,6 +349,11 @@ void k001604_device::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, c
 	int sy = cliprect.min_y;
 	int ex = cliprect.max_x;
 	int ey = cliprect.max_y;
+
+	// the start values are for the corner of the screen, but this can be called for a part of it
+	// (when something changes in the middle of a frame)
+	startx += ((sy - visarea.min_y) * incyx) + ((sx - visarea.min_x) * incxx);
+	starty += ((sy - visarea.min_y) * incyy) + ((sx - visarea.min_x) * incxy);
 
 	uint32_t sub_x, sub_y, sub_xmask, sub_ymask;
 	if (front)
@@ -378,7 +398,7 @@ void k001604_device::draw_tilemap(screen_device &screen, bitmap_rgb32 &bitmap, c
 		// loop over columns
 		while (x <= ex)
 		{
-			uint16_t pen = pixmap.pix((((cy >> 16) + visarea.min_y) & sub_ymask) + sub_y, (((cx >> 16) + visarea.min_x) & sub_xmask) + sub_x);
+			uint16_t pen = pixmap.pix((((cy >> 16) + visarea.min_y) & sub_ymask) + sub_y, (((cx >> 16) + left_edge) & sub_xmask) + sub_x);
 			if ((pen & 0xff) != 0 || !front)
 			{
 				*dest = clut[pen];

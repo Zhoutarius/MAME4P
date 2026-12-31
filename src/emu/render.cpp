@@ -217,6 +217,13 @@ void render_primitive::reset()
 {
 	// do not clear m_next!
 	memset(&type, 0, uintptr_t(&texcoords + 1) - uintptr_t(&type));
+	// container sits after texcoords and so is outside the block above. It is assigned only by
+	// add_container_primitives; layout artwork never assigns it, so a recycled primitive that last
+	// served a UI item handed the artwork a stale ui_container pointer. drawbgfx classifies a
+	// primitive as UI by that pointer and lights UI at paper white instead of paper white times
+	// room ambient - with the shipped 0.25 that is exactly four times too bright for one frame,
+	// which is what the Vectrex overlay bezel flash was.
+	container = nullptr;
 }
 
 
@@ -650,11 +657,15 @@ void render_container::set_user_settings(const user_settings &settings)
 //  add_line - add a line item to this container
 //-------------------------------------------------
 
-void render_container::add_line(float x0, float y0, float x1, float y1, float width, rgb_t argb, u32 flags)
+void render_container::add_line(float x0, float y0, float x1, float y1, float width, rgb_t argb, u32 flags, float beam_energy, double t0, double t1, u32 cap_flags)
 {
 	item &newitem = add_generic(CONTAINER_ITEM_LINE, x0, y0, x1, y1, argb);
 	newitem.m_width = width;
 	newitem.m_flags = flags;
+	newitem.m_beam_energy = beam_energy;
+	newitem.m_t0 = t0;
+	newitem.m_t1 = t1;
+	newitem.m_cap_flags = u8(cap_flags);
 }
 
 
@@ -954,6 +965,7 @@ render_target::render_target(render_manager &manager, render_container *ui, T &&
 	, m_maxtexwidth(65536)
 	, m_maxtexheight(65536)
 	, m_transform_container(true)
+	, m_vector_overscan_clip(false)
 	, m_external_artwork(false)
 {
 	// determine the base layer configuration based on options
@@ -2479,6 +2491,11 @@ void render_target::add_container_primitives(render_primitive_list &list, const 
 	// first update the palette for the container, if it is dirty
 	container.update_palette();
 
+	// propagate vector-game frame statistics from the container onto the list (a non-zero
+	// frame_id means a vector device published stats; see render_vector_stats)
+	if (container.vector_stats().frame_id != 0)
+		list.m_vector_stats = container.vector_stats();
+
 	// compute the clip rect
 	render_bounds cliprect;
 	cliprect.x0 = xform.xoffs;
@@ -2590,12 +2607,40 @@ void render_target::add_container_primitives(render_primitive_list &list, const 
 
 				// scale the width by the minimum of X/Y scale factors
 				prim->width = curitem.width() * std::min(container_xform.xscale, container_xform.yscale);
+				prim->beam_energy = curitem.beam_energy();
+				prim->t0 = curitem.t0();
+				prim->t1 = curitem.t1();
+				prim->cap_flags = curitem.cap_flags();
 				prim->flags |= curitem.flags();
 
 				// clip the primitive
-				if (!m_transform_container && PRIMFLAG_GET_VECTOR(curitem.flags()))
+				if (m_vector_overscan_clip && PRIMFLAG_GET_VECTOR(curitem.flags()))
 				{
-					clipped = render_clip_line(prim->bounds, root_cliprect);
+					// A vector CRT's electrical drawing area extends beyond the visible phosphor face.
+					// Keep enough of that overscan in the primitive list for the BGFX vector chain to
+					// apply its X/Y size adjustment before clipping to the simulated tube face.  The
+					// minimum supported Vector Image Scale is 0.75; one sixth of the face on each side
+					// is therefore the largest source margin that can be pulled into view:
+					// 0.5 / 0.75 - 0.5 = 1/6.  Do not intersect this expanded rectangle with m_bounds -
+					// a full-window vector screen needs negative/out-of-window source coordinates too.
+					// transform=false chains use the root screen rectangle; ordinary analytic chains
+					// already have layout/aspect transforms baked into cliprect.  Expanding the wrong
+					// rectangle was why wholly off-face strokes disappeared in the latter case.
+					render_bounds vector_cliprect = cliprect;
+					if (!m_transform_container)
+					{
+						vector_cliprect.x0 = root_xoffs;
+						vector_cliprect.y0 = root_yoffs;
+						vector_cliprect.x1 = root_xoffs + root_xform.xscale;
+						vector_cliprect.y1 = root_yoffs + root_xform.yscale;
+					}
+					const float margin_x = (vector_cliprect.x1 - vector_cliprect.x0) / 6.0f;
+					const float margin_y = (vector_cliprect.y1 - vector_cliprect.y0) / 6.0f;
+					vector_cliprect.x0 -= margin_x;
+					vector_cliprect.y0 -= margin_y;
+					vector_cliprect.x1 += margin_x;
+					vector_cliprect.y1 += margin_y;
+					clipped = render_clip_line(prim->bounds, vector_cliprect);
 				}
 				else
 				{
@@ -2774,6 +2819,7 @@ void render_target::add_element_primitives(render_primitive_list &list, const ob
 				PRIMFLAG_TEXORIENT(xform.orientation) |
 				PRIMFLAG_TEXFORMAT(texture->format()) |
 				PRIMFLAG_BLENDMODE(blendmode) |
+				PRIMFLAG_OPTICAL_ROLE(u32(item.optical_role())) |
 				PRIMFLAG_TEXWRAP((item.scroll_wrap_x() || item.scroll_wrap_y()) ? 1 : 0);
 
 		// compute the bounds

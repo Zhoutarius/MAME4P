@@ -316,6 +316,7 @@ void ppc_device::code_flush_cache()
 	// no compiled code remains, so forget which pages held it
 	std::fill(m_codepage_bits.begin(), m_codepage_bits.end(), 0);
 	m_core->m_codepage_any = false;
+	m_code_snapshots.clear();
 
 	// also release the per-block translation checks
 	for (ppc_entry_check *chk : m_entry_checks)
@@ -344,6 +345,8 @@ void ppc_device::code_compile_block(uint8_t mode, offs_t pc)
 	desclist = m_drcfe->describe_code(pc, (mode & MODE_LITTLE_ENDIAN) != 0);
 	if (m_drcuml->logging() || m_drcuml->logging_native())
 		log_opcode_desc(desclist, 0);
+
+	find_idle_loops(desclist);
 
 	bool succeeded = false;
 	while (!succeeded)
@@ -375,6 +378,18 @@ void ppc_device::code_compile_block(uint8_t mode, offs_t pc)
 				// code, so a later TLB invalidation of one of them can trigger a flush
 				for (uint32_t pg = seqhead->pc >> 12; pg <= (seqlast->pc >> 12); pg++)
 					note_code_page(pg);
+
+				// and what those pages held, so an icache flash invalidate can tell
+				// whether the code was replaced behind the DRC's back
+				if (m_cap & PPCCAP_603_MMU)
+				{
+					for (const opcode_desc *curdesc = seqhead; ; curdesc = curdesc->next())
+					{
+						snapshot_code_page(curdesc->pc >> 12, curdesc->physpc & ~0xfff);
+						if (curdesc == seqlast)
+							break;
+					}
+				}
 
 				// if we don't have a hash for this mode/pc, or if we are overriding all, add one
 				if (override || !m_drcuml->hash_exists(mode, seqhead->pc))
@@ -649,7 +664,7 @@ void ppc_device::static_generate_entry_point()
 	uml::code_label skip = 1;
 
 	// begin generating
-	drcuml_block &block(m_drcuml->begin_invariant_block(20));
+	drcuml_block &block(m_drcuml->begin_invariant_block(32));
 
 	// forward references
 	alloc_handle(m_drcuml.get(), &m_nocode, "nocode");
@@ -664,6 +679,9 @@ void ppc_device::static_generate_entry_point()
 	// load fast integer registers
 	load_fast_iregs(block);                                                     // <load fastregs>
 	load_fast_fregs(block);
+
+	// no idle loop has been seen in this timeslice
+	UML_MOV(block, mem(&m_core->m_idle_pc), 1);                                 // mov     [m_idle_pc],1
 
 	// check for interrupts
 	UML_TEST(block, mem(&m_core->irq_pending), ~0);                             // test    [irq_pending],0
@@ -795,7 +813,10 @@ void ppc_device::static_generate_tlb_mismatch()
 	UML_LOAD(block, I1, (void *)vtlb_table(), I1, SIZE_DWORD, SCALE_x4);    // load    i1,[vtlb],i1,dword
 	UML_TEST(block, I1, FETCH_ALLOWED);                                     // test    i1,FETCH_ALLOWED
 	UML_JMPc(block, COND_Z, isi = label++);                                 // jmp     isi,z
-	UML_CMP(block, I2, 0);                                                  // cmp     i2,0
+	// If the stale entry didn't allow fetches (flushed, or only filled by data
+	// accesses so far), the block itself may still be valid: re-enter it and let
+	// its TLB check decide.  Only recompile if a fetchable mapping was replaced.
+	UML_TEST(block, I2, FETCH_ALLOWED);                                     // test    i2,FETCH_ALLOWED
 	UML_JMPc(block, COND_NZ, exit = label++);                               // jmp     exit,nz
 	UML_HASHJMP(block, mem(&m_core->mode), I0, *m_nocode);                  // hashjmp <mode>,i0,nocode
 	UML_LABEL(block, exit);                                                 // exit:
@@ -843,6 +864,9 @@ void ppc_device::static_generate_exception(uint8_t exception, int recover, const
 	// add a global entry for this
 	alloc_handle(m_drcuml.get(), &exception_handle, name);
 	UML_HANDLE(block, *exception_handle);                                                   // handle  name
+
+	// an interrupted idle loop has to start over
+	UML_MOV(block, mem(&m_core->m_idle_pc), 1);                                             // mov     [m_idle_pc],1
 
 	// DSIs and alignment exceptions report the faulting data address in DAR (ISIs uses SRR0/SRR1 instead)
 	if (exception == EXCEPTION_DSI || exception == EXCEPTION_ALIGN)
@@ -1121,7 +1145,8 @@ void ppc_device::static_generate_memory_accessor(
 		for (ramnum = 0; ramnum < PPC_MAX_FASTRAM; ramnum++)
 			if (m_fastram[ramnum].base != nullptr && (!iswrite || !m_fastram[ramnum].readonly))
 			{
-				void *fastbase = (uint8_t *)m_fastram[ramnum].base - m_fastram[ramnum].start;
+				// the index of loads and stores is signed
+				void *fastbase = (uint8_t *)m_fastram[ramnum].base - int32_t(m_fastram[ramnum].start);
 				uml::code_label skip = label++;
 
 				if (m_fastram[ramnum].end != 0xffffffff)
@@ -1881,6 +1906,15 @@ void ppc_device::generate_sequence_instruction(drcuml_block &block, compiler_sta
 	{
 		const vtlb_entry *tlbtable = vtlb_table();
 
+		// If the page's entry can't fetch at compile time (evicted, flushed, or only
+		// filled by data accesses so far), fill it for fetch now as the TLB mismatch
+		// handler would.  Otherwise the block gets an unconditional mismatch exit, or
+		// a compare against a data-only entry, and is recompiled as soon as the page
+		// is fetched through the proper entry; with a busy vtlb (Konami Viper's 603e)
+		// that was thousands of recompiles per second.
+		if (!(tlbtable[desc->pc >> 12] & FETCH_ALLOWED))
+			compile_time_tlb_fill(desc->pc);
+
 		if (tlbtable[desc->pc >> 12] != 0)
 		{
 			if (PRINTF_MMU)
@@ -1893,8 +1927,15 @@ void ppc_device::generate_sequence_instruction(drcuml_block &block, compiler_sta
 				UML_MOV(block, mem(&m_core->arg0), desc->pc);                    // mov     [arg0],desc->pc
 				UML_CALLC(block, cfunc_printf_debug, this);                                  // callc   printf_debug
 			}
+			// vtlb_fill() adds read/write permission bits lazily as data accesses
+			// hit the page, so a flushed-and-refilled entry for unchanged code can
+			// differ in those bits alone.  Only the physical page and fetch/valid
+			// state matter for executing this code; comparing the whole entry made
+			// shared code/data pages recompile constantly (Konami M2).
+			const vtlb_entry mask = ~vtlb_entry(READ_ALLOWED | WRITE_ALLOWED | USER_READ_ALLOWED | USER_WRITE_ALLOWED);
 			UML_LOAD(block, I0, &tlbtable[desc->pc >> 12], 0, SIZE_DWORD, SCALE_x4);// load    i0,tlbtable[desc->pc >> 12],dword
-			UML_CMP(block, I0, tlbtable[desc->pc >> 12]);                           // cmp     i0,*tlbentry
+			UML_AND(block, I0, I0, mask);                                           // and     i0,i0,mask
+			UML_CMP(block, I0, tlbtable[desc->pc >> 12] & mask);                    // cmp     i0,*tlbentry & mask
 			UML_EXHc(block, COND_NE, *m_tlb_mismatch, 0);                  // exh     tlb_mismatch,0,NE
 		}
 
@@ -2030,7 +2071,7 @@ void ppc_device::generate_shift_flags(drcuml_block &block, const opcode_desc *de
     point condition checking: zero, NaN, infinity, etc.
 
     FPSCR flags are built in I0 for later use
-    by generate_fp_flags.
+    by fpscr_finish.
 -------------------------------------------------*/
 
 static void generate_d_set_fpscr(drcuml_block &block, const uml::parameter &flag, int fpscr_bit)
@@ -2087,34 +2128,14 @@ static void generate_d_is_snan(drcuml_block &block, const uml::parameter &dst, c
 }
 
 /*-------------------------------------------------
-    static_generate_fpscr_finish - finally applies
-    the FPSCR bits
-
-    I0 = accumulated FPSCR bits to apply
-    I1 = result of the operation
+    generate_fpscr_summary - VX and FEX are never
+    written directly; they always reflect the
+    invalid-operation bits and the enabled
+    exceptions.  Works on the FPSCR in I2, uses I4
 -------------------------------------------------*/
 
-void ppc_device::static_generate_fpscr_finish()
+static void generate_fpscr_summary(drcuml_block &block)
 {
-	drcuml_block &block(m_drcuml->begin_invariant_block(100));
-	uml::code_label label = 1;
-	uml::code_label const lab_nan = label++;
-	uml::code_label const lab_inf = label++;
-	uml::code_label const lab_zero = label++;
-	uml::code_label const lab_denorm = label++;
-	uml::code_label const lab_done = label++;
-
-	alloc_handle(m_drcuml.get(), &m_fpscr_finish, "fpscr_finish");
-	UML_HANDLE(block, *m_fpscr_finish);
-
-	// OR in the new exception bits; latch FX on a 0->1 transition
-	UML_MOV(block, I2, FPSCR32);                                                // I2 = old fpscr
-	UML_OR(block, I3, I2, I0);                                                  // I3 = fpscr | newexc
-	UML_CMP(block, I3, I2);
-	UML_SETc(block, COND_NE, I4);                                               // a new exception bit raised?
-	UML_SHL(block, I4, I4, 31);                                                 // -> FPSCR_FX
-	UML_OR(block, I2, I3, I4);
-
 	// VX = OR of all the invalid-operation sub-bits
 	UML_TEST(block, I2, FPSCR_VX_ANY);
 	UML_SETc(block, COND_NZ, I4);
@@ -2131,9 +2152,72 @@ void ppc_device::static_generate_fpscr_finish()
 	UML_SHL(block, I4, I4, 30);
 	UML_AND(block, I2, I2, ~uint32_t(FPSCR_FEX));
 	UML_OR(block, I2, I2, I4);
+}
+
+/*-------------------------------------------------
+    static_generate_fpscr_finish - shared handlers
+    that update the FPSCR
+
+    fpscr_finish applies the FPSCR bits of an
+    arithmetic instruction:
+    I0 = accumulated FPSCR bits to apply
+    I1 = result of the operation
+
+    fpscr_sync brings FPRF up to date with the
+    deferred result, if there is one
+
+    fpscr_summary brings VX and FEX up to date after
+    an instruction has written to the FPSCR
+-------------------------------------------------*/
+
+void ppc_device::static_generate_fpscr_finish()
+{
+	drcuml_block &block(m_drcuml->begin_invariant_block(128));
+	uml::code_label label = 1;
+	uml::code_label const lab_nan = label++;
+	uml::code_label const lab_inf = label++;
+	uml::code_label const lab_zero = label++;
+	uml::code_label const lab_denorm = label++;
+	uml::code_label const lab_done = label++;
+	uml::code_label const lab_fprf = label++;
+
+	alloc_handle(m_drcuml.get(), &m_fpscr_finish, "fpscr_finish");
+	UML_HANDLE(block, *m_fpscr_finish);
+
+	// OR in the new exception bits; latch FX on a 0->1 transition
+	UML_MOV(block, I2, FPSCR32);                                                // I2 = old fpscr
+	UML_OR(block, I3, I2, I0);                                                  // I3 = fpscr | newexc
+	UML_CMP(block, I3, I2);
+	UML_SETc(block, COND_NE, I4);                                               // a new exception bit raised?
+	UML_SHL(block, I4, I4, 31);                                                 // -> FPSCR_FX
+	UML_OR(block, I2, I3, I4);
+
+	generate_fpscr_summary(block);
+
+	// this result supersedes any deferred one
+	UML_DMOV(block, mem(&m_core->fprf_result), FPRF_RESULT_NONE);                  // dmov    [fprf_result],none
+	UML_JMP(block, lab_fprf);                                                      // jmp     fprf
+
+	// fpscr_summary: recompute VX and FEX after an instruction wrote the FPSCR
+	alloc_handle(m_drcuml.get(), &m_fpscr_summary, "fpscr_summary");
+	UML_HANDLE(block, *m_fpscr_summary);
+	UML_MOV(block, I2, FPSCR32);
+	generate_fpscr_summary(block);
+	UML_MOV(block, FPSCR32, I2);
+	UML_RET(block);
+
+	// fpscr_sync: fold a deferred (finite) result into FPRF before the FPSCR is used
+	alloc_handle(m_drcuml.get(), &m_fpscr_sync, "fpscr_sync");
+	UML_HANDLE(block, *m_fpscr_sync);
+	UML_DMOV(block, I1, mem(&m_core->fprf_result));                                // I1 = deferred result
+	UML_DCMP(block, I1, FPRF_RESULT_NONE);
+	UML_RETc(block, COND_E);                                                       // nothing deferred
+	UML_DMOV(block, mem(&m_core->fprf_result), FPRF_RESULT_NONE);
+	UML_MOV(block, I2, FPSCR32);                                                   // I2 = old fpscr
 
 	// update FPRF from the result (i1 = raw bits)
 	// start off checking NaN and infinity
+	UML_LABEL(block, lab_fprf);                                                    // fprf:
 	UML_AND(block, I2, I2, ~uint32_t(FPRF_MASK));                                  // clear FPRF field
 	UML_DAND(block, I0, I1, 0x7fffffffffffffffULL);                                // i0 = absolute value of result
 	UML_DCMP(block, I0, 0x7ff0000000000000ULL);                                    // IEEE infinity constant
@@ -2191,17 +2275,18 @@ void ppc_device::static_generate_fpscr_finish()
     less annoying than a single function that takes
     7 bools or something though.
 
+    The operands arrive as bit patterns: A in I2,
+    B in I3 and C in I4.
+
     The output of all of these functions is:
     I0 = accumulated FPSCR flags
     I8 = 1 if any operand was infinity
 -------------------------------------------------*/
 
-static void generate_fp_invalid_addsub(drcuml_block &block, const uml::parameter &fa, const uml::parameter &fb, bool subtract)
+static void generate_fp_invalid_addsub(drcuml_block &block, bool subtract)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);                                        // clear the flags accumulator
-	UML_ICOPYFD(block, I2, fa);                                   // capture the bit patterns of the two operands
-	UML_ICOPYFD(block, I3, fb);
 	generate_d_is_snan(block, I8, I2, I9);                        // set VXSNAN if either operand is SNaN
 	generate_d_is_snan(block, I8, I3, I9);
 	generate_d_is_inf(block, I4, I2);                             // I4 = operand A is infinity
@@ -2224,12 +2309,10 @@ static void generate_fp_invalid_addsub(drcuml_block &block, const uml::parameter
 	UML_OR(block, I8, I4, I8);                                  // I8 = either operand was infinity
 }
 
-static void generate_fp_invalid_mul(drcuml_block &block, const uml::parameter &fa, const uml::parameter &fc)
+static void generate_fp_invalid_mul(drcuml_block &block)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);
-	UML_ICOPYFD(block, I2, fa);
-	UML_ICOPYFD(block, I4, fc);
 	generate_d_is_snan(block, I8, I2, I9);
 	generate_d_is_snan(block, I8, I4, I9);
 
@@ -2247,12 +2330,10 @@ static void generate_fp_invalid_mul(drcuml_block &block, const uml::parameter &f
 	UML_OR(block, I8, I8, I1);                                  // I8 = either operand was infinity
 }
 
-static void generate_fp_invalid_div(drcuml_block &block, const uml::parameter &fa, const uml::parameter &fb)
+static void generate_fp_invalid_div(drcuml_block &block)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);
-	UML_ICOPYFD(block, I2, fa);
-	UML_ICOPYFD(block, I3, fb);
 
 	// calculate VXSNAN first
 	generate_d_is_snan(block, I8, I2, I9);
@@ -2284,11 +2365,10 @@ static void generate_fp_invalid_div(drcuml_block &block, const uml::parameter &f
 	UML_OR(block, I8, I4, I1);
 }
 
-static void generate_fp_invalid_sqrt(drcuml_block &block, const uml::parameter &fb, bool reciprocal)
+static void generate_fp_invalid_sqrt(drcuml_block &block, bool reciprocal)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);
-	UML_ICOPYFD(block, I3, fb);
 	generate_d_is_snan(block, I8, I3, I9);
 	generate_d_is_nan(block, I8, I3);
 	UML_XOR(block, I8, I8, 1);
@@ -2308,24 +2388,20 @@ static void generate_fp_invalid_sqrt(drcuml_block &block, const uml::parameter &
 	generate_d_is_inf(block, I8, I3);
 }
 
-static void generate_fp_invalid_res(drcuml_block &block, const uml::parameter &fb)
+static void generate_fp_invalid_res(drcuml_block &block)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);
-	UML_ICOPYFD(block, I3, fb);
 	generate_d_is_snan(block, I8, I3, I9);
 	generate_d_is_zero(block, I8, I3);
 	generate_d_set_fpscr(block, I8, FPSCR_ZX_BIT);
 	generate_d_is_inf(block, I8, I3);
 }
 
-static void generate_fp_invalid_madd(drcuml_block &block, const uml::parameter &fa, const uml::parameter &fb, const uml::parameter &fc)
+static void generate_fp_invalid_madd(drcuml_block &block)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);
-	UML_ICOPYFD(block, I2, fa);
-	UML_ICOPYFD(block, I3, fb);
-	UML_ICOPYFD(block, I4, fc);
 
 	// get the NaN flags out of the way for the 3 operands
 	generate_d_is_snan(block, I8, I2, I9);
@@ -2355,45 +2431,131 @@ static void generate_fp_invalid_madd(drcuml_block &block, const uml::parameter &
 	UML_OR(block, I8, I8, I9);
 }
 
-static void generate_fp_invalid_rsp(drcuml_block &block, const uml::parameter &fb)
+static void generate_fp_invalid_rsp(drcuml_block &block)
 {
 	using namespace uml;
 	UML_MOV(block, I0, 0);
-	UML_ICOPYFD(block, I3, fb);
 	generate_d_is_snan(block, I8, I3, I9);
 	generate_d_is_inf(block, I8, I3);
 }
 
 
 /*-------------------------------------------------
-    generate_fp_flags - finalize FPSCR
+    static_generate_fp_special - shared handlers
+    for arithmetic instructions that have given an
+    infinity or a NaN, one for each kind of
+    instruction
 
     On input:
-    I0 = accumulated FPSCR flags
-    I8 = 1 if any operand was infinity
-
-    I0 is updated and passed on to the fpscr_finish routine
+    I2, I3, I4 = bit patterns of operands A, B, C
+    [fprf_result] = bit pattern of the result
 -------------------------------------------------*/
 
-void ppc_device::generate_fp_flags(drcuml_block &block, const opcode_desc *desc)
+void ppc_device::static_generate_fp_special()
 {
 	using namespace uml;
-	const uint32_t op = desc->opptr;
 
-	UML_ICOPYFD(block, I1, F64(G_RD(op)));                       // copy the result of the operation to I1
-	generate_d_is_inf(block, I9, I1);                            // I9 = result is infinity
-	UML_XOR(block, I2, I8, 1);                                   // I2 = 1 if no operand was infinity
-	UML_AND(block, I9, I9, I2);                                  // I9 &= I2
-	UML_TEST(block, I0, FPSCR_ZX);                               // is the ZX flag set? (divide by zero)?
-	UML_SETc(block, COND_Z, I2);                                 // I2 = 1 if ZX flag is set (divide by zero)
-	UML_AND(block, I9, I9, I2);                                  // I9 &= I2
-	UML_ROLINS(block, I0, I9, FPSCR_OX_BIT, FPSCR_OX);           // set FPSCR_OX in I0 if I9 is set
+	static char const *const names[FP_KIND_COUNT] = {
+			"fp_special_add", "fp_special_sub", "fp_special_mul", "fp_special_div", "fp_special_sqrt",
+			"fp_special_rsqrt", "fp_special_res", "fp_special_madd", "fp_special_rsp" };
 
-	// finish things up for FPSCR
-	UML_CALLH(block, *m_fpscr_finish);
+	for (unsigned kind = 0; kind < FP_KIND_COUNT; kind++)
+	{
+		drcuml_block &block(m_drcuml->begin_invariant_block(100));
+
+		alloc_handle(m_drcuml.get(), &m_fp_special[kind], names[kind]);
+		UML_HANDLE(block, *m_fp_special[kind]);
+
+		switch (kind)
+		{
+			case FP_KIND_ADD:   generate_fp_invalid_addsub(block, false);   break;
+			case FP_KIND_SUB:   generate_fp_invalid_addsub(block, true);    break;
+			case FP_KIND_MUL:   generate_fp_invalid_mul(block);             break;
+			case FP_KIND_DIV:   generate_fp_invalid_div(block);             break;
+			case FP_KIND_SQRT:  generate_fp_invalid_sqrt(block, false);     break;
+			case FP_KIND_RSQRT: generate_fp_invalid_sqrt(block, true);      break;
+			case FP_KIND_RES:   generate_fp_invalid_res(block);             break;
+			case FP_KIND_MADD:  generate_fp_invalid_madd(block);            break;
+			case FP_KIND_RSP:   generate_fp_invalid_rsp(block);             break;
+		}
+
+		// an infinity that comes from finite operands is an overflow, unless it's a division by zero
+		UML_DMOV(block, I1, mem(&m_core->fprf_result));              // I1 = result of the operation
+		generate_d_is_inf(block, I9, I1);                            // I9 = result is infinity
+		UML_XOR(block, I2, I8, 1);                                   // I2 = 1 if no operand was infinity
+		UML_AND(block, I9, I9, I2);                                  // I9 &= I2
+		UML_TEST(block, I0, FPSCR_ZX);                               // is the ZX flag set? (divide by zero)?
+		UML_SETc(block, COND_Z, I2);                                 // I2 = 1 if ZX flag is clear
+		UML_AND(block, I9, I9, I2);                                  // I9 &= I2
+		UML_ROLINS(block, I0, I9, FPSCR_OX_BIT, FPSCR_OX);           // set FPSCR_OX in I0 if I9 is set
+
+		// finish things up for FPSCR
+		UML_CALLH(block, *m_fpscr_finish);
+		UML_RET(block);
+
+		block.end();
+	}
+}
+
+/*-------------------------------------------------
+    generate_fp_arith - generate a floating-point
+    arithmetic instruction with its FPSCR update
+
+    Every exception modelled here (VX*, ZX, OX)
+    gives an infinity or a NaN, so a finite result
+    leaves the sticky bits alone and only sets FPRF.
+    That is deferred: the result is kept, and
+    fpscr_sync works out FPRF before anything uses
+    the FPSCR.
+-------------------------------------------------*/
+
+template <typename Op>
+void ppc_device::generate_fp_arith(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc, fp_kind kind, Op &&op)
+{
+	using namespace uml;
+	uint32_t const opcode = desc->opptr;
+	uint32_t const rd = G_RD(opcode);
+
+	bool const uses_a = (kind == FP_KIND_ADD) || (kind == FP_KIND_SUB) || (kind == FP_KIND_MUL) || (kind == FP_KIND_DIV) || (kind == FP_KIND_MADD);
+	bool const uses_b = (kind != FP_KIND_MUL);
+	bool const uses_c = (kind == FP_KIND_MUL) || (kind == FP_KIND_MADD);
+	auto const copy_operands =
+			[&] ()
+			{
+				if (uses_a)
+					UML_ICOPYFD(block, I2, F64(G_RA(opcode)));           // icopyfd i2,ra
+				if (uses_b)
+					UML_ICOPYFD(block, I3, F64(G_RB(opcode)));           // icopyfd i3,rb
+				if (uses_c)
+					UML_ICOPYFD(block, I4, F64(G_REGC(opcode)));         // icopyfd i4,rc
+			};
+
+	// keep the operands if the result overwrites one of them
+	bool const overwritten = (uses_a && (G_RA(opcode) == rd)) || (uses_b && (G_RB(opcode) == rd)) || (uses_c && (G_REGC(opcode) == rd));
+	if (overwritten)
+		copy_operands();
+
+	op();
+
+	UML_ICOPYFD(block, I1, F64(rd));                                 // icopyfd i1,rd
+	UML_DMOV(block, mem(&m_core->fprf_result), I1);                  // dmov    [fprf_result],i1
+	UML_DAND(block, I0, I1, 0x7fffffffffffffffULL);                  // dand    i0,i1,~sign
+	UML_DCMP(block, I0, 0x7ff0000000000000ULL);                      // dcmp    i0,infinity
+	if (overwritten)
+	{
+		UML_CALLHc(block, COND_AE, *m_fp_special[kind]);             // callh   fp_special,ae
+	}
+	else
+	{
+		code_label const finite = compiler->labelnum++;
+		UML_JMPc(block, COND_B, finite);                             // jmp     finite,b
+		copy_operands();
+		UML_CALLH(block, *m_fp_special[kind]);                       // callh   fp_special
+		UML_LABEL(block, finite);                                    // finite:
+	}
 
 	// set CR1 based on FPSCR flags FX, FEX, VX, and OX
-	if (op & M_RC)
+	if (opcode & M_RC)
 	{
 		UML_ROLAND(block, CR32(1), FPSCR32, 4, 0x0f);
 	}
@@ -2411,6 +2573,271 @@ void ppc_device::generate_set_fmod(drcuml_block &block)
 	UML_LOAD(block, I0, &m_fpmode[0], I0, SIZE_BYTE, SCALE_x1);                // load    i0,fpmode,i0,byte
 	UML_SETFMOD(block, I0);                                                    // setfmod i0
 }
+
+/*-------------------------------------------------
+    find_idle_loops - find the loops in a block
+    that can only be waiting for an interrupt or
+    for memory to change
+
+    A loop qualifies if it goes straight from its
+    first instruction to the branch back, has no
+    side effects, and changes nothing that it reads
+    itself.  Once such a loop has run from top to
+    bottom, running it again gives the same result
+    until something outside this CPU steps in, and
+    that can't happen before the end of the
+    timeslice.
+
+    Descriptions stop at an instruction that ends
+    the sequence, so an ISYNC after MTMSR can be
+    missing from the block.
+-------------------------------------------------*/
+
+void ppc_device::find_idle_loops(const opcode_desc *desclist)
+{
+	constexpr uint32_t MAX_LENGTH = 16;
+	constexpr uint32_t OPCODE_ISYNC = 0x4c00012c;
+
+	m_idle_loops.clear();
+	if (!(m_drcoptions & PPCDRC_SKIP_IDLE_LOOPS) || debugger_enabled())
+		return;
+
+	for (const opcode_desc *branch = desclist; branch != nullptr; branch = branch->next())
+	{
+		// find short backward branches that leave CTR and LR alone
+		if (!branch->is_branch() || !branch->intrablock_branch() || branch->targetpc >= branch->pc)
+			continue;
+		const uint32_t count = (branch->pc - branch->targetpc) / 4;
+		const uint32_t branchop = branch->opptr >> 26;
+		if (count >= MAX_LENGTH || (branch->opptr & M_LK) || !(branchop == 0x12 || (branchop == 0x10 && (G_BO(branch->opptr) & 0x04))))
+			continue;
+
+		// collect the instructions in address order
+		const opcode_desc *body[MAX_LENGTH] = { };
+		for (const opcode_desc *desc = desclist; desc != nullptr; desc = desc->next())
+			if (desc->pc >= branch->targetpc && desc->pc <= branch->pc)
+				body[(desc->pc - branch->targetpc) / 4] = desc;
+
+		idle_loop loop{ branch->pc, 0, { }, { } };
+		opcode_desc::regmask livein, written;
+		uint32_t constants = 0;             // registers holding a constant made by the loop
+		uint32_t value[32] = { };           // their values
+		uint32_t msrcopies = 0;             // number of times MSR was read
+		uint32_t msrwrites = 0;             // number of times MSR was written
+		int msrreg = -1;                    // register holding MSR with nothing but extra bits set
+		bool idle = true;
+
+		for (uint32_t index = 0; idle && index <= count; index++)
+		{
+			const opcode_desc *const desc = body[index];
+			if (desc == nullptr && index > 0 && body[index - 1] != nullptr && !(m_core->mode & MODE_LITTLE_ENDIAN))
+			{
+				const offs_t physpc = body[index - 1]->physpc + 4;
+				if ((physpc & 0xfff) && m_pr32(physpc) == OPCODE_ISYNC)
+				{
+					loop.cycles += (m_flavor == PPC_MODEL_601) ? 6 : 1;
+					loop.isyncs.push_back(m_prptr(physpc));
+					msrreg = -1;
+					continue;
+				}
+			}
+			if (desc == nullptr || desc->invalid_opcode() || desc->compiler_page_fault() || desc->compiler_unmapped() || desc->virtual_noop())
+			{
+				idle = false;
+				break;
+			}
+
+			const uint32_t op = desc->opptr;
+			const uint32_t ra = G_RA(op);
+			bool isconst = false;
+			uint32_t result = 0;
+			int newmsrreg = msrreg;
+
+			// anything that touches the copy of MSR spoils it, except the cases below
+			if (msrreg >= 0 && (desc->gpr_used() | desc->gpr_modified()) & (1U << msrreg))
+				newmsrreg = -1;
+
+			if (index < count)
+			{
+				switch (op >> 26)
+				{
+					case 0x0a:  // CMPLI
+					case 0x0b:  // CMPI
+					case 0x15:  // RLWINMx
+					case 0x1a:  // XORI
+					case 0x1b:  // XORIS
+					case 0x1c:  // ANDI.
+					case 0x1d:  // ANDIS.
+						break;
+
+					case 0x0e:  // ADDI
+					case 0x0f:  // ADDIS
+						isconst = !ra || BIT(constants, ra);
+						result = (ra ? value[ra] : 0) + ((op >> 26) == 0x0e ? uint32_t(int32_t(int16_t(G_SIMM(op)))) : uint32_t(G_UIMM(op)) << 16);
+						break;
+
+					case 0x18:  // ORI
+					case 0x19:  // ORIS
+						isconst = BIT(constants, G_RS(op));
+						result = value[G_RS(op)] | ((op >> 26) == 0x18 ? uint32_t(G_UIMM(op)) : uint32_t(G_UIMM(op)) << 16);
+						if (msrreg == int(G_RS(op)) && msrreg == int(ra))
+							newmsrreg = msrreg;
+						break;
+
+					case 0x20:  // LWZ
+					case 0x22:  // LBZ
+					case 0x28:  // LHZ
+					case 0x2a:  // LHA
+						if (!ra || BIT(constants, ra))
+							loop.loads.push_back({ 0, (ra ? value[ra] : 0) + uint32_t(int32_t(int16_t(G_SIMM(op)))) });
+						else
+							loop.loads.push_back({ ra, uint32_t(int32_t(int16_t(G_SIMM(op)))) });
+						break;
+
+					case 0x13:
+						idle = ((op >> 1) & 0x3ff) == 0x096; // ISYNC
+						break;
+
+					case 0x1f:
+						switch ((op >> 1) & 0x3ff)
+						{
+							case 0x000:  // CMP
+							case 0x020:  // CMPL
+							case 0x01c:  // ANDx
+							case 0x03c:  // ANDCx
+							case 0x1bc:  // ORx
+							case 0x13c:  // XORx
+							case 0x39a:  // EXTSHx
+							case 0x3ba:  // EXTSBx
+							case 0x256:  // SYNC
+							case 0x356:  // EIEIO
+								break;
+
+							case 0x053:  // MFMSR
+								msrcopies++;
+								newmsrreg = G_RD(op);
+								break;
+
+							case 0x092:  // MTMSR
+								idle = msrreg == int(G_RS(op));
+								msrwrites++;
+								break;
+
+							default:
+								idle = false;
+								break;
+						}
+						break;
+
+					default:
+						idle = false;
+						break;
+				}
+			}
+
+			livein |= desc->regin & ~written;
+			written |= desc->regout;
+			loop.cycles += desc->cycles;
+			for (const hotspot_info &spot : m_hotspot)
+				if (spot.pc != 0 && desc->pc == spot.pc && op == spot.opcode)
+					idle = false; // already dealt with by the driver
+
+			const uint32_t modified = desc->gpr_modified();
+			constants &= ~modified;
+			if (isconst)
+			{
+				constants |= modified;
+				for (int regnum = 0; regnum < 32; regnum++)
+					if (BIT(modified, regnum))
+						value[regnum] = result;
+			}
+			msrreg = newmsrreg;
+		}
+
+		// it must not depend on anything it changes; setting the same MSR bits again is harmless
+		if (!idle || !loop.cycles || (livein & written).any() || (msrwrites && (msrwrites != 1 || msrcopies != 1)))
+			continue;
+
+		// the polled addresses have to be known when the end of the loop is reached
+		if (std::any_of(loop.loads.begin(), loop.loads.end(), [&written] (const idle_loop::load &load) { return load.base && written[load.base]; }))
+			continue;
+		if (!loop.loads.empty() && !(m_cap & PPCCAP_OEA))
+			continue;
+
+		m_idle_loops.push_back(std::move(loop));
+	}
+}
+
+
+/*-------------------------------------------------
+    generate_idle_loop_skip - at the end of an idle
+    loop, skip the iterations that would leave
+    everything as it is
+
+    Only whole iterations are dropped, so that the
+    timeslice still ends at the same instruction
+    with the same icount.
+-------------------------------------------------*/
+
+void ppc_device::generate_idle_loop_skip(drcuml_block &block, compiler_state *compiler, const opcode_desc *desc)
+{
+	const auto loop = std::find_if(m_idle_loops.begin(), m_idle_loops.end(), [desc] (const idle_loop &l) { return l.branch == desc->pc; });
+	if (loop == m_idle_loops.end())
+		return;
+
+	// One whole iteration must have passed since the last time here.  There is no other way
+	// back to this point, as timeslices and exceptions clear m_idle_pc.
+	const uml::code_label noskip = compiler->labelnum++;
+	UML_CMP(block, mem(&m_core->m_idle_pc), loop->branch);                                  // cmp     [m_idle_pc],branch
+	UML_JMPc(block, COND_NE, noskip);                                                       // jne     noskip
+	UML_SUB(block, I0, mem(&m_core->m_idle_icount), mem(&m_core->icount));                  // sub     i0,[m_idle_icount],[icount]
+	UML_CMP(block, I0, loop->cycles);                                                       // cmp     i0,cycles
+	UML_JMPc(block, COND_NE, noskip);                                                       // jne     noskip
+
+	// instructions from outside this block aren't covered by its checksum
+	for (const void *isync : loop->isyncs)
+	{
+		UML_LOAD(block, I0, isync, 0, SIZE_DWORD, SCALE_x4);                                // load    i0,isync,0,dword
+		UML_CMP(block, I0, *reinterpret_cast<const uint32_t *>(isync));                     // cmp     i0,*isync
+		UML_JMPc(block, COND_NE, noskip);                                                   // jne     noskip
+	}
+
+	// it must only be polling plain memory, as reading a device can have side effects
+	for (const idle_loop::load &load : loop->loads)
+	{
+		const uml::code_label isram = compiler->labelnum++;
+		if (load.base)
+			UML_ADD(block, I0, R32(load.base), load.offset);                                // add     i0,base,offset
+		else
+			UML_MOV(block, I0, load.offset);                                                // mov     i0,address
+		if (m_core->mode & MODE_DATA_TRANSLATION)
+		{
+			UML_SHR(block, I1, I0, 12);                                                     // shr     i1,i0,12
+			UML_LOAD(block, I1, (void *)vtlb_table(), I1, SIZE_DWORD, SCALE_x4);            // load    i1,[vtlb],i1,dword
+			UML_ROLINS(block, I0, I1, 0, 0xfffff000);                                       // rolins  i0,i1,0,0xfffff000
+		}
+		for (const fast_ram_info &ram : m_fastram)
+		{
+			if (ram.base != nullptr)
+			{
+				UML_SUB(block, I1, I0, ram.start);                                          // sub     i1,i0,start
+				UML_CMP(block, I1, ram.end - ram.start - 7);                                // cmp     i1,length
+				UML_JMPc(block, COND_BE, isram);                                            // jbe     isram
+			}
+		}
+		UML_JMP(block, noskip);                                                             // jmp     noskip
+		UML_LABEL(block, isram);                                                            // isram:
+	}
+
+	// run down the clock by as many iterations as fit
+	UML_DIVU(block, I0, I1, mem(&m_core->icount), loop->cycles);                            // divu    i0,i1,[icount],cycles
+	UML_MOV(block, mem(&m_core->icount), I1);                                               // mov     [icount],i1
+
+	UML_LABEL(block, noskip);                                                               // noskip:
+	UML_MOV(block, mem(&m_core->m_idle_pc), loop->branch);                                  // mov     [m_idle_pc],branch
+	UML_MOV(block, mem(&m_core->m_idle_icount), mem(&m_core->icount));                      // mov     [m_idle_icount],[icount]
+}
+
 
 /*-------------------------------------------------
     generate_branch - generate an unconditional
@@ -2437,6 +2864,7 @@ void ppc_device::generate_branch(drcuml_block &block, compiler_state *compiler, 
 	if (desc->targetpc != BRANCH_TARGET_DYNAMIC)
 	{
 		generate_update_cycles(block, &compiler_temp, desc->targetpc, true);       // <subtract cycles>
+		generate_idle_loop_skip(block, &compiler_temp, desc);                      // <skip idle time>
 		if (desc->intrablock_branch())
 			UML_JMP(block, desc->targetpc | 0x80000000);                                    // jmp     desc->targetpc | 0x80000000
 		else
@@ -4165,6 +4593,13 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
 					// thus, update mode for that scenario in case HID0_LM changed
 					generate_update_mode(block);                                // <update mode>
 				}
+				else if (spr == SPR603_HID0 && (m_cap & PPCCAP_603_MMU))
+				{
+					// ppccom_execute_mtspr() sets param1 if an icache flash
+					// invalidate discarded compiled code, which may include this
+					// block.  Exit so execution continues with a fresh lookup.
+					generate_recompile_if(block, compiler, desc, uml::mem(&m_core->param1), EXECUTE_MISSING_CODE);
+				}
 				compiler->checkints = true;
 				generate_update_cycles(block, compiler, desc->pc + 4, true);    // <update cycles>
 			}
@@ -4295,37 +4730,45 @@ bool ppc_device::generate_instruction_3b(drcuml_block &block, compiler_state *co
 		case 0x15:  // FADDSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_addsub(block, F64(G_RA(op)), F64(G_RB(op)), false);
-			UML_FDADD(block, F0, F64(G_RA(op)), F64(G_RB(op)));                     // fdadd   f0,ra,rb
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_ADD,
+					[&] ()
+					{
+						UML_FDADD(block, F0, F64(G_RA(op)), F64(G_RB(op)));                     // fdadd   f0,ra,rb
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x14:  // FSUBSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_addsub(block, F64(G_RA(op)), F64(G_RB(op)), true);
-			UML_FDSUB(block, F0, F64(G_RA(op)), F64(G_RB(op)));                     // fdsub   f0,ra,rb
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_SUB,
+					[&] ()
+					{
+						UML_FDSUB(block, F0, F64(G_RA(op)), F64(G_RB(op)));                     // fdsub   f0,ra,rb
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x19:  // FMULSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_mul(block, F64(G_RA(op)), F64(G_REGC(op)));
-			UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_MUL,
+					[&] ()
+					{
+						UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x12:  // FDIVSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_div(block, F64(G_RA(op)), F64(G_RB(op)));
-			UML_FDDIV(block, F0, F64(G_RA(op)), F64(G_RB(op)));                         // fddiv   f0,ra,rb
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_DIV,
+					[&] ()
+					{
+						UML_FDDIV(block, F0, F64(G_RA(op)), F64(G_RB(op)));                         // fddiv   f0,ra,rb
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x16:  // FSQRTSx
@@ -4337,10 +4780,12 @@ bool ppc_device::generate_instruction_3b(drcuml_block &block, compiler_state *co
 			{
 				return generate_instruction_3f(block, compiler, desc);
 			}
-			generate_fp_invalid_sqrt(block, F64(G_RB(op)), false);
-			UML_FDSQRT(block, F0, F64(G_RB(op)));                                       // fdsqrt  f0,rb
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_SQRT,
+					[&] ()
+					{
+						UML_FDSQRT(block, F0, F64(G_RB(op)));                                       // fdsqrt  f0,rb
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x18:  // FRESx
@@ -4348,52 +4793,62 @@ bool ppc_device::generate_instruction_3b(drcuml_block &block, compiler_state *co
 			{
 				return false;
 			}
-			generate_fp_invalid_res(block, F64(G_RB(op)));
-			UML_FSFRFLT(block, F0, F64(G_RB(op)), SIZE_QWORD);                              // fsfrlt  f0,rb,qword
-			UML_FSRECIP(block, F0, F0);                                         // fsrecip f0,f0
-			UML_FDFRFLT(block, F64(G_RD(op)), F0, SIZE_DWORD);                              // fdfrflt rd,f0,dword
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_RES,
+					[&] ()
+					{
+						UML_FSFRFLT(block, F0, F64(G_RB(op)), SIZE_QWORD);                              // fsfrlt  f0,rb,qword
+						UML_FSRECIP(block, F0, F0);                                         // fsrecip f0,f0
+						UML_FDFRFLT(block, F64(G_RD(op)), F0, SIZE_DWORD);                              // fdfrflt rd,f0,dword
+					});
 			return true;
 
 		case 0x1d:  // FMADDSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-			UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-			UML_FDADD(block, F0, F0, F64(G_RB(op)));                                // fdadd   f0,f0,rb
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+					[&] ()
+					{
+						UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+						UML_FDADD(block, F0, F0, F64(G_RB(op)));                                // fdadd   f0,f0,rb
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x1c:  // FMSUBSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-			UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-			UML_FDSUB(block, F0, F0, F64(G_RB(op)));                                // fdsub   f0,f0,rb
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+					[&] ()
+					{
+						UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+						UML_FDSUB(block, F0, F0, F64(G_RB(op)));                                // fdsub   f0,f0,rb
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x1f:  // FNMADDSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-			UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-			UML_FDADD(block, F0, F0, F64(G_RB(op)));                                // fdadd   f0,f0,rb
-			UML_FDNEG(block, F0, F0);                                               // fdneg   f0,f0
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+					[&] ()
+					{
+						UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+						UML_FDADD(block, F0, F0, F64(G_RB(op)));                                // fdadd   f0,f0,rb
+						UML_FDNEG(block, F0, F0);                                               // fdneg   f0,f0
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 
 		case 0x1e:  // FNMSUBSx
 			if (!(m_drcoptions & PPCDRC_ACCURATE_SINGLES))
 				return generate_instruction_3f(block, compiler, desc);
-			generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-			UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-			UML_FDSUB(block, F0, F64(G_RB(op)), F0);                                // fdsub   f0,rb,f0
-			UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
-			generate_fp_flags(block, desc);
+			generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+					[&] ()
+					{
+						UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+						UML_FDSUB(block, F0, F64(G_RB(op)), F0);                                // fdsub   f0,rb,f0
+						UML_FDRNDS(block, F64(G_RD(op)), F0);                                       // fdrnds  rd,f0
+					});
 			return true;
 	}
 
@@ -4418,27 +4873,35 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 		switch (opswitch)
 		{
 			case 0x15:  // FADDx
-				generate_fp_invalid_addsub(block, F64(G_RA(op)), F64(G_RB(op)), false);
-				UML_FDADD(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_RB(op)));              // fdadd   rd,ra,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_ADD,
+						[&] ()
+						{
+							UML_FDADD(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_RB(op)));              // fdadd   rd,ra,rb
+						});
 				return true;
 
 			case 0x14:  // FSUBx
-				generate_fp_invalid_addsub(block, F64(G_RA(op)), F64(G_RB(op)), true);
-				UML_FDSUB(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_RB(op)));              // fdsub   rd,ra,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_SUB,
+						[&] ()
+						{
+							UML_FDSUB(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_RB(op)));              // fdsub   rd,ra,rb
+						});
 				return true;
 
 			case 0x19:  // FMULx
-				generate_fp_invalid_mul(block, F64(G_RA(op)), F64(G_REGC(op)));
-				UML_FDMUL(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_REGC(op)));            // fdmul   rd,ra,rc
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_MUL,
+						[&] ()
+						{
+							UML_FDMUL(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_REGC(op)));            // fdmul   rd,ra,rc
+						});
 				return true;
 
 			case 0x12:  // FDIVx
-				generate_fp_invalid_div(block, F64(G_RA(op)), F64(G_RB(op)));
-				UML_FDDIV(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_RB(op)));              // fddiv   rd,ra,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_DIV,
+						[&] ()
+						{
+							UML_FDDIV(block, F64(G_RD(op)), F64(G_RA(op)), F64(G_RB(op)));              // fddiv   rd,ra,rb
+						});
 				return true;
 
 			case 0x16:  // FSQRTx
@@ -4446,9 +4909,11 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 				{
 					return false;
 				}
-				generate_fp_invalid_sqrt(block, F64(G_RB(op)), false);
-				UML_FDSQRT(block, F64(G_RD(op)), F64(G_RB(op)));                            // fdsqrt  rd,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_SQRT,
+						[&] ()
+						{
+							UML_FDSQRT(block, F64(G_RD(op)), F64(G_RB(op)));                            // fdsqrt  rd,rb
+						});
 				return true;
 
 			case 0x1a:  // FRSQRTEx
@@ -4456,9 +4921,11 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 				{
 					return false;
 				}
-				generate_fp_invalid_sqrt(block, F64(G_RB(op)), true);
-				UML_FDRSQRT(block, F64(G_RD(op)), F64(G_RB(op)));                           // fdrsqrt rd,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_RSQRT,
+						[&] ()
+						{
+							UML_FDRSQRT(block, F64(G_RD(op)), F64(G_RB(op)));                           // fdrsqrt rd,rb
+						});
 				return true;
 
 			case 0x17:  // FSELx
@@ -4472,32 +4939,40 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 				return true;
 
 			case 0x1d:  // FMADDx
-				generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-				UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-				UML_FDADD(block, F64(G_RD(op)), F0, F64(G_RB(op)));                         // fdadd   rd,f0,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+						[&] ()
+						{
+							UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+							UML_FDADD(block, F64(G_RD(op)), F0, F64(G_RB(op)));                         // fdadd   rd,f0,rb
+						});
 				return true;
 
 			case 0x1f:  // FNMADDx
-				generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-				UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-				UML_FDADD(block, F0, F0, F64(G_RB(op)));                                    // fdadd   f0,f0,rb
-				UML_FDNEG(block, F64(G_RD(op)), F0);                                        // fdneg   rd,f0
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+						[&] ()
+						{
+							UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+							UML_FDADD(block, F0, F0, F64(G_RB(op)));                                    // fdadd   f0,f0,rb
+							UML_FDNEG(block, F64(G_RD(op)), F0);                                        // fdneg   rd,f0
+						});
 				return true;
 
 			case 0x1c:  // FMSUBx
-				generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-				UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-				UML_FDSUB(block, F64(G_RD(op)), F0, F64(G_RB(op)));                         // fdsub   rd,f0,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+						[&] ()
+						{
+							UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+							UML_FDSUB(block, F64(G_RD(op)), F0, F64(G_RB(op)));                         // fdsub   rd,f0,rb
+						});
 				return true;
 
 			case 0x1e:  // FNMSUBx
-				generate_fp_invalid_madd(block, F64(G_RA(op)), F64(G_RB(op)), F64(G_REGC(op)));
-				UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
-				UML_FDSUB(block, F64(G_RD(op)), F64(G_RB(op)), F0);                         // fdsub   rd,rb,f0
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_MADD,
+						[&] ()
+						{
+							UML_FDMUL(block, F0, F64(G_RA(op)), F64(G_REGC(op)));                       // fdmul   f0,ra,rc
+							UML_FDSUB(block, F64(G_RD(op)), F64(G_RB(op)), F0);                         // fdsub   rd,rb,f0
+						});
 				return true;
 		}
 	}
@@ -4512,6 +4987,7 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 
 			case 0x000:  // FCMPU
 			case 0x020:  // FCMPO
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_FDCMP(block, F64(G_RA(op)), F64(G_RB(op)));                             // fdcmp   ra,rb
 				UML_GETFLGS(block, I0, FLAG_C | FLAG_Z | FLAG_U);                           // getflgs i0,czu
 				UML_LOAD(block, I1, m_fcmp_cr_table, I0, SIZE_BYTE, SCALE_x1);              // load    i1,fcmp_cr_table,i0,byte
@@ -4528,9 +5004,11 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 				return true;
 
 			case 0x00c:  // FRSPx
-				generate_fp_invalid_rsp(block, F64(G_RB(op)));
-				UML_FDRNDS(block, F64(G_RD(op)), F64(G_RB(op)));                            // fdrnds  rd,rb
-				generate_fp_flags(block, desc);
+				generate_fp_arith(block, compiler, desc, FP_KIND_RSP,
+						[&] ()
+						{
+							UML_FDRNDS(block, F64(G_RD(op)), F64(G_RB(op)));                            // fdrnds  rd,rb
+						});
 				return true;
 
 			case 0x00e:  // FCTIWx
@@ -4563,40 +5041,51 @@ bool ppc_device::generate_instruction_3f(drcuml_block &block, compiler_state *co
 				return true;
 
 			case 0x046:  // MTFSB0x
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_AND(block, FPSCR32, FPSCR32, ~(0x80000000 >> G_CRBD(op)));              // and     fpscr32,fpscr32,~(0x80000000 >> G_CRBD)
 				if (G_CRBD(op) >= 30)                                                       // crbD 30/31 = FPSCR[RN]
 					generate_set_fmod(block);
+				UML_CALLH(block, *m_fpscr_summary);                                         // callh   fpscr_summary
 				return true;
 
 			case 0x026:  // MTFSB1x
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_OR(block, FPSCR32, FPSCR32, 0x80000000 >> G_CRBD(op));                  // or      fpscr32,fpscr32,(0x80000000 >> G_CRBD)
 				if (G_CRBD(op) >= 30)                                                       // crbD 30/31 = FPSCR[RN]
 					generate_set_fmod(block);
+				UML_CALLH(block, *m_fpscr_summary);                                         // callh   fpscr_summary
 				return true;
 
 			case 0x040:  // MCRFS
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_ROLAND(block, CR32(G_CRFD(op)), FPSCR32, ((G_CRFS(op) - 7) & 7) * 4, 0x0f);
 																							// roland  [crd],[fpscr],shift,0x0f
 				UML_AND(block, FPSCR32, FPSCR32, ~CRMASK(G_CRFS(op)));                      // and     fpscr,fpscr,~crmask[crfs]
+				UML_CALLH(block, *m_fpscr_summary);                                         // callh   fpscr_summary
 				return true;
 
 			case 0x247:  // MFFSx
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_MOV(block, mem(&m_core->tempdata.w.l), FPSCR32);                        // mov     [tempdata],fpscr
 				UML_FSMOV(block, F64(G_RD(op)), mem(&m_core->tempdata.d));                  // fsmov   rd,fpscr
 				return true;
 
 			case 0x2c7:  // MTFSFx
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_FDMOV(block, mem(&m_core->tempdata.d), F64(G_RB(op)));                  // fdmov   [tempdata],fb
 				UML_ROLINS(block, FPSCR32, mem(&m_core->tempdata.w.l), 0, compute_crf_mask(G_FM(op)));
 																							// rolins  fpscr,rb,0,crf_mask
 				generate_set_fmod(block);                                                   // FPSCR[RN] may have changed
+				UML_CALLH(block, *m_fpscr_summary);                                         // callh   fpscr_summary
 				return true;
 
 			case 0x086:  // MTFSFIx
+				UML_CALLH(block, *m_fpscr_sync);                                            // callh   fpscr_sync
 				UML_ROLINS(block, FPSCR32, G_IMM(op), 28 - 4 * G_CRFD(op), CRMASK(G_CRFD(op)));
 																							// rolins  fpscr,rb,0,crf_mask
 				if (G_CRFD(op) == 7)                                                        // field 7 = FPSCR[RN]
 					generate_set_fmod(block);
+				UML_CALLH(block, *m_fpscr_summary);                                         // callh   fpscr_summary
 				return true;
 		}
 	}

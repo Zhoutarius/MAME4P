@@ -54,6 +54,7 @@ public:
 	ata_slot_device &slot(int index);
 
 	uint16_t read_dma();
+	uint32_t read_dma_block(uint8_t *buffer, uint32_t bytes);
 	void write_dma(uint16_t data);
 	void write_dmack(int state);
 

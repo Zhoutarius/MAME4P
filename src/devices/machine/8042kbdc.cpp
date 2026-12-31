@@ -68,6 +68,44 @@ void kbdc8042_device::device_start()
 	m_offset1 = 0;
 
 	m_update_timer = timer_alloc(FUNC(kbdc8042_device::update_timer), this);
+
+	save_item(NAME(m_inport));
+	save_item(NAME(m_outport));
+	save_item(NAME(m_data));
+	save_item(NAME(m_command));
+	save_item(NAME(m_keyboard.received));
+	save_item(NAME(m_keyboard.on));
+	save_item(NAME(m_mouse.received));
+	save_item(NAME(m_mouse.on));
+	save_item(NAME(m_mouse.reporting));
+	save_item(NAME(m_mouse.sample_rate));
+	save_item(NAME(m_mouse.resolution));
+	save_item(NAME(m_mouse.receiving_sample_rate));
+	save_item(NAME(m_mouse.receiving_resolution));
+	save_item(NAME(m_mouse.transmit_buf));
+	save_item(NAME(m_mouse.to_transmit));
+	save_item(NAME(m_mouse.from_transmit));
+	save_item(NAME(m_last_write_to_control));
+	save_item(NAME(m_sending));
+	save_item(NAME(m_operation_write_state));
+	save_item(NAME(m_status_read_mode));
+	save_item(NAME(m_speaker));
+	save_item(NAME(m_out2));
+	save_item(NAME(m_offset1));
+	save_item(NAME(m_poll_delay));
+	save_item(NAME(m_mouse_x));
+	save_item(NAME(m_mouse_y));
+	save_item(NAME(m_mouse_btn));
+	if (!m_connected)
+	{
+		m_timeout_timer = timer_alloc(FUNC(kbdc8042_device::timeout), this);
+		save_item(NAME(m_timeout));
+	}
+	if (m_multikey)
+	{
+		save_item(NAME(m_ext_index));
+		save_item(NAME(m_ext_memory));
+	}
 }
 
 /*-------------------------------------------------
@@ -91,6 +129,11 @@ void kbdc8042_device::device_reset()
 	m_mouse_btn = 0;
 
 	m_update_timer->adjust(attotime::never);
+	if (!m_connected)
+	{
+		m_timeout_timer->adjust(attotime::never);
+		m_timeout = false;
+	}
 }
 
 void kbdc8042_device::at_8042_set_outport(uint8_t data, int initial)
@@ -149,7 +192,7 @@ void kbdc8042_device::at_8042_check_keyboard()
 
 void kbdc8042_device::at_8042_check_mouse()
 {
-	if ((m_keybtype == KBDC8042_PS2) && PS2_MOUSE_ON && !m_keyboard.received && !m_mouse.received)
+	if ((m_keybtype == KBDC8042_PS2) && PS2_MOUSE_ON && m_connected && !m_keyboard.received && !m_mouse.received)
 	{
 		if (m_mouse.reporting && (m_mouse.to_transmit == 0))
 		{
@@ -205,7 +248,15 @@ void kbdc8042_device::at_8042_clear_keyboard_received()
 	m_input_buffer_full_mouse_cb(0);
 	m_keyboard.received = 0;
 	m_mouse.received = 0;
+	m_timeout = false;
 	m_data = 0;
+}
+
+// Nobody has answered. The controller does it itself, with the code for "send it again" and a bit in its status.
+TIMER_CALLBACK_MEMBER(kbdc8042_device::timeout)
+{
+	m_timeout = true;
+	at_8042_receive(0xfe, param == 1);
 }
 
 TIMER_CALLBACK_MEMBER(kbdc8042_device::update_timer)
@@ -305,6 +356,9 @@ uint8_t kbdc8042_device::data_r(offs_t offset)
 		m_sending = 0; /* quicker than normal */
 		data |= 4; /* selftest ok */
 
+		if (m_timeout)
+			data |= 0x40;
+
 		if (m_last_write_to_control)
 			data |= 8;
 
@@ -344,6 +398,8 @@ void kbdc8042_device::data_w(offs_t offset, uint8_t data)
 			m_sending = 1;
 			if (m_keyboard_dev.found())
 				m_keyboard_dev->write(data);
+			else if (!m_connected)
+				m_timeout_timer->adjust(attotime::from_msec(20), 0);
 			break;
 
 		case 1:
@@ -373,6 +429,11 @@ void kbdc8042_device::data_w(offs_t offset, uint8_t data)
 		case 4:
 			/* preceded by writing 0xD4 to port 60h */
 			m_data = data;
+			if (!m_connected)
+			{
+				m_timeout_timer->adjust(attotime::from_msec(20), 1);
+				break;
+			}
 			if (m_mouse.receiving_sample_rate)
 			{
 				m_mouse.sample_rate = data;
@@ -450,6 +511,21 @@ void kbdc8042_device::data_w(offs_t offset, uint8_t data)
 			/* preceded by writing 0x60 to port 60h */
 			m_command = data;
 			break;
+
+		case 6:
+			/* preceded by writing 0xB8 to port 64h */
+			m_ext_index = data;
+			break;
+
+		case 7:
+			/* preceded by writing 0xBB to port 64h */
+			m_ext_memory[m_ext_index] = data;
+			break;
+
+		case 8:
+			/* preceded by writing 0xBD to port 64h */
+			m_ext_memory[m_ext_index++] = data;
+			break;
 		}
 		m_operation_write_state = 0;
 		break;
@@ -479,6 +555,32 @@ void kbdc8042_device::data_w(offs_t offset, uint8_t data)
 				m_operation_write_state = 0;
 				m_update_timer->adjust(attotime::from_hz(100), 0, attotime::from_hz(100));
 			}
+		}
+
+		if (m_multikey && data >= 0xb8 && data <= 0xbd)
+		{
+			switch (data) {
+			case 0xb8:  /* set the index of the extended memory */
+				m_operation_write_state = 6;
+				break;
+			case 0xb9:  /* get the index */
+				at_8042_receive(m_ext_index);
+				break;
+			case 0xba:  /* read extended memory */
+				at_8042_receive(m_ext_memory[m_ext_index]);
+				break;
+			case 0xbb:  /* write extended memory */
+				m_operation_write_state = 7;
+				break;
+			case 0xbc:  /* read extended memory, then advance the index */
+				at_8042_receive(m_ext_memory[m_ext_index++]);
+				break;
+			case 0xbd:  /* write extended memory, then advance the index */
+				m_operation_write_state = 8;
+				break;
+			}
+			m_sending = 1;
+			break;
 		}
 
 		/* switch based on the command */
@@ -613,5 +715,5 @@ INPUT_PORTS_END
 
 ioport_constructor kbdc8042_device::device_input_ports() const
 {
-	return ((m_keybtype == KBDC8042_PS2) && PS2_MOUSE_ON) ? INPUT_PORTS_NAME(kbdc8042_mouse) : nullptr;
+	return ((m_keybtype == KBDC8042_PS2) && PS2_MOUSE_ON && m_connected) ? INPUT_PORTS_NAME(kbdc8042_mouse) : nullptr;
 }

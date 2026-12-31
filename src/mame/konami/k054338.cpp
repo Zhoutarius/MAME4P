@@ -81,16 +81,21 @@ u16 k054338_device::register_r(offs_t offset)
 	return m_regs[offset];
 }
 
-void k054338_device::update_all_shadows(int rushingheroes_hack, palette_device &palette)
+void k054338_device::update_shadow_levels()
 {
-	int noclip = m_regs[K338_REG_CONTROL] & K338_CTL_CLIPSL;
-
 	for (int i = 0; i < 9; i++)
 	{
 		int d = m_regs[K338_REG_SHAD1R + i] & 0x1ff;
 		if (d >= 0x100) d -= 0x200;
 		m_shd_rgb[i] = d;
 	}
+}
+
+void k054338_device::update_all_shadows(int rushingheroes_hack, palette_device &palette)
+{
+	int noclip = m_regs[K338_REG_CONTROL] & K338_CTL_CLIPSL;
+
+	update_shadow_levels();
 
 	if (!rushingheroes_hack)
 	{
@@ -170,13 +175,13 @@ int k054338_device::set_alpha_level(int pblend)
 
 	const u8 mixset = m_regs[K338_REG_PBLEND + (pblend >> 1 & 1)] >> (~pblend << 3 & 8);
 	int mixlv = mixset & 0x1f;
+	const bool additive_mode = mixset & 0x20;
 
-	if (m_alpha_inv) mixlv = 0x1f - mixlv;
+	if (m_alpha_inv && !additive_mode) mixlv = 0x1f - mixlv;
 
 	// expand mix level (5 bits -> 8)
 	mixlv = (mixlv << 3) | (mixlv >> 2);
 
-	const bool additive_mode = mixset & 0x20;
 	const bool mixpri = m_regs[K338_REG_CONTROL] & K338_CTL_MIXPRI;
 
 	mixlv |= additive_mode << 8;

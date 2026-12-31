@@ -342,6 +342,11 @@ public:
 	std::error_condition read_bytes(uint64_t offset, void *buffer, uint32_t bytes);
 	std::error_condition write_bytes(uint64_t offset, const void *buffer, uint32_t bytes);
 
+	// Reads a part of the file as it is, and advances the position: after that, the operating system has it in memory. The
+	// files that this one is based on come after it. Returns false at the end.
+	bool preload(uint64_t &position, void *buffer, uint32_t bytes) noexcept;
+	uint64_t file_bytes() const noexcept;
+
 	// metadata management
 	std::error_condition read_metadata(chd_metadata_tag searchtag, uint32_t searchindex, std::string &output);
 	std::error_condition read_metadata(chd_metadata_tag searchtag, uint32_t searchindex, std::vector<uint8_t> &output);

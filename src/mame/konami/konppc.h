@@ -36,6 +36,7 @@ public:
 	int get_cgboard_id();
 
 	bool output_3d_enabled();
+	bool output_3d_enabled(int board) const { return m_enable_3d[board]; }
 
 	// read/write
 	uint32_t cgboard_dsp_comm_r_ppc(offs_t offset, uint32_t mem_mask = ~0);

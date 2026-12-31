@@ -46,6 +46,7 @@ public:
 	void word_w(offs_t offset, u16 data, u16 mem_mask = ~0); // "CLCT" registers
 
 	u16 register_r(offs_t offset);
+	void update_shadow_levels();
 	void update_all_shadows(int rushingheroes_hack, palette_device &palette);          // called at the beginning of SCREEN_UPDATE()
 	void fill_solid_bg(bitmap_rgb32 &bitmap, const rectangle &cliprect);             // solid backcolor fill
 	void fill_backcolor(bitmap_rgb32 &bitmap, const rectangle &cliprect, const pen_t *pal_ptr, int mode);  // solid or gradient fill using k055555

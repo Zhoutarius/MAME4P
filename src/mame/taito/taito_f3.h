@@ -47,6 +47,7 @@ public:
 
 	void f3(machine_config &config);
 	void f3_224a(machine_config &config);
+	void gunlock(machine_config &config);
 	void bubsympb(machine_config &config);
 	void f3_224b(machine_config &config);
 	void f3_224c(machine_config &config);

@@ -392,7 +392,7 @@ void simple_menu_select_game::custom_render(uint32_t flags, void *selectedref, f
 			unsigned line = 0;
 
 			// first line is version string
-			tempbuf[line++] = string_format("%s %s", emulator_info::get_appname(), build_version);
+			tempbuf[line++] = string_format("%s %s (%s-based)", emulator_info::get_appname(), emulator_info::get_release(), bare_build_version);
 
 			// output message
 			while (line < std::size(tempbuf))

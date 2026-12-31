@@ -12,6 +12,7 @@
 
 #include "audio_effects/aeffect.h"
 #include "resampler.h"
+#include "rollback.h"
 
 #include "config.h"
 #include "emuopts.h"
@@ -26,6 +27,7 @@
 #include "util/language.h"
 
 #include <algorithm>
+#include <fstream>
 
 //**************************************************************************
 //  DEBUGGING
@@ -33,6 +35,60 @@
 
 #define LOG_OUTPUT_FUNC m_machine.logerror
 
+namespace {
+
+bool read_wave_u16(std::ifstream &input, u16 &value)
+{
+	u8 data[2];
+	input.read(reinterpret_cast<char *>(data), sizeof(data));
+	if (input.gcount() != sizeof(data))
+		return false;
+	value = u16(data[0]) | (u16(data[1]) << 8);
+	return true;
+}
+
+bool read_wave_u32(std::ifstream &input, u32 &value)
+{
+	u8 data[4];
+	input.read(reinterpret_cast<char *>(data), sizeof(data));
+	if (input.gcount() != sizeof(data))
+		return false;
+	value = u32(data[0]) | (u32(data[1]) << 8) | (u32(data[2]) << 16) | (u32(data[3]) << 24);
+	return true;
+}
+
+} // anonymous namespace
+
+struct sound_manager::vector_wave_state
+{
+	std::ifstream input;
+	u32 sample_rate = 0;
+	u16 channels = 0;
+	u64 data_offset = 0;
+	u64 total_frames = 0;
+	u64 cursor = 0;
+	std::atomic<u64> requested_frame{ 0 };
+	std::atomic<u32> request_generation{ 0 };
+	std::atomic<bool> paused{ false };
+	u32 applied_generation = 0;
+	std::vector<u8> bytes;
+	// Splice state. A seek cuts the sample stream, so the first few milliseconds after one are
+	// crossfaded out of the level the stream was sitting at rather than starting on whatever sample
+	// the new position happens to hold. The levels are per output channel.
+	u32 fade_left = 0;
+	std::vector<sound_manager::sample_t> fade_from;
+};
+
+// How far the companion audio may sit from the position the picture reports before it is worth a
+// seek. The two share one timeline but not one clock - measured at about 0.04% apart, which is
+// 0.4 ms per second - so chasing the picture exactly meant splicing the sample stream every time
+// the reported position moved, and a splice is a click. Well under the threshold at which a
+// listener hears audio and picture as separate events (about 80 ms for sound lagging picture), and
+// far enough above the per-frame wander that an ordinary playback never crosses it.
+static constexpr double VECTOR_AUDIO_SYNC_SLACK_MS = 50.0;
+// Length of the crossfade applied when a seek does happen. Long enough that the step at the splice
+// is inaudible, short enough that a real seek still lands on the frame it was asked for.
+static constexpr double VECTOR_AUDIO_SPLICE_MS = 5.0;
 #define LOG_OSD_INFO    (1U << 1)
 #define LOG_MAPPING     (1U << 2)
 #define LOG_OSD_STREAMS (1U << 3)
@@ -125,7 +181,9 @@ template<typename S> emu::detail::output_buffer_flat<S>::output_buffer_flat(u32 
 	m_write_position(0),
 	m_sync_position(0),
 	m_history(0),
-	m_channels(channels)
+	m_channels(channels),
+	m_save_size(0),
+	m_dirty_end(~0U)
 {
 	for(auto &b : m_buffer)
 		b.resize(buffer_size, 0);
@@ -135,8 +193,17 @@ template<typename S> void emu::detail::output_buffer_flat<S>::register_save_stat
 {
 	auto &save = device.machine().save();
 
-	for(unsigned int i = 0; i != m_buffer.size(); i++)
-		save.save_item(&device, id1, id2, i, NAME(m_buffer[i]));
+	// Online only the live window (history + samples since the last sync, a
+	// few tens of milliseconds) is state; presave() moves it to the
+	// start of the buffer so that a fraction of the buffer is enough.
+	// Elsewhere the whole buffer, as a stream's rate can rise past that
+	if(m_channels) {
+		u32 const size = m_buffer[0].size();
+		m_save_size = rollback_session::requested(device.machine().options()) ? std::min<u32>(size, size / 16 + 1024) : size;
+		for(unsigned int i = 0; i != m_buffer.size(); i++)
+			save.save_pointer(&device, id1, id2, i, m_buffer[i].data(), "m_buffer[i]", m_save_size);
+		save.register_presave(save_prepost_delegate(FUNC(output_buffer_flat<S>::presave), this));
+	}
 
 	save.save_item(&device, id1, id2, 0, NAME(m_sync_sample));
 	save.save_item(&device, id1, id2, 0, NAME(m_write_position));
@@ -156,21 +223,44 @@ template<typename S> void emu::detail::output_buffer_flat<S>::prepare_space(u32 
 		return;
 
 	// Check if potential overflow, bring data back up front if needed
-	u32 buffer_size = m_buffer[0].size();
-	if(m_write_position + samples > buffer_size) {
-		u32 source_start = m_sync_position - m_history;
-		u32 source_end = m_write_position;
-		for(u32 channel = 0; channel != m_channels; channel++)
-			std::copy(m_buffer[channel].begin() + source_start, m_buffer[channel].begin() + source_end, m_buffer[channel].begin());
-		m_write_position -= source_start;
-		m_sync_position = m_history;
-	}
+	if(m_write_position + samples > m_buffer[0].size())
+		compact();
 
 	// Clear the destination range
 	u32 fill_start = m_write_position;
 	u32 fill_end = m_write_position + samples;
 	for(u32 channel = 0; channel != m_channels; channel++)
 		std::fill(m_buffer[channel].begin() + fill_start, m_buffer[channel].begin() + fill_end, 0.0);
+	m_dirty_end = std::max(m_dirty_end, fill_end);
+}
+
+template<typename S> void emu::detail::output_buffer_flat<S>::compact()
+{
+	// Move the live window (history + samples since the last sync) to the start
+	u32 source_start = m_sync_position - m_history;
+	u32 source_end = m_write_position;
+	if(source_start) {
+		for(u32 channel = 0; channel != m_channels; channel++)
+			std::copy(m_buffer[channel].begin() + source_start, m_buffer[channel].begin() + source_end, m_buffer[channel].begin());
+		m_write_position -= source_start;
+		m_sync_position = m_history;
+	}
+}
+
+template<typename S> void emu::detail::output_buffer_flat<S>::presave()
+{
+	compact();
+	if(m_write_position > m_save_size)
+		throw emu_fatalerror("Sound stream buffer: %u live samples exceed the %u saved\n", m_write_position, m_save_size);
+
+	// What follows the live window is stale: clear it so the saved data only
+	// depends on the state. Only what was written since the last save can be
+	// stale, compact() moves data down
+	u32 const clear_end = std::min(m_dirty_end, m_save_size);
+	if(clear_end > m_write_position)
+		for(u32 channel = 0; channel != m_channels; channel++)
+			std::fill(m_buffer[channel].begin() + m_write_position, m_buffer[channel].begin() + clear_end, 0.0);
+	m_dirty_end = m_write_position;
 }
 
 template<typename S> void emu::detail::output_buffer_flat<S>::commit(u32 samples)
@@ -186,6 +276,7 @@ template<typename S> void emu::detail::output_buffer_flat<S>::sync()
 
 template<typename S> void emu::detail::output_buffer_flat<S>::set_history(u32 history)
 {
+	m_dirty_end = ~0U;
 	m_history = history;
 	if(m_sync_position < m_history) {
 		u32 delta = m_history - m_sync_position;
@@ -209,6 +300,7 @@ template<typename S> void emu::detail::output_buffer_flat<S>::resample(u32 previ
 		return time.m_seconds * rate + muldivu_64(time.m_attoseconds, rate, ATTOSECONDS_PER_SECOND);
 	};
 
+	m_dirty_end = ~0U;
 	if(!m_write_position || !previous_rate) {
 		m_sync_position = 0;
 		m_sync_sample = si(sync_time, next_rate);
@@ -935,6 +1027,9 @@ void sound_manager::after_devices_init()
 	m_record_buffer.resize(m_outputs_count * machine().sample_rate(), 0);
 	m_record_samples = 0;
 
+	// MVEC audio uses an automatic <stream>.wav companion at the machine mix rate.
+	start_vector_audio();
+
 	// Create resamplers and setup history
 	rebuild_all_resamplers();
 
@@ -997,27 +1092,68 @@ void sound_manager::input_get(int id, sound_stream &stream)
 
 void sound_manager::output_push(int id, sound_stream &stream)
 {
+	// held until the end of the update (output_speakers)
 	auto &spk = m_speakers[id];
-	auto &out = spk.m_buffer;
 	auto &inp = stream.m_input_buffer;
 	int samples = stream.samples();
 	int channels = stream.input_count();
-	out.prepare_space(samples);
+	spk.m_pending.resize(channels);
 	for(int channel = 0; channel != channels; channel ++)
-		std::copy(inp[channel].begin(), inp[channel].begin() + samples, out.ptrw(channel, 0));
-	out.commit(samples);
+		spk.m_pending[channel].insert(spk.m_pending[channel].end(), inp[channel].begin(), inp[channel].begin() + samples);
+}
 
-	m_record_samples = samples;
-	s16 *outb = m_record_buffer.data() + spk.m_first_output;
-	for(int channel = 0; channel != channels; channel ++) {
-		s16 *outb1 = outb;
-		const float *inb = inp[channel].data();
-		for(int sample = 0; sample != samples; sample++) {
-			*outb1 = std::clamp(int(*inb++ * 32768), -32768, 32767);
-			outb1 += m_outputs_count;
-		}
-		outb++;
+// a new delay starts with nothing waiting: the samples of an earlier one would come out all at once
+void sound_manager::set_output_delay(const attotime &delay)
+{
+	m_output_delay = delay;
+	for(auto &spk : m_speakers) {
+		spk.m_pending.clear();
+		spk.m_delayed.clear();
 	}
+}
+
+// at the end of every update: the samples wait for the output delay, while a resimulation of their
+// time replaces them (the update timer is in the state: its times come again). False if nothing
+// is output, as while resimulating.
+bool sound_manager::output_speakers(attotime now)
+{
+	bool output = false;
+	m_record_samples = 0;
+	const u32 room = m_outputs_count ? m_record_buffer.size() / m_outputs_count : 0; // none: the system list
+	for(auto &spk : m_speakers) {
+		auto block = std::find_if(spk.m_delayed.begin(), spk.m_delayed.end(), [&now] (const auto &b) { return b.first == now; });
+		if(block != spk.m_delayed.end())
+			block->second = std::move(spk.m_pending);
+		else if(!m_discard_output)
+			spk.m_delayed.emplace_back(now, std::move(spk.m_pending));
+		spk.m_pending.clear();
+		if(m_discard_output)
+			continue;
+
+		u32 done = 0;
+		while(!spk.m_delayed.empty() && spk.m_delayed.front().first + m_output_delay <= now) {
+			const auto &channels = spk.m_delayed.front().second;
+			const u32 count = channels.empty() ? 0 : channels[0].size();
+			const u32 recorded = done < room ? std::min(count, room - done) : 0;
+			s16 *outb = m_record_buffer.data() + done * m_outputs_count + spk.m_first_output;
+			// an empty block: at a full buffer, there is no sample to point at
+			if(count) {
+				spk.m_buffer.prepare_space(count);
+				for(u32 channel = 0; channel != channels.size(); channel ++, outb ++) {
+					std::copy(channels[channel].begin(), channels[channel].end(), spk.m_buffer.ptrw(channel, 0));
+					s16 *outb1 = outb;
+					for(u32 sample = 0; sample != recorded; sample ++, outb1 += m_outputs_count)
+						*outb1 = std::clamp(int(channels[channel][sample] * 32768), -32768, 32767);
+				}
+				spk.m_buffer.commit(count);
+			}
+			done += count;
+			output = output || count;
+			spk.m_delayed.erase(spk.m_delayed.begin());
+		}
+		m_record_samples = std::max(m_record_samples, done);
+	}
+	return output;
 }
 
 void sound_manager::run_effects()
@@ -1080,6 +1216,9 @@ void sound_manager::run_effects()
 				eb.commit(dest_index);
 			}
 		}
+
+		// Replace the unrelated live game mix with frame-synchronised MVEC companion audio.
+		inject_vector_audio();
 #ifndef SOUND_DISABLE_THREADING
 		dlock.unlock();
 #endif
@@ -1237,6 +1376,181 @@ void sound_manager::stop_recording()
 }
 
 
+//-------------------------------------------------
+//  start_vector_audio - open the automatic MVEC
+//  companion WAV for recording or playback
+//-------------------------------------------------
+
+void sound_manager::start_vector_audio()
+{
+	const char *const record_path = machine().options().vector_record();
+	const char *const playback_path = machine().options().vector_playback();
+	if (record_path && *record_path)
+	{
+		const std::string path = std::string(record_path) + ".wav";
+		m_vector_wavfile = util::wav_open(path, machine().sample_rate(), m_outputs_count);
+		if (m_vector_wavfile)
+			osd_printf_info("MVEC: recording companion audio to %s\n", path);
+		else
+			osd_printf_warning("MVEC: unable to create companion audio '%s'\n", path);
+		return;
+	}
+	if (!playback_path || !*playback_path)
+		return;
+
+	const std::string path = std::string(playback_path) + ".wav";
+	auto wave = std::make_unique<vector_wave_state>();
+	wave->input.open(path, std::ios::binary);
+	if (!wave->input)
+	{
+		osd_printf_warning("MVEC: companion audio '%s' was not found; playback will be silent\n", path);
+		return;
+	}
+
+	char riff[4], wave_tag[4];
+	u32 riff_size;
+	wave->input.read(riff, sizeof(riff));
+	if (!read_wave_u32(wave->input, riff_size))
+		riff_size = 0;
+	wave->input.read(wave_tag, sizeof(wave_tag));
+	bool have_format = false, have_data = false;
+	u16 format = 0, bits = 0, block_align = 0;
+	while (wave->input && !have_data)
+	{
+		char id[4];
+		u32 size;
+		wave->input.read(id, sizeof(id));
+		if (wave->input.gcount() != sizeof(id) || !read_wave_u32(wave->input, size))
+			break;
+		const std::streamoff payload = wave->input.tellg();
+		if (!std::memcmp(id, "fmt ", 4) && size >= 16)
+		{
+			u32 byte_rate;
+			have_format = read_wave_u16(wave->input, format)
+				&& read_wave_u16(wave->input, wave->channels)
+				&& read_wave_u32(wave->input, wave->sample_rate)
+				&& read_wave_u32(wave->input, byte_rate)
+				&& read_wave_u16(wave->input, block_align)
+				&& read_wave_u16(wave->input, bits);
+		}
+		else if (!std::memcmp(id, "data", 4))
+		{
+			wave->data_offset = u64(payload);
+			wave->total_frames = block_align ? size / block_align : 0;
+			have_data = true;
+			break;
+		}
+		wave->input.clear();
+		wave->input.seekg(payload + std::streamoff(size + (size & 1U)));
+	}
+
+	if (std::memcmp(riff, "RIFF", 4) || std::memcmp(wave_tag, "WAVE", 4)
+		|| !have_format || !have_data || format != 1 || bits != 16
+		|| wave->channels != m_outputs_count || wave->sample_rate != machine().sample_rate())
+	{
+		osd_printf_warning("MVEC: companion audio '%s' is incompatible (requires 16-bit PCM, %u Hz, %u channels); playback will be silent\n",
+			path, machine().sample_rate(), m_outputs_count);
+		return;
+	}
+	wave->input.clear();
+	wave->input.seekg(std::streamoff(wave->data_offset));
+	m_vector_wave = std::move(wave);
+	osd_printf_info("MVEC: playing companion audio from %s\n", path);
+}
+
+void sound_manager::vector_playback_sync(double time_seconds, bool paused, bool discontinuity)
+{
+	if (!m_vector_wave)
+		return;
+	m_vector_wave->paused.store(paused, std::memory_order_release);
+	if (discontinuity)
+	{
+		const double position = std::max(time_seconds, 0.0) * double(m_vector_wave->sample_rate);
+		m_vector_wave->requested_frame.store(std::min<u64>(u64(position + 0.5), m_vector_wave->total_frames), std::memory_order_relaxed);
+		m_vector_wave->request_generation.fetch_add(1, std::memory_order_release);
+	}
+}
+
+void sound_manager::inject_vector_audio()
+{
+	if (!m_vector_wave || m_speakers.empty())
+		return;
+	vector_wave_state &wave = *m_vector_wave;
+	const u32 generation = wave.request_generation.load(std::memory_order_acquire);
+	if (generation != wave.applied_generation)
+	{
+		const u64 want = wave.requested_frame.load(std::memory_order_relaxed);
+		const u64 slack = u64(double(wave.sample_rate) * VECTOR_AUDIO_SYNC_SLACK_MS / 1000.0);
+		// Only a correction bigger than the slack is worth the splice it costs.
+		if ((want > wave.cursor + slack) || (wave.cursor > want + slack))
+		{
+			wave.cursor = want;
+			wave.input.clear();
+			wave.input.seekg(std::streamoff(wave.data_offset + wave.cursor * wave.channels * sizeof(s16)));
+			// Fade in from wherever the stream was sitting. fade_from holds the last sample of the
+			// previous buffer, per channel; at the very first seek it is zero, which is also where
+			// an unwritten output starts, so the opening of a playback needs no special case.
+			wave.fade_left = u32(double(wave.sample_rate) * VECTOR_AUDIO_SPLICE_MS / 1000.0);
+		}
+		wave.applied_generation = generation;
+	}
+	wave.fade_from.resize(m_outputs_count, 0.0f);
+
+	const u32 samples = m_speakers.front().m_effects_buffer.available_samples();
+	const bool silent = wave.paused.load(std::memory_order_acquire)
+		|| bool(m_muted & ~MUTE_REASON_VECTOR_PLAYBACK) || wave.cursor >= wave.total_frames;
+	if (!silent)
+	{
+		const u64 remaining = wave.total_frames - wave.cursor;
+		const u32 wanted = u32(std::min<u64>(samples, remaining));
+		wave.bytes.resize(size_t(samples) * wave.channels * sizeof(s16));
+		wave.input.read(reinterpret_cast<char *>(wave.bytes.data()), std::streamsize(size_t(wanted) * wave.channels * sizeof(s16)));
+		const u32 got = u32(wave.input.gcount() / (wave.channels * sizeof(s16)));
+		if (got < samples)
+			std::fill(wave.bytes.begin() + size_t(got) * wave.channels * sizeof(s16), wave.bytes.end(), 0);
+		wave.cursor += got;
+	}
+
+	const u32 fade_len = wave.fade_left;
+	u32 fade_used = 0;
+	for (speaker_info &speaker : m_speakers)
+	{
+		auto &dest = speaker.m_effects_buffer;
+		const u32 count = dest.available_samples();
+		for (u32 channel = 0; channel != speaker.m_channels; ++channel)
+		{
+			sample_t *output = const_cast<sample_t *>(dest.ptrs(channel, 0));
+			const u32 source_channel = speaker.m_first_output + channel;
+			const sample_t from = wave.fade_from[source_channel];
+			u32 fade = fade_len;
+			for (u32 sample = 0; sample != count; ++sample)
+			{
+				sample_t value;
+				if (silent)
+				{
+					value = 0.0f;
+				}
+				else
+				{
+					const size_t offset = (size_t(sample) * wave.channels + source_channel) * sizeof(s16);
+					const u16 raw = u16(wave.bytes[offset]) | (u16(wave.bytes[offset + 1]) << 8);
+					value = float(s16(raw)) / 32768.0f;
+					if (fade)
+					{
+						// Linear over the splice: the ear hears the step, not the curve.
+						value += (from - value) * (float(fade) / float(fade_len));
+						--fade;
+					}
+				}
+				output[sample] = value;
+			}
+			if (count)
+				wave.fade_from[source_channel] = output[count - 1];
+			fade_used = std::max(fade_used, fade_len - fade);
+		}
+	}
+	wave.fade_left = (fade_len > fade_used) ? (fade_len - fade_used) : 0U;
+}
 //-------------------------------------------------
 //  mute - mute sound output
 //-------------------------------------------------
@@ -2694,10 +3008,13 @@ void sound_manager::streams_update()
 
 		for(sound_stream *stream : m_ordered_streams)
 			stream->update_nodeps();
+		// the effects aren't made for updates with no samples (resimulating, or the start of an
+		// output delay): their buffers would be indexed past their end
+		if(output_speakers(now))
 #ifndef SOUND_DISABLE_THREADING
-		m_effects_condition.notify_all();
+			m_effects_condition.notify_all();
 #else
-		run_effects();
+			run_effects();
 #endif
 	}
 
@@ -2732,10 +3049,15 @@ void sound_manager::streams_update()
 	for(osd_input_stream &stream : m_osd_input_streams)
 		stream.m_buffer.sync();
 
+	if(m_discard_output)
+		return;
+
 	machine().osd().add_audio_to_recording(m_record_buffer.data(), m_record_samples);
 	machine().video().add_sound_to_recording(m_record_buffer.data(), m_record_samples);
 	if(m_wavfile)
 		util::wav_add_data_16(*m_wavfile, m_record_buffer.data(), m_record_samples * m_outputs_count);
+	if(m_vector_wavfile)
+		util::wav_add_data_16(*m_vector_wavfile, m_record_buffer.data(), m_record_samples * m_outputs_count);
 }
 
 //**// Resampler management
@@ -2855,7 +3177,8 @@ const char *sound_manager::resampler_type_names(u32 type) const
 // don't inline these in the .h file (emu.h)
 u32 sound_manager::default_resampler_type() const
 {
-	return RESAMPLER_LOFI;
+	// MAME4P: LOFI loses treble (3 dB at 12 kHz for a 30 kHz board) and adds images above the source's range
+	return RESAMPLER_HQ;
 }
 
 float sound_manager::default_resampler_hq_latency() const

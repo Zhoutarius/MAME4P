@@ -43,6 +43,10 @@ public:
 
 	void set_keyboard_type(kbdc8042_type_t keybtype) { m_keybtype = keybtype; }
 	void set_interrupt_type(kbdc8042_interrupt_type_t interrupttype) { m_interrupttype = interrupttype; }
+	// Phoenix MultiKey firmware: 256 bytes of extended memory, commands $b8 to $bd
+	void set_multikey(bool multikey) { m_multikey = multikey; }
+	// for the PS/2 type: nothing is plugged in, the controller reports a time-out for all commands to keyboard and mouse
+	void set_not_connected() { m_connected = false; }
 	auto system_reset_callback() { return m_system_reset_cb.bind(); }
 	auto gate_a20_callback() { return m_gate_a20_cb.bind(); }
 	auto input_buffer_full_callback() { return m_input_buffer_full_cb.bind(); }
@@ -75,6 +79,7 @@ protected:
 	virtual ioport_constructor device_input_ports() const override ATTR_COLD;
 
 	TIMER_CALLBACK_MEMBER(update_timer);
+	TIMER_CALLBACK_MEMBER(timeout);
 
 	void mouse_enqueue(uint8_t value);
 
@@ -136,6 +141,13 @@ private:
 	uint8_t             m_mouse_btn;
 
 	emu_timer *         m_update_timer;
+
+	emu_timer *         m_timeout_timer = nullptr;
+	bool                m_connected = true;
+	bool                m_timeout = false;
+	bool                m_multikey = false;
+	uint8_t             m_ext_index = 0;
+	uint8_t             m_ext_memory[0x100] = { };
 };
 
 // device type definition

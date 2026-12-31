@@ -114,6 +114,10 @@ const char * emulator_info::get_appname() { return nullptr; }
 
 const char * emulator_info::get_appname_lower() { return "zexall"; }
 
+const char * emulator_info::get_release() { return nullptr; }
+
+const char * emulator_info::get_fork_credits() { return nullptr; }
+
 const char * emulator_info::get_configname() { return nullptr; }
 
 const char * emulator_info::get_copyright() { return nullptr; }

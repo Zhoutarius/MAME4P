@@ -6,8 +6,9 @@
 
 #pragma once
 
+#include "machine/ds128x.h"
 #include "machine/i82371sb.h"
-#include "machine/mc146818.h"
+#include "machine/intelfsh.h"
 
 class i82371eb_isa_device : public i82371sb_isa_device
 {
@@ -28,6 +29,12 @@ public:
 	}
 
 	auto a20m() { return m_a20m_callback.bind(); }
+	// writes to the APM control port ($b2). The SMI they cause is made by the power management function here,
+	// see i82371eb_acpi_device::apmc_w
+	auto apmc() { return m_apmc_callback.bind(); }
+
+	// A flash memory with the BIOS, which can write to it. Without one, the BIOS is a ROM in the region of this device.
+	template <typename T> void set_flash_tag(T &&tag) { m_flash.set_tag(std::forward<T>(tag)); }
 	void a20gate_w(int state);
 
 	i82371eb_isa_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
@@ -42,9 +49,17 @@ protected:
 						   uint64_t io_window_start, uint64_t io_window_end, uint64_t io_offset, address_space *io_space) override;
 
 	virtual void internal_io_map(address_map &map) override ATTR_COLD;
+
+	virtual void write_apmcapms(offs_t offset, uint8_t data) override;
+
+	virtual uint32_t bios_size() const override;
+	virtual void map_bios(address_space *memory_space, uint32_t start, uint32_t end) override;
+
 private:
-	required_device<mc146818_device> m_rtc;
+	required_device<ds12885ext_device> m_rtc;
+	optional_device<intelfsh8_device> m_flash;
 	devcb_write_line m_a20m_callback;
+	devcb_write8 m_apmc_callback;
 
 	u8 m_serirqc;
 	u8 m_pdmacfg[2], m_pdma_ch[8];
@@ -55,7 +70,7 @@ private:
 	void pdmacfg_w(offs_t offset, u8 data);
 
 	bool m_has_internal_rtc;
-	u8 m_rtc_index;
+	u8 m_rtc_index[2];
 	template <unsigned E> u8 rtc_index_r(offs_t offset);
 	template <unsigned E> void rtc_index_w(offs_t offset, u8 data);
 
@@ -66,7 +81,7 @@ private:
 	void port92_w(offs_t offset, u8 data);
 
 	void fast_gatea20(int state);
-	int m_ext_gatea20, m_fast_gatea20;
+	u8 m_ext_gatea20, m_fast_gatea20;
 	u8 m_port92;
 };
 

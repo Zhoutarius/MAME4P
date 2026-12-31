@@ -30,6 +30,7 @@ void smbus_device::map(address_map &map)
 
 smbus_device::smbus_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: pci_device(mconfig, SMBUS, tag, owner, clock)
+	, m_target(*this, finder_base::DUMMY_TAG)
 {
 }
 
@@ -38,6 +39,9 @@ void smbus_device::device_start()
 	pci_device::device_start();
 	skip_map_regs(4);
 	add_map(32, M_IO, FUNC(smbus_device::map));
+
+	if(m_has_spd)
+		save_item(NAME(m_spd_pointer));
 }
 
 void smbus_device::device_reset()
@@ -85,7 +89,11 @@ void smbus_device::hst_cnt_w(uint8_t data)
 	hst_cnt = data;
 	logerror("%s: hst_cnt = %02x\n", tag(), hst_cnt);
 
-	if(xmit_slva != 0xa1)
+	if(m_has_spd) {
+		if(BIT(data, 6))
+			start_transfer();
+	}
+	else if(xmit_slva != 0xa1)
 		hst_sts = 4;
 	else {
 		const uint8_t eeprom[256] = {
@@ -109,6 +117,46 @@ void smbus_device::hst_cnt_w(uint8_t data)
 
 		hst_sts = 2;
 		hst_d0 = eeprom[hst_cmd];
+	}
+}
+
+// One transfer on the bus. It is finished at once, so nobody ever sees HOST_BUSY.
+void smbus_device::start_transfer()
+{
+	const unsigned protocol = (hst_cnt >> 2) & 7;
+	const uint8_t address = xmit_slva >> 1;
+	const bool read = BIT(xmit_slva, 0);
+
+	hst_sts = 0x04; // device error, if nothing answers
+	if(m_target && address == m_target_address) {
+		switch(protocol) {
+		case 1: // byte
+			if(read)
+				hst_d0 = m_target->smbus_receive_byte();
+			else
+				m_target->smbus_send_byte(hst_cmd);
+			hst_sts = 0x02;
+			break;
+		case 2: // byte data
+			if(read)
+				hst_d0 = m_target->smbus_read_byte(hst_cmd);
+			else
+				m_target->smbus_write_byte(hst_cmd, hst_d0);
+			hst_sts = 0x02;
+			break;
+		}
+	}
+	else if((address & 0x7c) == 0x50 && m_spd[address & 3]) {
+		// 128 bytes, write protected
+		uint8_t &pointer = m_spd_pointer[address & 3];
+		if(protocol == 2 || (protocol == 1 && !read))
+			pointer = hst_cmd;
+		if((protocol == 1 || protocol == 2) && read) {
+			hst_d0 = m_spd[address & 3][pointer & 0x7f];
+			pointer++;
+		}
+		if(protocol == 1 || protocol == 2)
+			hst_sts = 0x02;
 	}
 }
 

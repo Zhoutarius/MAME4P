@@ -70,6 +70,8 @@ DEFINE_DEVICE_TYPE(K053252, k053252_device, "k053252", "Konami 053252 Timing/Int
 k053252_device::k053252_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: device_t(mconfig, K053252, tag, owner, clock)
 	, device_video_interface(mconfig, *this)
+	, m_clock_changed(false)
+	, m_old_values{}
 	, m_int1_en_cb(*this)
 	, m_int2_en_cb(*this)
 	, m_int1_ack_cb(*this)
@@ -111,6 +113,38 @@ void k053252_device::device_reset()
 	m_regs[0x08] = 1; // Xexex apparently does a wrong assignment for VC (sets up the INT enable register instead)
 
 	reset_internal_state();
+}
+
+void k053252_device::device_clock_changed()
+{
+	uint16_t const values[8] = { m_hc, m_hfp, m_hbp, m_vc, m_vfp, m_vbp, m_vsw, m_hsw };
+	std::copy(std::begin(values), std::end(values), std::begin(m_old_values));
+	m_clock_changed = true;
+
+	reset_internal_state();
+}
+
+//-------------------------------------------------
+//  device_post_load - loading a state counts as a
+//  clock change if the current clock is another
+//  one, as in a program that has just started.
+//  That must not reset the loaded values.
+//-------------------------------------------------
+
+void k053252_device::device_post_load()
+{
+	if (m_clock_changed && !m_hc && !m_vc)
+	{
+		m_hc = m_old_values[0];
+		m_hfp = m_old_values[1];
+		m_hbp = m_old_values[2];
+		m_vc = m_old_values[3];
+		m_vfp = m_old_values[4];
+		m_vbp = m_old_values[5];
+		m_vsw = m_old_values[6];
+		m_hsw = m_old_values[7];
+	}
+	m_clock_changed = false;
 }
 
 void k053252_device::reset_internal_state()
@@ -185,6 +219,7 @@ void k053252_device::res_change()
 void k053252_device::write(offs_t offset, uint8_t data)
 {
 	m_regs[offset] = data;
+	m_clock_changed = false;
 
 	switch(offset)
 	{

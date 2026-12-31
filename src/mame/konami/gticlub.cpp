@@ -237,6 +237,7 @@ Hang Pilot (uses an unknown but similar video board)                12W         
 #include "machine/eepromser.h"
 #include "machine/k033906.h"
 #include "machine/k056230.h"
+#include "machine/timer.h"
 #include "sound/k056800.h"
 #include "sound/rf5c400.h"
 #include "video/voodoo.h"
@@ -255,6 +256,9 @@ Hang Pilot (uses an unknown but similar video board)                12W         
 #include "logmacro.h"
 
 #define LOGSYSREG(...) LOGMASKED(LOG_SYSREG, __VA_ARGS__)
+
+#include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -287,6 +291,8 @@ protected:
 
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
+
+	virtual void wheel_motor_w(uint8_t data) { m_wheel_motor = data; }
 
 	uint8_t sysreg_r(offs_t offset);
 	void sysreg_w(offs_t offset, uint8_t data);
@@ -350,6 +356,30 @@ protected:
 #endif
 };
 
+// with force feedback steering wheel
+class gticlub_wheel_state : public gticlub_state
+{
+public:
+	gticlub_wheel_state(const machine_config &mconfig, device_type type, const char *tag)
+		: gticlub_state(mconfig, type, tag)
+	{ }
+
+	void gticlubw(machine_config &config) ATTR_COLD;
+
+protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
+	virtual void wheel_motor_w(uint8_t data) override;
+
+private:
+	int adc_input(int input);
+
+	uint8_t m_motor = 0;
+	uint16_t m_wheel_position = 0x200;
+	bool m_wheel_test_done = false;
+};
+
 // with GN680 I/O board
 class thunderh_state : public gticlub_state
 {
@@ -357,16 +387,46 @@ public:
 	thunderh_state(const machine_config &mconfig, device_type type, const char *tag)
 		: gticlub_state(mconfig, type, tag)
 		, m_gn680(*this, "gn680")
+		, m_gn680_lanc(*this, "gn680_lanc")
+		, m_gn680_dsw(*this, "GN680_DSW")
+		, m_gun(*this, "GUN%u", 0U)
 	{ }
 
 	void thunderh(machine_config &config) ATTR_COLD;
 
+protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
 private:
+	static constexpr int SPOT_LINES = 6; // of a bright spot in the picture
+
 	void gn680_sysctrl_w(uint16_t data);
+	uint16_t gn680_camera_r(offs_t offset);
+	void gn680_camera_w(offs_t offset, uint16_t data);
+	void gn680_update_irqs();
+
+	TIMER_CALLBACK_MEMBER(camera_field);
+	TIMER_CALLBACK_MEMBER(camera_segment);
+	TIMER_DEVICE_CALLBACK_MEMBER(gn680_led_timer);
+	void take_picture(int which);
 
 	void gn680_memmap(address_map &map) ATTR_COLD;
 
 	required_device<cpu_device> m_gn680;
+	required_device<k056230_linked_device> m_gn680_lanc;
+	required_ioport m_gn680_dsw;
+	required_ioport_array<4> m_gun;
+
+	emu_timer *m_field_timer[2]{};
+	emu_timer *m_segment_timer[2]{};
+	uint8_t m_segment_x[2][SPOT_LINES * 2]{};
+	uint8_t m_segment_line[2][SPOT_LINES * 2]{};
+	uint8_t m_segment_count[2]{};
+	uint8_t m_segment_index[2]{};
+	uint8_t m_field[2]{};
+	uint16_t m_camera_regs[6]{};
+	uint8_t m_camera_irq = 0; // bits 4-7 as in the status register
 };
 
 // with Voodoo based video board
@@ -391,6 +451,8 @@ private:
 	template <unsigned Board> void hangplt_sharc_map(address_map &map) ATTR_COLD;
 
 	required_device_array<generic_voodoo_device, 2> m_voodoo;
+
+	bitmap_rgb32 m_voodoo_bitmap[2];
 };
 
 
@@ -440,7 +502,7 @@ void gticlub_base_state::sysreg_w(offs_t offset, uint8_t data)
 
 		case 2:
 			// GTI club drive commands
-			m_wheel_motor = data;
+			wheel_motor_w(data);
 			break;
 
 		case 3:
@@ -456,11 +518,17 @@ void gticlub_base_state::sysreg_w(offs_t offset, uint8_t data)
 			if (BIT(data, 6))    // CG Board 0 IRQ Ack
 				m_maincpu->set_input_line(INPUT_LINE_IRQ0, CLEAR_LINE);
 
+			// ADC1038: bit 0 DI, bit 1 CLK; the chip select is a guess (the
+			// game sets bits 2 and 3 together outside its frames)
+			m_adc1038->cs_write((data & 0x0c) ? 1 : 0);
 			m_adc1038->di_write(BIT(data, 0));
 			m_adc1038->clk_write(BIT(data, 1));
 
 			m_konppc->set_cgboard_id((data >> 4) & 0x3);
-			m_cg_view.select(m_konppc->get_cgboard_id() ? 1 : 0);
+			if ((BIT(data, 4, 2) == 2) && m_k001604[1].found())
+				m_cg_view.select(2); // both boards
+			else
+				m_cg_view.select(m_konppc->get_cgboard_id() ? 1 : 0);
 			break;
 
 		default:
@@ -532,6 +600,9 @@ void hangplt_state::hangplt_map(address_map &map)
 	m_cg_view[1](0x74010000, 0x7401ffff).ram().w(m_palette[1], FUNC(palette_device::write32)).share("palette2");
 	m_cg_view[1](0x74020000, 0x7403ffff).rw(m_k001604[1], FUNC(k001604_device::tile_r), FUNC(k001604_device::tile_w));
 	m_cg_view[1](0x74040000, 0x7407ffff).rw(m_k001604[1], FUNC(k001604_device::char_r), FUNC(k001604_device::char_w));
+	m_cg_view[2](0x74000000, 0x740000ff).r(m_k001604[0], FUNC(k001604_device::reg_r)).lw32(NAME([this](offs_t offset, uint32_t data, uint32_t mem_mask) { for (auto &chip : m_k001604) chip->reg_w(offset, data, mem_mask); }));
+	m_cg_view[2](0x74020000, 0x7403ffff).r(m_k001604[0], FUNC(k001604_device::tile_r)).lw32(NAME([this](offs_t offset, uint32_t data, uint32_t mem_mask) { for (auto &chip : m_k001604) chip->tile_w(offset, data, mem_mask); }));
+	m_cg_view[2](0x74040000, 0x7407ffff).r(m_k001604[0], FUNC(k001604_device::char_r)).lw32(NAME([this](offs_t offset, uint32_t data, uint32_t mem_mask) { for (auto &chip : m_k001604) chip->char_w(offset, data, mem_mask); }));
 	map(0x78000000, 0x7800ffff).rw(m_konppc, FUNC(konppc_device::cgboard_dsp_shared_r_ppc), FUNC(konppc_device::cgboard_dsp_shared_w_ppc));
 	map(0x780c0000, 0x780c0003).rw(m_konppc, FUNC(konppc_device::cgboard_dsp_comm_r_ppc), FUNC(konppc_device::cgboard_dsp_comm_w_ppc));
 	map(0x7e000000, 0x7e003fff).rw(FUNC(hangplt_state::sysreg_r), FUNC(hangplt_state::sysreg_w));
@@ -563,16 +634,203 @@ void thunderh_state::gn680_sysctrl_w(uint16_t data)
 	// lower 4 bits = LEDs?
 }
 
-// WORD at 30000e: IRQ 5 tests bits 6 and 7, IRQ 6 tests bits 4 and 5
-// IRQ 3 tests for network/056230 at 310000 to communicate with the main pcb
+/*
+    The gun board (GN680)
+
+    There are two infrared emitters at the cabinet, and a camera in each gun. The board turns the pictures of the
+    cameras into a list of the bright pieces of their lines. The program groups them into spots, looks for the two
+    spots that fit the emitters best, and works out from their position, distance and angle where the gun points.
+    It sends the result to the main board through the network chips.
+
+    300000-300004 R  camera 1: position, line and length of a bright piece
+    300006-30000a R  camera 2: the same
+    30000e        R  bits 0-3 = DIP switches (bit 3 = type of the camera), bits 4 and 5 = bright piece from camera
+                     1 and 2 (IRQ 6), bits 6 and 7 = new field from camera 1 and 2 (IRQ 5)
+    300004,300006 W  clear bits 6 and 7
+    30000a        W  clear IRQ 4 (LEDs, and checks if the main board is still there)
+    30000c,30000e W  clear bits 4 and 5
+
+    IRQ 3 is the network chip.
+*/
+
+void thunderh_state::gn680_update_irqs()
+{
+	m_gn680->set_input_line(M68K_IRQ_5, (m_camera_irq & 0xc0) ? ASSERT_LINE : CLEAR_LINE);
+	m_gn680->set_input_line(M68K_IRQ_6, (m_camera_irq & 0x30) ? ASSERT_LINE : CLEAR_LINE);
+}
+
+uint16_t thunderh_state::gn680_camera_r(offs_t offset)
+{
+	if (offset < 6)
+		return m_camera_regs[offset];
+	else if (offset == 7)
+		return m_camera_irq | (m_gn680_dsw->read() & 0x0f);
+	return 0;
+}
+
+void thunderh_state::gn680_camera_w(offs_t offset, uint16_t data)
+{
+	switch (offset)
+	{
+		case 0: gn680_sysctrl_w(data); break;
+		case 2: m_camera_irq &= ~0x40; break;
+		case 3: m_camera_irq &= ~0x80; break;
+		case 5: m_gn680->set_input_line(M68K_IRQ_4, CLEAR_LINE); break;
+		case 6: m_camera_irq &= ~0x10; break;
+		case 7: m_camera_irq &= ~0x20; break;
+	}
+	gn680_update_irqs();
+}
+
+TIMER_DEVICE_CALLBACK_MEMBER(thunderh_state::gn680_led_timer)
+{
+	m_gn680->set_input_line(M68K_IRQ_4, ASSERT_LINE);
+}
+
+// Where the two emitters are in the picture of a camera, for the point that the player aims at
+//
+// Position * 2 and line * 4 are the program's coordinates. With the centre between the spots (cx, cy) and the vector
+// from one to the other (dx, dy), it works out:
+//
+//   x = 414 + 128 * ((256 - cx) * dx - (cy - 192) * dy) / (dx * dx + dy * dy)
+//   y = 112 + 128 * ((cx - 256) * dy + (192 - cy) * dx) / (dx * dx + dy * dy)
+//
+// These are pixels on the screen. (It has tables to correct the lens and the scale, too, but doesn't get to use them:
+// it reads the wrong half of the numbers.)
+void thunderh_state::take_picture(int which)
+{
+	int const aim_x = m_gun[which * 2]->read();
+	int const aim_y = m_gun[which * 2 + 1]->read();
+
+	// the program weighs the lines of a spot: the first, then the average with each further line
+	int spot = 0;
+	for (int i = 1; i < SPOT_LINES; i++)
+		spot = (spot + (i * 4)) >> 1;
+
+	// The camera has few lines, so that a fixed distance to the emitters would give steps of several pixels on the
+	// screen. Nobody stands that still: take the distance and angle that fit the point best. The program expects a
+	// distance of 20 lines.
+	int best = std::numeric_limits<int>::max();
+	int best_x[2] = { 0, 0 }, best_line[2] = { 0, 0 };
+	for (int distance = 18; distance <= 22; distance++)
+	{
+		int const dy = distance * 4;
+		int const line = (192 - ((aim_x - 414) * dy / 128) - (dy / 2) - spot) >> 2;
+		int const x = (256 + ((aim_y - 112) * dy / 128)) >> 1;
+
+		for (int i = 0; i < 8; i++)
+		{
+			int const l0 = line + BIT(i, 0);
+			int const l1 = l0 + distance;
+			int const x0 = x + BIT(i, 1);
+			int const x1 = x + BIT(i, 2);
+			if ((l0 < 0) || (l1 + SPOT_LINES > 256) || (std::min(x0, x1) < 0) || (std::max(x0, x1) > 255))
+				continue;
+
+			// what the program will make of it
+			int const dx = (x1 - x0) * 2;
+			int const cx = x0 + x1;
+			int const cy = ((l0 + l1) * 2) + spot;
+			int const sq = (dx * dx) + (dy * dy);
+			int const ex = 414 + (((256 - cx) * dx - (cy - 192) * dy) * 128 / sq) - aim_x;
+			int const ey = 112 + (((cx - 256) * dy + (192 - cy) * dx) * 128 / sq) - aim_y;
+			int const error = (ex * ex) + (ey * ey);
+			if (error < best)
+			{
+				best = error;
+				best_x[0] = x0;
+				best_x[1] = x1;
+				best_line[0] = l0;
+				best_line[1] = l1;
+			}
+		}
+	}
+
+	m_segment_count[which] = 0;
+	if (best == std::numeric_limits<int>::max())
+		return; // out of sight
+	for (int i = 0; i < 2; i++)
+	{
+		for (int j = 0; j < SPOT_LINES; j++)
+		{
+			m_segment_x[which][m_segment_count[which]] = best_x[i];
+			m_segment_line[which][m_segment_count[which]++] = best_line[i] + j;
+		}
+	}
+}
+
+TIMER_CALLBACK_MEMBER(thunderh_state::camera_field)
+{
+	m_camera_irq |= 0x40 << param;
+	gn680_update_irqs();
+
+	// The program works with two fields at a time. The spots are in one of them only, so that a moving gun
+	// doesn't show four.
+	m_field[param] ^= 1;
+	m_segment_index[param] = 0;
+	m_segment_count[param] = 0;
+	if (m_field[param])
+	{
+		take_picture(param);
+		if (m_segment_count[param])
+			m_segment_timer[param]->adjust(attotime::from_nsec(63'556) * (m_segment_line[param][0] + 1), param);
+	}
+}
+
+TIMER_CALLBACK_MEMBER(thunderh_state::camera_segment)
+{
+	unsigned const index = m_segment_index[param]++;
+	m_camera_regs[param * 3 + 0] = m_segment_x[param][index];
+	m_camera_regs[param * 3 + 1] = m_segment_line[param][index];
+	m_camera_regs[param * 3 + 2] = 8;
+	m_camera_irq |= 0x10 << param;
+	gn680_update_irqs();
+
+	if (m_segment_index[param] < m_segment_count[param])
+		m_segment_timer[param]->adjust(attotime::from_nsec(63'556) * (m_segment_line[param][index + 1] - m_segment_line[param][index]), param);
+}
+
+void thunderh_state::machine_start()
+{
+	gticlub_state::machine_start();
+
+	for (int i = 0; i < 2; i++)
+	{
+		m_field_timer[i] = timer_alloc(FUNC(thunderh_state::camera_field), this);
+		m_segment_timer[i] = timer_alloc(FUNC(thunderh_state::camera_segment), this);
+	}
+
+	save_item(NAME(m_segment_x));
+	save_item(NAME(m_segment_line));
+	save_item(NAME(m_segment_count));
+	save_item(NAME(m_segment_index));
+	save_item(NAME(m_field));
+	save_item(NAME(m_camera_regs));
+	save_item(NAME(m_camera_irq));
+}
+
+void thunderh_state::machine_reset()
+{
+	gticlub_state::machine_reset();
+
+	// NTSC fields; the cameras aren't synchronised
+	attotime const field = attotime::from_hz(59.94);
+	for (int i = 0; i < 2; i++)
+	{
+		m_field_timer[i]->adjust(field * (i + 1) / 2, i, field);
+		m_segment_timer[i]->adjust(attotime::never);
+	}
+	m_camera_irq = 0;
+	gn680_update_irqs();
+}
 
 void thunderh_state::gn680_memmap(address_map &map)
 {
 	map(0x000000, 0x01ffff).rom();
 	map(0x200000, 0x203fff).ram();
-	map(0x300000, 0x300001).w(FUNC(thunderh_state::gn680_sysctrl_w));
-//  map(0x310000, 0x311fff).nopw(); //056230 regs?
-//  map(0x312000, 0x313fff).nopw(); //056230 ram?
+	map(0x300000, 0x30000f).rw(FUNC(thunderh_state::gn680_camera_r), FUNC(thunderh_state::gn680_camera_w));
+	map(0x310000, 0x310005).m(m_gn680_lanc, FUNC(k056230_linked_device::regs_map)).umask16(0x00ff);
+	map(0x314000, 0x317fff).rw(m_gn680_lanc, FUNC(k056230_linked_device::ram8_r), FUNC(k056230_linked_device::ram8_w)).umask16(0x00ff);
 }
 
 /*****************************************************************************/
@@ -697,7 +955,7 @@ static INPUT_PORTS_START( thunderh )
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_JOYSTICK_RIGHT ) PORT_PLAYER(1)
 	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_JOYSTICK_LEFT ) PORT_PLAYER(1)
 	PORT_BIT( 0x04, IP_ACTIVE_LOW, IPT_BUTTON1) PORT_PLAYER(1) PORT_NAME("P1 Trigger")
-	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_BUTTON2) PORT_PLAYER(1) PORT_NAME("P1 Bomb")
+	PORT_BIT( 0x02, IP_ACTIVE_LOW, IPT_BUTTON2) PORT_PLAYER(1) PORT_NAME("P1 Bomb") PORT_CODE(KEYCODE_LALT) PORT_CODE(MOUSECODE_BUTTON2) PORT_CODE(MOUSECODE_BUTTON3) PORT_CODE(GUNCODE_BUTTON2) // the right mouse button, too
 	PORT_BIT( 0x01, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(1)
 
 	PORT_START("IN1")
@@ -718,9 +976,9 @@ static INPUT_PORTS_START( thunderh )
 	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_SERVICE1 ) PORT_NAME("Service Button") PORT_CODE(KEYCODE_9)
 	PORT_BIT( 0x20, IP_ACTIVE_LOW, IPT_COIN1 )
 	PORT_BIT( 0x10, IP_ACTIVE_LOW, IPT_COIN2 )
-	PORT_DIPNAME( 0x01, 0x00, "DIP1" ) PORT_DIPLOCATION("SW:1")
-	PORT_DIPSETTING( 0x01, DEF_STR( Off ) )
-	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
+	PORT_DIPNAME( 0x01, 0x01, "Controls" ) PORT_DIPLOCATION("SW:1")
+	PORT_DIPSETTING( 0x01, "Guns" )
+	PORT_DIPSETTING( 0x00, DEF_STR( Joystick ) )
 	PORT_DIPNAME( 0x02, 0x02, "DIP2" ) PORT_DIPLOCATION("SW:2")
 	PORT_DIPSETTING( 0x02, DEF_STR( Off ) )
 	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
@@ -730,6 +988,21 @@ static INPUT_PORTS_START( thunderh )
 	PORT_DIPNAME( 0x08, 0x08, "DIP4" ) PORT_DIPLOCATION("SW:4")
 	PORT_DIPSETTING( 0x08, DEF_STR( Off ) )
 	PORT_DIPSETTING( 0x00, DEF_STR( On ) )
+
+	PORT_START("GN680_DSW")
+	PORT_BIT( 0x0f, IP_ACTIVE_LOW, IPT_UNUSED )
+
+	PORT_START("GUN0")
+	PORT_BIT( 0x3ff, 0x100, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000,0x1ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(10) PORT_PLAYER(1)
+
+	PORT_START("GUN1")
+	PORT_BIT( 0x3ff, 0x0c0, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x000,0x17f) PORT_SENSITIVITY(35) PORT_KEYDELTA(10) PORT_PLAYER(1)
+
+	PORT_START("GUN2")
+	PORT_BIT( 0x3ff, 0x100, IPT_LIGHTGUN_X ) PORT_MINMAX(0x000,0x1ff) PORT_SENSITIVITY(35) PORT_KEYDELTA(10) PORT_PLAYER(2)
+
+	PORT_START("GUN3")
+	PORT_BIT( 0x3ff, 0x0c0, IPT_LIGHTGUN_Y ) PORT_MINMAX(0x000,0x17f) PORT_SENSITIVITY(35) PORT_KEYDELTA(10) PORT_PLAYER(2)
 INPUT_PORTS_END
 
 static INPUT_PORTS_START( hangplt )
@@ -765,14 +1038,61 @@ INPUT_PORTS_END
 
 int gticlub_base_state::adc1038_input_callback(int input)
 {
-	switch (input)
-	{
-	case 0:  return m_analog[0]->read();
-	case 1:  return m_analog[1]->read();
-	case 2:  return m_analog[2]->read();
-	case 3:  return m_analog[3]->read();
-	default: return 0;
-	}
+	return (input < 4) ? m_analog[input].read_safe(0) : 0;
+}
+
+/*
+    The steering wheel motor: bit 7 = on, bit 4 = direction (1 = right), bits 0-3 = strength
+
+    At startup, the game raises the strength from 1 to 15, a step per second, to the right, to the left and to the
+    right again. The wheel has to move by more than 0x60 to the left and back, and from stop to stop. The strength
+    that moved it is kept as the least one to use in the game. If it never moved: DEVICE ERROR (STEERING WHEEL).
+*/
+
+void gticlub_wheel_state::wheel_motor_w(uint8_t data)
+{
+	gticlub_state::wheel_motor_w(data);
+
+	// the startup test ends with full strength to the right, then off
+	if ((m_motor == 0x9f) && (data == 0x00))
+		m_wheel_test_done = true;
+	m_motor = data;
+
+	// 4 is the game's own value for a wheel that wasn't measured
+	if (BIT(data, 7) && ((data & 0x0f) >= 4))
+		m_wheel_position = BIT(data, 4) ? 0x3fb : 0x004;
+}
+
+int gticlub_wheel_state::adc_input(int input)
+{
+	int const value = adc1038_input_callback(input);
+
+	// HACK: the wheel follows the motor only until the end of the startup test, which the hardware doesn't know of,
+	// and only if nobody holds it. The player holds the wheel after it.
+	// FIXME: model the wheel following the motor throughout
+	if ((input == 0) && !m_wheel_test_done && (value > 0x1e0) && (value < 0x220))
+		return m_wheel_position;
+
+	return value;
+}
+
+void gticlub_wheel_state::machine_start()
+{
+	gticlub_state::machine_start();
+
+	save_item(NAME(m_motor));
+	save_item(NAME(m_wheel_position));
+	save_item(NAME(m_wheel_test_done));
+}
+
+void gticlub_wheel_state::machine_reset()
+{
+	gticlub_state::machine_reset();
+
+	// the game tests the wheel again
+	m_motor = 0;
+	m_wheel_position = 0x200;
+	m_wheel_test_done = false;
 }
 
 void gticlub_base_state::machine_reset()
@@ -851,11 +1171,32 @@ uint32_t gticlub_state::screen_update(screen_device &screen, bitmap_rgb32 &bitma
 template <uint8_t Which>
 uint32_t hangplt_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	bitmap.fill(m_palette[Which]->pen(0), cliprect);
+	// Where the Voodoo's picture is pure white, the background shows. The key seems to be fixed: nothing that the program
+	// writes to the hardware depends on the colour, and it also applies while the back layer is off (black).
+	//
+	// On real machines, the Konami logo turns in front of black before the background fades to white
+	// (youtu.be/6PjPfJRFFn4), there is a metal floor behind the cabinet in the menus (youtu.be/1fvN2q468OU), and the sky
+	// of the easy and hard courses is plain, although there are panoramas in the back layer (youtu.be/QCb-bnn0RTg): for
+	// these, the 3D picture isn't cleared to white. Where white has to stay, the program uses the shade below it.
+	m_k001604[Which]->draw_back_layer(screen, bitmap, cliprect);
 
-	// FIXME: service mode cross hatch comes from this layer (which somehow also disables 3d render)
-//  m_k001604[Which]->draw_back_layer(screen, bitmap, cliprect);
-	m_voodoo[Which]->update(bitmap, cliprect);
+	if (!m_voodoo_bitmap[Which].valid())
+	{
+		m_voodoo_bitmap[Which].allocate(screen.width(), screen.height());
+		m_voodoo_bitmap[Which].fill(0);
+	}
+	m_voodoo[Which]->update(m_voodoo_bitmap[Which], cliprect);
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		uint32_t const *const src = &m_voodoo_bitmap[Which].pix(y);
+		uint32_t *const dst = &bitmap.pix(y);
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
+		{
+			if ((src[x] & 0xffffff) != 0xffffff)
+				dst[x] = src[x];
+		}
+	}
+
 	m_k001604[Which]->draw_front_layer(screen, bitmap, cliprect);
 
 	return 0;
@@ -889,9 +1230,15 @@ void gticlub_state::gticlub(machine_config &config)
 
 	EEPROM_93C56_16BIT(config, "eeprom");
 
-	ADC1038(config, m_adc1038);
+	// HACK: out of spec, the ADC1038's conversion clock is 700 kHz to 4 MHz.
+	// FIXME: the game syncs to SARS once at boot, then reads its five
+	// channels back to back without checking it: each frame starts about
+	// 6.6 us after the previous conversion started, so 41 clocks need
+	// 6.2 MHz or more. The real CPU is probably slower on this loop (the
+	// I/O wait states and branch penalties aren't modelled), or the board
+	// runs the chip faster than rated.
+	ADC1038(config, m_adc1038, 8'000'000);
 	m_adc1038->set_input_callback(FUNC(gticlub_state::adc1038_input_callback));
-	m_adc1038->set_gti_club_hack(true);
 
 	K056230(config, m_k056230);
 	m_k056230->irq_cb().set_inputline(m_maincpu, INPUT_LINE_IRQ2);
@@ -933,23 +1280,35 @@ void gticlub_state::gticlub(machine_config &config)
 	m_konppc->set_cgboard_type(konppc_device::CGBOARD_TYPE_GTICLUB);
 }
 
+void gticlub_wheel_state::gticlubw(machine_config &config)
+{
+	gticlub(config);
+
+	m_adc1038->set_input_callback(FUNC(gticlub_wheel_state::adc_input));
+}
+
 void thunderh_state::thunderh(machine_config &config)
 {
 	gticlub(config);
 
-	m_adc1038->set_gti_club_hack(false);
-
-	// TODO: replace K056230 from main gticlub config with a LANC tied to gn680 I/O board
-
 	M68000(config, m_gn680, 32_MHz_XTAL / 2); // 16MHz
 	m_gn680->set_addrmap(AS_PROGRAM, &thunderh_state::gn680_memmap);
+
+	TIMER(config, "gn680_led").configure_periodic(FUNC(thunderh_state::gn680_led_timer), attotime::from_hz(60)); // rate unknown
+
+	// the network connects the main board with the gun board
+	k056230_linked_device &lanc(K056230_LINKED(config.replace(), "k056230"));
+	lanc.irq_cb().set_inputline(m_maincpu, INPUT_LINE_IRQ2);
+	lanc.set_peer(m_gn680_lanc);
+
+	K056230_LINKED(config, m_gn680_lanc);
+	m_gn680_lanc->irq_cb().set_inputline(m_gn680, M68K_IRQ_3);
+	m_gn680_lanc->set_peer("k056230");
 }
 
 void gticlub_state::slrasslt(machine_config &config)
 {
 	gticlub(config);
-
-	m_adc1038->set_gti_club_hack(false);
 }
 
 void hangplt_state::hangplt(machine_config &config)
@@ -963,10 +1322,14 @@ void hangplt_state::hangplt(machine_config &config)
 	m_audiocpu->set_periodic_int(FUNC(hangplt_state::sound_irq), attotime::from_hz(33.8688_MHz_XTAL / 2 / 384 / 128)); // 344.5Hz (44100 / 128)
 
 	ADSP21062(config, m_dsp[0], 36_MHz_XTAL);
+	m_dsp[0]->enable_recompiler();
+	m_dsp[0]->set_dma_at_start(true);
 	m_dsp[0]->set_boot_mode(adsp21062_device::BOOT_MODE_EPROM);
 	m_dsp[0]->set_addrmap(AS_DATA, &hangplt_state::hangplt_sharc_map<0>);
 
 	ADSP21062(config, m_dsp[1], 36_MHz_XTAL);
+	m_dsp[1]->enable_recompiler();
+	m_dsp[1]->set_dma_at_start(true);
 	m_dsp[1]->set_boot_mode(adsp21062_device::BOOT_MODE_EPROM);
 	m_dsp[1]->set_addrmap(AS_DATA, &hangplt_state::hangplt_sharc_map<1>);
 
@@ -974,7 +1337,9 @@ void hangplt_state::hangplt(machine_config &config)
 
 	EEPROM_93C56_16BIT(config, "eeprom");
 
-	ADC1038(config, m_adc1038);
+	// HACK: out of spec (700 kHz to 4 MHz), the clock GTI Club needs
+	// FIXME: see the GTI Club configuration
+	ADC1038(config, m_adc1038, 8'000'000);
 	m_adc1038->set_input_callback(FUNC(hangplt_state::adc1038_input_callback));
 
 	K056230(config, m_k056230);
@@ -1022,6 +1387,10 @@ void hangplt_state::hangplt(machine_config &config)
 
 	K001604(config, m_k001604[1]);
 	m_k001604[1]->set_palette(m_palette[1]);
+
+	// the test grid only fits like this (the Voodoo's picture starts at 44)
+	for (auto &chip : m_k001604)
+		chip->set_left_edge(40);
 
 	K056800(config, m_k056800, 33.8688_MHz_XTAL / 2);
 	m_k056800->int_callback().set_inputline(m_audiocpu, M68K_IRQ_2);
@@ -1405,12 +1774,12 @@ void hangplt_state::init_hangpltu()
 
 /*************************************************************************/
 
-GAME( 1996, gticlub,    0,        gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver EAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 1996, gticlubu,   gticlub,  gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 1996, gticluba,   gticlub,  gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver AAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 1996, gticlubj,   gticlub,  gticlub,  gticlub,  gticlub_state,  empty_init,    ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 1997, thunderh,   0,        thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver EAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
-GAME( 1997, thunderhu,  thunderh, thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver UAA)", MACHINE_NOT_WORKING | MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 1996, gticlub,    0,        gticlubw, gticlub,  gticlub_wheel_state, empty_init, ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver EAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 1996, gticlubu,   gticlub,  gticlubw, gticlub,  gticlub_wheel_state, empty_init, ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 1996, gticluba,   gticlub,  gticlubw, gticlub,  gticlub_wheel_state, empty_init, ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver AAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 1996, gticlubj,   gticlub,  gticlubw, gticlub,  gticlub_wheel_state, empty_init, ROT0, "Konami", "GTI Club: Rally Cote D'Azur (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND | MACHINE_NODEVICE_LAN )
+GAME( 1997, thunderh,   0,        thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver EAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
+GAME( 1997, thunderhu,  thunderh, thunderh, thunderh, thunderh_state, empty_init,    ROT0, "Konami", "Operation Thunder Hurricane (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 GAME( 1997, slrasslt,   0,        slrasslt, slrasslt, gticlub_state,  empty_init,    ROT0, "Konami", "Solar Assault (ver UAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND ) // Based on Revised code
 GAME( 1997, slrassltj,  slrasslt, slrasslt, slrasslt, gticlub_state,  empty_init,    ROT0, "Konami", "Solar Assault Revised (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
 GAME( 1997, slrassltj1, slrasslt, slrasslt, slrasslt, gticlub_state,  empty_init,    ROT0, "Konami", "Solar Assault (ver JAA)", MACHINE_IMPERFECT_GRAPHICS | MACHINE_IMPERFECT_SOUND )
