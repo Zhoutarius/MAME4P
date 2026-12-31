@@ -8,6 +8,67 @@ Check out **[FORK.md](FORK.md) for full changes and credits**, how they were tes
 
 It isn't made or supported by the MAME team. Please don't report its faults to them. MAME is a registered trademark of Gregory Ember, and of course no games are included.
 
+## MAME 0.289 and MAME4P side by side
+
+Regular MAME 0.289 is on the left, MAME4P on the right. Both ran on the same M1 iMac.
+
+### Hydro Thunder and Offroad Thunder
+
+![Hydro Thunder](docs/showcase/hydro-thunder.jpg)
+![Offroad Thunder](docs/showcase/offroad-thunder.jpg)
+
+Regular MAME stops at a black screen before either game loads. In MAME4P, both can be played at full speed with sound.
+
+### Battle Tryst
+
+![Battle Tryst](docs/showcase/battle-tryst.jpg)
+
+Regular MAME goes black after the start-up test, because the game waits for an opening movie that never plays. MAME4P plays the movies, and the fights have their shadows and proper textures.
+
+### Racing Jam DX
+
+![Racing Jam DX](docs/showcase/racing-jam-dx.jpg)
+
+Regular MAME gets stuck in the graphics test. MAME4P starts the game, and all four race courses can be driven to the finish, with a working rear-view mirror and manual gears.
+
+### Cruis'n Exotica
+
+![Cruis'n Exotica](docs/showcase/cruisn-exotica.jpg)
+
+In regular MAME, the other cars are black shapes and nothing has light or shade. In MAME4P, the cars have their colours, light and shadows, and all eleven courses run at full speed.
+
+### Silent Scope 2
+
+![Silent Scope 2](docs/showcase/silent-scope-2.jpg)
+
+Regular MAME covers the sky and the river with noise and stripes, and puts black boxes behind the text. MAME4P shows the scene properly, and the scope moves twice as smoothly.
+
+### Hang Pilot
+
+![Hang Pilot](docs/showcase/hang-pilot.jpg)
+
+The night sky on the Medium course is plain white in regular MAME. MAME4P draws the clouds and the moon.
+
+### The Grid
+
+![The Grid](docs/showcase/the-grid.jpg)
+
+Regular MAME draws everything at the same flat brightness. MAME4P adds the light and shade of the real machine, on the characters and in the arenas.
+
+### Thrill Drive
+
+![Thrill Drive](docs/showcase/thrill-drive.jpg)
+
+The rear-view mirror is empty in regular MAME. It works in MAME4P, and the Japan and Europe courses can be chosen as well.
+
+### Psychic Force 2012
+
+There's no picture for this one, because the difference is speed and sound. Regular MAME runs it in silence at about 18% of full speed. MAME4P runs it at full speed with music, voices and effects.
+
+Some of these fixes build on work by the MAME team, TrickoUK and aderumier. [FORK.md](FORK.md) says who did what.
+
+---
+
 For those unaware of what MAME is:
 
 # MAME
