@@ -1324,7 +1324,9 @@ uint32_t chain_manager::update_screen_textures(uint32_t view, render_primitive *
 		const std::string screen_name = "screen" + screen_index;
 		const std::string palette_name = "palette" + screen_index;
 		const std::string &full_name = (needs_conversion || needs_adjust) ? source_name : screen_name;
-		if (texture && (texture->width() != tex_width || texture->height() != tex_height))
+		// The row length can change while the visible size stays the same (Lethal Enforcers II shortens its
+		// lines after start-up). The texture is as wide as a whole row, so it has to be made anew then too.
+		if (texture && (texture->width() != tex_width || texture->height() != tex_height || texture->rowpixels() != prim.m_rowpixels))
 		{
 			m_textures.remove_provider(full_name);
 			m_textures.remove_provider(palette_name);
