@@ -61,9 +61,23 @@ Regular MAME draws everything at the same flat brightness. MAME4P adds the light
 
 The rear-view mirror is empty in regular MAME. It works in MAME4P, and the Japan and Europe courses can be chosen as well.
 
-### Psychic Force 2012
+### Improved systems
 
-There's no picture for this one, because the difference is speed and sound. Regular MAME runs it in silence at about 18% of full speed. MAME4P runs it at full speed with music, voices and effects.
+- **Konami M2:** Battle Tryst, Tobe! Polystars, Heat of Eleven '98, Total Vice, Evil Night
+- **Konami Cobra:** Fighting Wu-Shu 2nd!, Racing Jam DX
+- **Konami NWK-TR:** Thrill Drive, Racing Jam, Racing Jam: Chapter II
+- **Konami GTI Club and related boards:** GTI Club, Solar Assault, Operation Thunder Hurricane, Hang Pilot, Winding Heat, Midnight Run, Jet Wave
+- **Konami Hornet:** Gradius IV, Silent Scope, Silent Scope 2, NBA Play By Play, Teraburst
+- **Konami GX:** Gokujou Parodius, Sexy Parodius, TwinBee Yahhoo!, Salamander 2, Lethal Enforcers II, Golfing Greats 2, Racin' Force
+- **Midway Quicksilver II:** Hydro Thunder, Offroad Thunder
+- **Midway Zeus:** Mortal Kombat 4, Invasion: The Abductors
+- **Midway Zeus 2:** Cruis'n Exotica, The Grid
+- **Taito Wolf:** Psychic Force 2012
+- **Taito F3:** RayForce, Darius Gaiden, Command War
+- **Taito's Zoom sound boards:** RayStorm, G-Darius Ver.2 and G-NET games
+- **Sega System 32:** Title Fight, Rad Mobile
+- **IGS PolyGame Master:** Knights of Valour, Knights of Valour Plus, Photo Y2K 2, Flash 3-in-1
+- **SNK Hyper Neo Geo 64:** Fatal Fury Wild Ambition, Buriki One, Xtreme Rally
 
 Some of these fixes build on work by the MAME team, TrickoUK and aderumier. [FORK.md](FORK.md) says who did what.
 
