@@ -45,7 +45,7 @@ What makes it fast, without any change to pictures or sound:
 
 Some M2 registers started with random values. They now start at zero, so every power-on is the same.
 
-### Good to know
+### Additional information:
 
 - Total Vice starts without blood and very quiet. Both are settings, not faults: in the test menu (F2), *Game Options > Violent Mode* is CLEAN, and *Sound Options > Volume* and *Gun Volume* are 4 out of about 30 (player 2's trigger raises them). Evil Night has *Game Options > Blood Color*, which starts as LIGHTNING.
 - Start changes the camera during a fight in Battle Tryst (first person, behind, from above). Its sound is mono by default: *Sound Options > Sound Output* in the test menu (F2). In Tobe! Polystars, items flash white, and the picture stands still while the control type is chosen after continuing. All of this is how the games were written.
@@ -108,7 +108,7 @@ This was checked against what the games ask for in all 12 stages of Fighting Wu-
 
 There is no documentation for the synthesiser (Ricoh RF5C400). The strength of its filter comes from a recording of the NWK-TR board, which has the same chip. Its reverb, and how notes start and fade out, come from one of the Hornet board (see *Konami Hornet* below). The speed of the chorus is still an estimate, and so is the volume of the effects compared to the music. The Spatializer 3D stereo effect of Racing Jam DX's cabinet is missing: it was only measured on the NWK-TR board. Apart from the NWK-TR and Hornet games, other games with this chip sound as before.
 
-### Good to know
+### Additional information:
 
 - Save states work, also after closing the program.
 - In fights, Button 1 is punch, 2 is kick and 4 is guard. Button 4 also confirms letters in the name entry, and is "SHOT1" in the test menu. The original cabinet had three buttons: guard, punch and kick.
@@ -167,7 +167,7 @@ In a window with sound, Thrill Drive's race runs at a steady 100% (210% without 
 
 The drawing commands of the recompiler and the interpreter were the same for the pictures that show the same moment, in all three games. 36,000 random pieces of DSP code gave the same results in both. A replay after loading a state can drift from the original run.
 
-### Good to know
+### Additional information:
 
 - Each game needs setting up once. Thrill Drive: press the test switch (F2) at the backup data errors. Racing Jam and Chapter II: press F2 at each of the two errors.
 - Both Racing Jam games only keep new records after a restart if *Course Record Saving* in *Game Options* is on. It is off by default. The rankings go by the total time of all laps.
@@ -188,7 +188,7 @@ What follows was written for this fork.
 - Operation Thunder Hurricane (`thunderh`) is played with two guns: mouse or lightgun, and the right mouse button throws bombs. It is no longer marked as not working. Its gun board (GN680) runs its own program now. Each gun has a camera that looks at two infrared lights at the cabinet, and the board works out from their picture where the gun points. MAME draws that picture for the place where the mouse is, and the two boards talk to each other through their network chips. The cameras have few lines, so MAME chooses the player's distance from the lights, within 10 percent, so that the result fits the mouse best: in 506 measured points it was off by one pixel at most nine times out of ten, and by four at worst.
 - Save states of GTI Club, Solar Assault, Operation Thunder Hurricane, Winding Heat, Midnight Run and Jet Wave contain whether the 3D picture is on, and text and backgrounds are drawn anew after loading. In a newly started program, a state of Solar Assault gave garbled characters and no 3D. The drawing fix also applies to Konami NWK-TR and Cobra.
 
-### Good to know
+### Additional information:
 
 - Solar Assault stops at *24G BAD* until its settings are initialised: hold the test switch (F2) while starting the game, until *EEPROM INITIALIZE COMPLETE* shows, release it, and restart the game if the check then stops at *22M BAD*.
 - Operation Thunder Hurricane shows no cursor, only the shots, which scatter by about 10 pixels around the aim. That is how the game was written. The exact aim is in the test menu (F2), *GUN SETTINGS*. It follows the mouse after about 8 pictures (0.13 seconds): the board looks at two pictures of the camera at a time and averages, and the game takes its time, too. With *DIP Switches > Controls: Joystick*, it is played with a joystick.
@@ -274,7 +274,7 @@ Measured on an M1 iMac without the frame limiter, window or sound output, from p
 
 With the scope held all the time, Silent Scope runs at 448% and Silent Scope 2 at 498%.
 
-### Good to know
+### Additional information:
 
 - Silent Scope and Silent Scope 2: aim with a mouse or lightgun, and hold *View Scope* (Left Alt or the right mouse button) to see the scope as a lens over the main screen. *Machine Configuration > Scope View* changes when it is shown. [aderumier] The red circle on the main screen sways around the point that you aim at. The games do that.
 - Silent Scope can also run on the board with the newer graphics chips, and Silent Scope 2 on the older one: `sscopevd2` and `sscope2vd1`. They need no other files.
@@ -351,7 +351,7 @@ The changes are in `ics2115.cpp`, so Virtua Bowling and Fearless Pinocchio have 
 - Text and background pieces that are placed by the chip are no longer drawn in the first column, in Photo Y2K 2 as well.
 - Not certain: the places of the four games on the selection screen (command 40) are FinalBurn Neo's, no original was found. The countdown is partly covered by the game on the right. Some places on the card tables could differ by a few pixels, as Happy 6-in-1 is another game. The older set `pgm3in1c100` wasn't available for a test.
 
-### Good to know
+### Additional information:
 
 - Not done: the timing of the sprite DMA and of interrupt 4, which MAME has changed since 0.289. White noise, which no game was seen to use.
 
@@ -378,7 +378,7 @@ A Pentium MMX PC with a 3dfx Voodoo and a sound board by Taito (`pf2012`). In MA
 - The effects processor, a Zoom ZFX-2, has no documentation and isn't emulated in MAME. MAME's notes call it the same as the TMS57002 of older boards, but it takes different instructions. Its instructions were worked out from the program that the game loads into it, and are listed in `zfx2.cpp`.
 - The music of the character select screen was compared with the original soundtrack: the same notes, tempo, pitch and stereo sides, the level follows it within 1 dB, and the width of the stereo image (mostly reverb and chorus) agrees within 1 dB on average. The soundtrack has more treble and less in the lower middle range. It isn't known whether that comes from the board or from the mastering.
 
-### Good to know
+### Additional information:
 
 - F2 opens the test menu at any time. Press it again before leaving the menu with the last entry, or it opens again.
 - **The sound is mono by default**, that is the game's factory setting. For stereo, choose the third entry (サウンド設定) in the test menu, then the third line (出力), and press right. The last line goes back; answer the question with button 1.
@@ -409,7 +409,7 @@ In MAME 0.289, the other cars are black shapes, nothing has light or shade, the 
 - **Speed.** Races run at 227 to 270% of full speed on an M1 iMac, measured without a window and frame limiter, and never below 208% in any second. In a window with the Metal renderer it is 190%, and at normal speed exactly 100%. A picture has up to about 6000 small surfaces; they are drawn in bundles by several threads. That gives the same pictures as one by one and is about half as fast again.
 - Saved states contain the light table.
 
-### Good to know
+### Additional information:
 
 - **The first start asks for the controls**, in small dark letters: hands off, wheel fully left, wheel fully right, gas fully down. Confirm each step with F2 while holding the control. After that, it isn't asked again.
 - If the wheel isn't turned in that step, the game accepts it anyway and then treats the smallest movement as full lock. Such a calibration is corrected at the next start.
@@ -431,7 +431,7 @@ In MAME, the game runs, but nothing has light or shade. Here it looks like the r
 - **No more lines through flat pictures** such as the title, and no dashes under "Insert Coins". Texts are sharp.
 - **Speed.** A match runs at 251% of full speed on an M1 iMac (without a window and frame limiter).
 
-### Good to know
+### Additional information:
 
 - **Not faults:** the match clock runs about 1.6 times as fast as a real one, on the real machine too (25.8 seconds in 16). When you stand with your back to a wall, the camera can slip behind it and see black. The thin line beside "Tower 1" in the lift is there on the real machine as well.
 - Controls: the arrow keys or the left stick walk; A and D, the right stick or the mouse turn. Fire is Space, jump left Ctrl, the super move left Option. The mouse has to be switched on in MAME. In MAME, turning is a hundred times too slow and shares the arrow keys with walking; both are changed here. The trackball's up and down does nothing in a match. A game costs two credits. Start skips the search for other machines.
@@ -448,7 +448,7 @@ In MAME, both games run, but nothing has light or shade. What is different here:
 - Checked against a film that shows a real Mortal Kombat 4 board next to MAME (YouTube 1sGbYLWFH5g). In the furnace arena, wall, skulls and floor have 0.75, 0.67 and 0.68 of the unlit brightness; the film gives about 0.76, 0.65 and 0.6 to 0.7. Invasion's light has double strength. This was measured in a film of a real cabinet (YouTube zJEaJstreOg, Chicago mission from 210 s): four surfaces need 1.85 to 2.15 times the strength of Mortal Kombat 4's rule.
 - **From official MAME** (d1e9f7db99, by JvM): the last line and the last column of the picture no longer freeze, and there are no green dots around Mortal Kombat 4's round timer.
 
-Good to know: only Mortal Kombat 4 version 3.0 and Invasion version 5.0 were tested. Version 1.0 of Mortal Kombat 4 uses other command numbers and may stay without light. Sound and the accuracy of the guns were not checked.
+Additional information: only Mortal Kombat 4 version 3.0 and Invasion version 5.0 were tested. Version 1.0 of Mortal Kombat 4 uses other command numbers and may stay without light. Sound and the accuracy of the guns were not checked.
 
 - **Invasion's last stage no longer freezes.** In the alien lab, the game stopped for good when an alien's shot broke one of the glass tanks. The game then credits a player who doesn't exist and reads a text from an address without memory, where MAME answers with ones for ever. The board's memory very probably repeats there; with that, the game finds an empty text and goes on. The game itself is unchanged.
 - **Complete small text.** Corners were rounded to every second pixel. In Invasion's small font, the letter I disappeared ("N T ATE AL EN SELF DESTRUCT?"), and other letters lost a column. Now they are rounded to single pixels.
@@ -501,7 +501,7 @@ These boards are PCs. In MAME 0.289, both games (`hydrthnd`, `offrthnd`) stop in
 - The disk image of Hydro Thunder says it has 255 heads. Its boot sector needs 128, which is what the BIOS makes of a real drive of this size, so MAME reports the drive the way a real one does. The image isn't changed. MAME calls both images bad dumps, but all their files are intact.
 - The processor has its real clock, 333 MHz; Hydro Thunder refuses anything below 320.
 
-### Good to know
+### Additional information:
 
 Both games:
 
