@@ -2,11 +2,13 @@
 
 # MAME4P
 
-MAME4P is an unofficial fork of MAME 0.289 for Macs with Apple silicon and macOS 15 or later. It improves the emulation of a number of arcade boards. **[FORK.md](FORK.md) lists all changes**, how they were tested, who they come from, and how to build the program.
+MAME4P is an unofficial fork of MAME 0.289 for Macs with Apple silicon and macOS 15 or later. Originally built to make Konami M2 emulation run at full speed, it has since been expanded upon to be a ARM-based Mac-focused fork of the emulator that's been built to run hard-to-emulate and sometimes outright broken games well on Apple silicon.
 
-It isn't made or supported by the MAME team. Please don't report its faults to them. MAME is a registered trademark of Gregory Ember. No games are included.
+Check out **[FORK.md](FORK.md) for full changes and credits**, how they were tested, who they come from, and how to build the program.
 
-What follows is the original description of MAME.
+It isn't made or supported by the MAME team. Please don't report its faults to them. MAME is a registered trademark of Gregory Ember, and of course no games are included.
+
+For those unaware of what MAME is:
 
 # MAME
 
