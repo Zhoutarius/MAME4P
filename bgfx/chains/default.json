@@ -18,7 +18,7 @@
 		{   "effect": "misc/blit",
 			"name": "Final Upscale",
 			"input": [
-				{ "sampler": "s_tex", "target": "temp" }
+				{ "sampler": "s_tex", "target": "temp", "user_filter": true }
 			],
 			"output": "output"
 		}

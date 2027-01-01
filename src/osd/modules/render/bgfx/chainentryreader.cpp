@@ -188,7 +188,10 @@ bgfx_chain_entry* chain_entry_reader::read_from_value(
 					return nullptr;
 				attachment = uint32_t(std::max(0, int(input["attachment"].GetDouble())));
 			}
-			auto* input_pair = new bgfx_input_pair(i, sampler, texture_name, texture_names, selection, chains, screen_index, attachment);
+			// "user_filter": sample without filtering while the user has bilinear filtering turned off.
+			if (!READER_CHECK(!input.HasMember("user_filter") || input["user_filter"].IsBool(), "%sinput[%u]: Value 'user_filter' must be a boolean\n", prefix, i)) return nullptr;
+			const bool user_filter = get_bool(input, "user_filter", false);
+			auto* input_pair = new bgfx_input_pair(i, sampler, texture_name, texture_names, selection, chains, screen_index, attachment, user_filter);
 			inputs.push_back(input_pair);
 		}
 	}

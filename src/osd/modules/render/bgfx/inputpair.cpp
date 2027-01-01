@@ -19,14 +19,17 @@
 #include "texture.h"
 #include "uniform.h"
 
+#include "modules/osdwindow.h"
+
 #include "../frontend/mame/ui/slider.h"
 
 #include "util/strformat.h"
 
 
-bgfx_input_pair::bgfx_input_pair(int index, std::string sampler, std::string texture, std::vector<std::string> available_textures, std::string selection, chain_manager& chains, uint32_t screen_index, uint32_t attachment)
+bgfx_input_pair::bgfx_input_pair(int index, std::string sampler, std::string texture, std::vector<std::string> available_textures, std::string selection, chain_manager& chains, uint32_t screen_index, uint32_t attachment, bool user_filter)
 	: m_index(index)
 	, m_attachment(attachment)
+	, m_user_filter(user_filter)
 	, m_sampler(sampler)
 	, m_texture(texture)
 	, m_available_textures(available_textures)
@@ -90,7 +93,12 @@ void bgfx_input_pair::bind(bgfx_effect *effect, const int32_t screen) const
 	}
 
 	// Colour attachment of a multi-attachment target; 0 (the default) is the ordinary single texture.
-	bgfx::setTexture(m_index, effect->uniform(m_sampler)->handle(), provider->texture(m_attachment));
+	// An input with "user_filter" follows MAME's bilinear filtering option. It is read for every frame,
+	// because a key can switch it while a game runs. UINT32_MAX means the texture's own flags.
+	uint32_t flags = UINT32_MAX;
+	if (m_user_filter && !video_config.filter)
+		flags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
+	bgfx::setTexture(m_index, effect->uniform(m_sampler)->handle(), provider->texture(m_attachment), flags);
 }
 
 int32_t bgfx_input_pair::texture_changed(int32_t id, std::string *str, int32_t newval)

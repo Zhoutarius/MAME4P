@@ -108,7 +108,7 @@ bgfx_screen_chains
     This dictates how to handle BGFX rendering on a per-display basis.  Possible
     choices include ``hlsl``, ``unfiltered``, and ``default``.
 
-    * ``default`` -- **default** bilinear filtered output
+    * ``default`` -- **default** output, bilinear filtered unless ``-nofilter`` is set
     * ``unfiltered`` -- nearest neighbor sampled output
     * ``hlsl`` -- display simulation through shaders
     * ``crt-geom`` -- lightweight CRT simulation
