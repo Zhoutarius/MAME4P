@@ -6,4 +6,4 @@ export CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-8G}
 export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
 # the netplay handshake compares this name: every player needs the same build
 exec nice -n 5 make -j$(sysctl -n hw.ncpu) TARGETOS=macosx OSD=sdl3 USE_LIBSDL=1 PYTHON_EXECUTABLE=python3 \
-	NEW_GIT_VERSION=release-1.0 OVERRIDE_CC="ccache clang" OVERRIDE_CXX="ccache clang++" "$@"
+	NEW_GIT_VERSION=release-1.1 OVERRIDE_CC="ccache clang" OVERRIDE_CXX="ccache clang++" "$@"

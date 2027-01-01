@@ -2327,6 +2327,7 @@ void i960_cpu_device::device_start()
 	save_item(NAME(m_stall_state.t1));
 	save_item(NAME(m_stall_state.t2));
 	save_item(NAME(m_stall_state.burst_mode));
+	save_item(NAME(m_stall_state.iswriteop));
 	save_item(NAME(m_irq_line_state));
 
 	state_add(I960_SAT,  "sat", m_SAT).formatstr("%08X");

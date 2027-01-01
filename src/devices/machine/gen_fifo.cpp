@@ -4,6 +4,8 @@
 #include "emu.h"
 #include "gen_fifo.h"
 
+#include <algorithm>
+
 template<typename T> generic_fifo_device_base<T>::generic_fifo_device_base(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock) :
 	device_t(mconfig, type, tag, owner, clock),
 	m_empty_cb(*this),
@@ -19,7 +21,10 @@ template<typename T> generic_fifo_device_base<T>::generic_fifo_device_base(const
 	m_sync_full(nullptr),
 	m_size(0),
 	m_empty_triggered(false),
-	m_full_triggered(false)
+	m_full_triggered(false),
+	m_saved_values{},
+	m_saved_count(0),
+	m_saved_extra_count(0)
 {
 }
 
@@ -52,9 +57,32 @@ template<typename T> void generic_fifo_device_base<T>::device_start()
 	m_sync_empty = timer_alloc(FUNC(generic_fifo_device_base<T>::sync_empty), this);
 	m_sync_full = timer_alloc(FUNC(generic_fifo_device_base<T>::sync_full), this);
 
-	// This is not saving the fifo, let's hope it's empty...
 	save_item(NAME(m_empty_triggered));
 	save_item(NAME(m_full_triggered));
+	save_item(NAME(m_saved_values));
+	save_item(NAME(m_saved_count));
+	save_item(NAME(m_saved_extra_count));
+}
+
+template<typename T> void generic_fifo_device_base<T>::device_pre_save()
+{
+	if(size() > SAVED_VALUES)
+		logerror("Too many values for the save state (%d)\n", size());
+
+	m_saved_count = std::min(m_values.size(), SAVED_VALUES);
+	m_saved_extra_count = std::min(m_extra_values.size(), SAVED_VALUES - m_saved_count);
+	std::fill(std::begin(m_saved_values), std::end(m_saved_values), T());
+	std::copy_n(m_values.begin(), m_saved_count, &m_saved_values[0]);
+	std::copy_n(m_extra_values.begin(), m_saved_extra_count, &m_saved_values[0] + m_saved_count);
+}
+
+template<typename T> void generic_fifo_device_base<T>::device_post_load()
+{
+	// The callbacks aren't called: what they control has its own saved state
+	size_t const count = std::min<size_t>(m_saved_count, SAVED_VALUES);
+	size_t const extra = std::min<size_t>(m_saved_extra_count, SAVED_VALUES - count);
+	m_values.assign(&m_saved_values[0], &m_saved_values[0] + count);
+	m_extra_values.assign(&m_saved_values[0] + count, &m_saved_values[0] + count + extra);
 }
 
 template<typename T> TIMER_CALLBACK_MEMBER(generic_fifo_device_base<T>::sync_empty)

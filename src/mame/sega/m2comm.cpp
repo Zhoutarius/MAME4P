@@ -168,6 +168,8 @@ Sega PC BD MODEL2 C-CRX COMMUNICATION 837-12839
 #include "emuopts.h"
 #include "m2comm.h"
 
+#include <algorithm>
+
 #define VERBOSE 0
 #include "logmacro.h"
 
@@ -222,6 +224,20 @@ m2comm_device::m2comm_device(const machine_config &mconfig, const char *tag, dev
 
 void m2comm_device::device_start()
 {
+	save_item(NAME(m_shared));
+	save_item(NAME(m_zfg));
+	save_item(NAME(m_cn));
+	save_item(NAME(m_fg));
+#ifdef M2COMM_SIMULATION
+	save_item(NAME(m_linkenable));
+	save_item(NAME(m_linktimer));
+	save_item(NAME(m_linkalive));
+	save_item(NAME(m_linkid));
+	save_item(NAME(m_linkcount));
+	save_item(NAME(m_zfg_delay));
+	save_item(NAME(m_loop_buffer));
+	save_item(NAME(m_loop_pending));
+#endif
 }
 
 //-------------------------------------------------
@@ -338,6 +354,47 @@ void m2comm_device::check_vint_irq()
 }
 
 #ifdef M2COMM_SIMULATION
+void m2comm_device::open_lines()
+{
+	// check rx socket
+	if (!m_line_rx)
+	{
+		osd_printf_verbose("M2COMM: listen on %s\n", m_localhost);
+		uint64_t filesize; // unused
+		osd_file::open(m_localhost, OPEN_FLAG_CREATE, m_line_rx, filesize);
+		m_line_seen = false;
+	}
+
+	// check tx socket
+	if (!m_line_tx)
+	{
+		osd_printf_verbose("M2COMM: connect to %s\n", m_remotehost);
+		uint64_t filesize; // unused
+		osd_file::open(m_remotehost, 0, m_line_tx, filesize);
+	}
+}
+
+// A frame that a single cabinet sent to itself. It's kept in case the state is saved
+// while the frame is on its way.
+void m2comm_device::loop_send()
+{
+	std::copy_n(&m_shared[0x2000], std::size(m_loop_buffer), &m_loop_buffer[0]);
+	m_loop_pending = true;
+}
+
+void m2comm_device::loop_receive()
+{
+	if (m_loop_pending)
+	{
+		int const frameSize = std::min<int>(m_shared[0x13] << 8 | m_shared[0x12], std::size(m_loop_buffer));
+		int const frameOffset = 0x2000 | m_shared[0x15] << 8 | m_shared[0x14];
+		for (int j = 0; j < frameSize; j++)
+			m_shared[(frameOffset + j) & 0x3fff] = m_loop_buffer[j];
+		m_zfg ^= 0x01;
+		m_loop_pending = false;
+	}
+}
+
 void m2comm_device::comm_tick()
 {
 	if (m_linkenable == 0x01)
@@ -369,21 +426,7 @@ void m2comm_device::comm_tick()
 			m_shared[2] = 0xff;
 			m_shared[3] = 0xff;
 
-			// check rx socket
-			if (!m_line_rx)
-			{
-				osd_printf_verbose("M2COMM: listen on %s\n", m_localhost);
-				uint64_t filesize; // unused
-				osd_file::open(m_localhost, OPEN_FLAG_CREATE, m_line_rx, filesize);
-			}
-
-			// check tx socket
-			if (!m_line_tx)
-			{
-				osd_printf_verbose("M2COMM: connect to %s\n", m_remotehost);
-				uint64_t filesize; // unused
-				osd_file::open(m_remotehost, 0, m_line_tx, filesize);
-			}
+			open_lines();
 
 			// if both sockets are there check ring
 			if (m_line_rx && m_line_tx)
@@ -498,6 +541,23 @@ void m2comm_device::comm_tick()
 			}
 		}
 
+		// the link of a save state, but this machine isn't connected (yet)
+		if (m_linkalive == 0x01 && !(m_line_rx && m_line_tx))
+		{
+			if (isMaster && m_linkcount <= 0x01)
+			{
+				// a single cabinet only gets back what it sends, that works without a connection
+				loop_receive();
+				loop_send();
+				m_zfg_delay = 0x02;
+				return;
+			}
+
+			open_lines();
+			if (!(m_line_rx && m_line_tx))
+				return;
+		}
+
 		// if link established
 		if (m_linkalive == 0x01)
 		{
@@ -517,6 +577,7 @@ void m2comm_device::comm_tick()
 							m_shared[frameOffset + j] = m_buffer0[1 + j];
 						}
 						m_zfg ^= 0x01;
+						m_loop_pending = false;
 						if (isSlave)
 							send_data(m_linkid, frameStart, frameSize, dataSize);
 						else if (isRelay)
@@ -548,6 +609,7 @@ void m2comm_device::comm_tick()
 			{
 				// update "ring buffer" if link established
 				send_data(m_linkid, frameStart, frameSize, dataSize);
+				loop_send();
 
 				// send vsync
 				m_buffer0[0] = 0xfc;
@@ -583,6 +645,12 @@ void m2comm_device::read_fg()
 		bool isSlave = (m_fg == 0x00 && m_shared[1] == 0x02);
 		bool isRelay = (m_fg == 0x00 && m_shared[1] == 0x00);
 
+		if (isMaster && m_linkcount <= 0x01 && !(m_line_rx && m_line_tx))
+		{
+			loop_receive();
+			return;
+		}
+
 		do
 		{
 			// try to read a message
@@ -599,6 +667,7 @@ void m2comm_device::read_fg()
 						m_shared[frameOffset + j] = m_buffer0[1 + j];
 					}
 					m_zfg ^= 0x01;
+					m_loop_pending = false;
 					if (isSlave)
 						send_data(m_linkid, frameStart, frameSize, dataSize);
 					else if (isRelay)
@@ -635,6 +704,8 @@ int m2comm_device::read_frame(int dataSize)
 	std::error_condition filerr = m_line_rx->read(m_buffer0, 0, dataSize, recv);
 	if (recv > 0)
 	{
+		m_line_seen = true;
+
 		// check if message complete
 		if (recv != dataSize)
 		{
@@ -662,7 +733,8 @@ int m2comm_device::read_frame(int dataSize)
 	}
 	else if (!filerr && recv == 0)
 	{
-		if (m_linkalive == 0x01)
+		// after loading a state, the connection may not be accepted yet
+		if (m_linkalive == 0x01 && m_line_seen)
 		{
 			osd_printf_verbose("M2COMM: rx connection lost\n");
 			m_linkalive = 0x02;

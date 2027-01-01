@@ -76,6 +76,8 @@ The rear-view mirror is empty in regular MAME. It works in MAME4P, and the Japan
 - **Taito F3:** RayForce, Darius Gaiden, Command War
 - **Taito's Zoom sound boards:** RayStorm, G-Darius Ver.2 and G-NET games
 - **Sega System 32:** Title Fight, Rad Mobile
+- **Sega Titan Video:** Columns '97, and save states in Radiant Silvergun, Cotton 2, Shienryu, Die Hard Arcade and others
+- **Sega Model 2:** save states in Virtua Fighter 2, Daytona USA, The House of the Dead and others; sound in Dead or Alive
 - **IGS PolyGame Master:** Knights of Valour, Knights of Valour Plus, Photo Y2K 2, Flash 3-in-1
 - **SNK Hyper Neo Geo 64:** Fatal Fury Wild Ambition, Buriki One, Xtreme Rally
 

@@ -11,6 +11,7 @@ cd "${0:A:h}"
 app=$out/MAME4P.app/Contents
 mkdir -p $app/MacOS $app/Resources $app/Frameworks
 cp mame4p $app/MacOS/mame4p
+strip -S $app/MacOS/mame4p 2>/dev/null # debug entries contain the build folder, and with it the user name
 cp $icon $app/Resources/MAME4P.icns
 for d in artwork bgfx ctrlr hash keymaps language plugins samples; do
 	rsync -a --exclude .DS_Store --exclude '*.po' --exclude '*.sh' $d $app/Resources/
@@ -42,8 +43,8 @@ cat > $app/Info.plist <<P
 	<key>CFBundleName</key><string>MAME4P</string>
 	<key>CFBundleDisplayName</key><string>MAME4P</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>1.0</string>
-	<key>CFBundleVersion</key><string>1.0</string>
+	<key>CFBundleShortVersionString</key><string>1.1</string>
+	<key>CFBundleVersion</key><string>1.1</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.arcade-games</string>
 	<key>LSMinimumSystemVersion</key><string>$minos</string>
 	<key>LSSupportsGameMode</key><true/>

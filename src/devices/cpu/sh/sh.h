@@ -63,6 +63,10 @@
 
 #define SH_FLAGS   (SH_M|SH_Q|SH_I|SH_S|SH_T)
 
+// Special meanings for the delay slot PC value.  Odd numbers were chosen because they're not valid otherwise.
+#define SH_OVRPC_NONE       0xffffffff  // We aren't in a delay slot, use desc->pc
+#define SH_OVRPC_DYNAMIC    0xfffffffd  // In the delay slot of a register-indirect branch, base is runtime m_sh2_state->target
+
 /* SR shift values */
 #define T_SHIFT 0
 #define S_SHIFT 1
@@ -177,6 +181,23 @@ protected:
 	};
 
 	class frontend;
+
+	// instructions that change the PC; in a delay slot they raise a slot illegal instruction
+	// exception instead of executing (SH-1/SH-2, vector 6)
+	// groups 0 and 4 are matched on the low six bits like the decoder does, so every encoding
+	// it treats as a delayed branch is caught
+	static constexpr bool is_slot_illegal(uint16_t opcode)
+	{
+		switch (opcode >> 12)
+		{
+		case 0x0: return ((opcode & 0x3f) == 0x03) || ((opcode & 0x3f) == 0x0b) || ((opcode & 0x3f) == 0x23) || ((opcode & 0x3f) == 0x2b); // BSRF, RTS, BRAF, RTE
+		case 0x4: return ((opcode & 0x3f) == 0x0b) || ((opcode & 0x3f) == 0x2b); // JSR, JMP
+		case 0x8: return BIT(opcode, 8) && BIT(opcode, 11); // BT, BF, BT/S, BF/S (0x89, 0x8b, 0x8d, 0x8f)
+		case 0xa: case 0xb: return true; // BRA, BSR
+		case 0xc: return ((opcode >> 8) & 0xf) == 0x3; // TRAPA
+		default: return false;
+		}
+	}
 	class opcode_desc;
 
 	sh_common_execution(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, endianness_t endianness, address_map_constructor internal);
@@ -408,7 +429,7 @@ public:
 	virtual bool generate_group_12_TRAPA(drcuml_block &block, compiler_state &compiler, const opcode_desc *desc, uint16_t opcode, int in_delay_slot, uint32_t ovrpc);
 
 
-	bool generate_opcode(drcuml_block &block, compiler_state &compiler, const opcode_desc *desc, uint32_t ovrpc);
+	virtual bool generate_opcode(drcuml_block &block, compiler_state &compiler, const opcode_desc *desc, uint32_t ovrpc);
 	virtual bool generate_group_0(drcuml_block &block, compiler_state &compiler, const opcode_desc *desc, uint16_t opcode, int in_delay_slot, uint32_t ovrpc);
 	bool generate_group_2(drcuml_block &block, compiler_state &compiler, const opcode_desc *desc, uint16_t opcode, int in_delay_slot, uint32_t ovrpc);
 	bool generate_group_3(drcuml_block &block, compiler_state &compiler, const opcode_desc *desc, uint16_t opcode, uint32_t ovrpc);
@@ -420,6 +441,7 @@ public:
 
 	void func_printf_probe();
 	void func_unimplemented();
+	void func_slot_illegal();
 	void func_MAC_W();
 	void func_MAC_L();
 	void func_DIV1();
@@ -456,6 +478,7 @@ public:
 protected:
 	// device_t implementation
 	virtual void device_start() override ATTR_COLD;
+	virtual void device_post_load() override;
 };
 
 #endif // MAME_CPU_SH_SH_H

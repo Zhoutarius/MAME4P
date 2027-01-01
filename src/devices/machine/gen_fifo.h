@@ -196,7 +196,14 @@ private:
 	// Notes whether the halting callbacks were triggered
 	bool m_empty_triggered, m_full_triggered;
 
+	// Copies of the two vectors for the save state, which needs a fixed size
+	static constexpr size_t SAVED_VALUES = 256;
+	T m_saved_values[SAVED_VALUES];
+	u32 m_saved_count, m_saved_extra_count;
+
 	virtual void device_start() override ATTR_COLD;
+	virtual void device_pre_save() override;
+	virtual void device_post_load() override;
 
 	TIMER_CALLBACK_MEMBER(sync_empty);
 	TIMER_CALLBACK_MEMBER(sync_full);

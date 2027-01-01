@@ -72,7 +72,14 @@ private:
 	uint8_t m_linkid = 0;
 	uint8_t m_linkcount = 0;
 	uint8_t m_zfg_delay = 0;
+	bool m_line_seen = false; // something was received since the connection was opened (not saved)
 
+	uint8_t m_loop_buffer[0xe00]{};
+	bool m_loop_pending = false;
+
+	void open_lines();
+	void loop_send();
+	void loop_receive();
 	void comm_tick();
 	void read_fg();
 	int read_frame(int dataSize);

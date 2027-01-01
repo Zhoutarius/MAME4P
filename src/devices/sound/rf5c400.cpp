@@ -67,10 +67,10 @@
         0x2b        level (0x1000 = 1)
         0x32        low-pass filter in front of the reverb, 0 to 7, for each of
                     its two poles
-        0x27        level of the chorus in the reverb.  This doesn't go through
-                    the filters, it makes a few echoes of its own.  Those on
-                    the left are of the sound plus the chorus, those on the
-                    right of the sound minus the chorus.
+        0x27        level of the chorus in the reverb
+      The chorus also makes a few echoes of its own, with a constant level.
+      Those on the left are of the sound plus the chorus, those on the right of
+      the sound minus the chorus.
       TODO: only the first two types were measured.  The two delays probably
       have feedback of their own.
 */
@@ -701,6 +701,7 @@ void rf5c400_device::render_effects(int samples, float *left, float *right, floa
 			{ { 1612, 2.00f }, { 2196, 2.48f }, { 3346, 3.84f } },
 			{ { 1918, 1.44f }, { 2295, 2.40f }, { 2904, 5.36f } } };
 	static constexpr float ECHO_FEEDBACK = -0.16f;
+	static constexpr float ECHO_SEND = 1.0f / 32.0f; // constant, measured with 0x27 at 0xe0 and 0x6e0
 
 	static constexpr struct { uint16_t length; float level; } ALLPASS[2] = { { 974, 0.7f }, { 1219, 0.6f } };
 	static constexpr struct { uint16_t length, output[2]; } COMB[COMBS] = {
@@ -728,7 +729,7 @@ void rf5c400_device::render_effects(int samples, float *left, float *right, floa
 		right[i] += out[1] * chorus_level;
 
 		// low-pass filters in front of the reverb
-		float const input[3] = { (chorus[i] + out[1]) * chorus_to_reverb, (chorus[i] - out[0]) * chorus_to_reverb, reverb[i] };
+		float const input[3] = { (chorus[i] + out[1]) * ECHO_SEND, (chorus[i] - out[0]) * ECHO_SEND, reverb[i] + ((out[0] + out[1]) * 0.5f * chorus_to_reverb) };
 		for (int j = 0; j < 3; j++)
 		{
 			m_reverb_input[j][0] += (input[j] - m_reverb_input[j][0]) * m_reverb_prefilter[0];

@@ -220,6 +220,62 @@ void mb86235_device::device_start()
 
 	m_core->fp0 = 0.0f;
 	save_pointer(NAME(m_core->pr), 24);
+	save_item(NAME(m_core->pc));
+	save_item(NAME(m_core->delay_pc));
+	save_item(NAME(m_core->ppc));
+	save_item(NAME(m_core->aa));
+	save_item(NAME(m_core->ab));
+	save_item(NAME(m_core->ma));
+	save_item(NAME(m_core->mb));
+	save_item(NAME(m_core->ar));
+	save_item(NAME(m_core->sp));
+	save_item(NAME(m_core->eb));
+	save_item(NAME(m_core->eo));
+	save_item(NAME(m_core->rpc));
+	save_item(NAME(m_core->lpc));
+	save_item(NAME(m_core->prp));
+	save_item(NAME(m_core->pwp));
+	save_item(NAME(m_core->mod));
+	save_item(NAME(m_core->flags.az));
+	save_item(NAME(m_core->flags.an));
+	save_item(NAME(m_core->flags.av));
+	save_item(NAME(m_core->flags.au));
+	save_item(NAME(m_core->flags.ad));
+	save_item(NAME(m_core->flags.zc));
+	save_item(NAME(m_core->flags.il));
+	save_item(NAME(m_core->flags.nr));
+	save_item(NAME(m_core->flags.zd));
+	save_item(NAME(m_core->flags.mn));
+	save_item(NAME(m_core->flags.mz));
+	save_item(NAME(m_core->flags.mv));
+	save_item(NAME(m_core->flags.mu));
+	save_item(NAME(m_core->flags.md));
+	save_item(NAME(m_core->st));
+	save_item(NAME(m_core->icount));
+	save_item(NAME(m_core->arg0));
+	save_item(NAME(m_core->arg1));
+	save_item(NAME(m_core->arg2));
+	save_item(NAME(m_core->arg3));
+	save_item(NAME(m_core->arg64));
+	save_item(NAME(m_core->pcp));
+	save_item(NAME(m_core->pcs));
+	save_item(NAME(m_core->jmpdest));
+	save_item(NAME(m_core->alutemp));
+	save_item(NAME(m_core->multemp));
+	save_item(NAME(m_core->condtemp));
+	save_item(NAME(m_core->pdr));
+	save_item(NAME(m_core->ddr));
+	save_item(NAME(m_core->delay_slot));
+	save_item(NAME(m_core->cur_fifo_state.pc));
+	save_item(NAME(m_core->cur_fifo_state.has_stalled));
+}
+
+void mb86235_device::device_post_load()
+{
+#if ENABLE_DRC
+	// the program may differ from what was recompiled before loading
+	flush_cache();
+#endif
 }
 
 void mb86235_device::device_reset()

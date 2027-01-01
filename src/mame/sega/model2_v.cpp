@@ -296,6 +296,18 @@ void model2_state::raster_init(memory_region *texture_rom)
 	save_item(NAME(m_raster->center_sel));
 	save_item(NAME(m_raster->texture_ram));
 	save_item(NAME(m_raster->log_ram));
+	save_item(NAME(m_raster->cur_window));
+	for (int i = 0; i < 4; i++)
+	{
+		for (int j = 0; j < 4; j++)
+		{
+			plane &p = m_raster->clip_plane[i][j];
+			save_item(NAME(p.normal.x), i * 4 + j);
+			save_item(NAME(p.normal.y), i * 4 + j);
+			save_item(NAME(p.normal.p), i * 4 + j);
+			save_item(NAME(p.distance), i * 4 + j);
+		}
+	}
 }
 
 /*******************************************
@@ -994,6 +1006,20 @@ void model2_state::geo_init(memory_region *polygon_rom)
 	save_item(NAME(m_geo->coef_table));
 	save_item(NAME(m_geo->polygon_ram0));
 	save_item(NAME(m_geo->polygon_ram1));
+	save_item(NAME(m_geo->focus.x));
+	save_item(NAME(m_geo->focus.y));
+	save_item(NAME(m_geo->focus.p));
+	save_item(NAME(m_geo->light.x));
+	save_item(NAME(m_geo->light.y));
+	save_item(NAME(m_geo->light.p));
+	for (int i = 0; i < 32; i++)
+	{
+		texture_parameter &t = m_geo->texture_parameters[i];
+		save_item(NAME(t.diffuse), i);
+		save_item(NAME(t.ambient), i);
+		save_item(NAME(t.specular_control), i);
+		save_item(NAME(t.specular_scale), i);
+	}
 }
 
 /*******************************************
@@ -2398,6 +2424,9 @@ void model2_state::video_start()
 	save_item(NAME(m_render_unk));
 	save_item(NAME(m_render_mode));
 	save_item(NAME(m_render_done));
+	save_item(NAME(m_crtc_xoffset));
+	save_item(NAME(m_crtc_yoffset));
+	save_item(NAME(m_renderer->destmap()));
 	save_pointer(NAME(m_palram), 0x4000/2);
 	save_pointer(NAME(m_colorxlat), 0xc000/2);
 	save_pointer(NAME(m_lumaram), 0x8000);

@@ -158,6 +158,7 @@ void mb86233_device::device_start()
 	save_item(NAME(m_gpio1));
 	save_item(NAME(m_gpio2));
 	save_item(NAME(m_gpio3));
+	save_item(NAME(m_stall));
 
 	save_item(NAME(m_alu_stmask));
 	save_item(NAME(m_alu_stset));

@@ -1,12 +1,19 @@
 # MAME4P
 
-MAME 0.289 for macOS, with emulation improvements for Konami M2, Konami Cobra, Konami NWK-TR, Konami GTI Club, Konami Hornet, Konami GX, SNK Hyper Neo Geo 64, Taito Wolf, Taito F3, Sega System 32, IGS PolyGame Master, Cruis'n Exotica, The Grid, Midway Quicksilver II and four more games, and some features from other forks.
+MAME 0.289 for macOS, with emulation improvements for Konami M2, Konami Cobra, Konami NWK-TR, Konami GTI Club, Konami Hornet, Konami GX, SNK Hyper Neo Geo 64, Taito Wolf, Taito F3, Sega System 32, Sega Titan Video, Sega Model 2, IGS PolyGame Master, Cruis'n Exotica, The Grid, Midway Quicksilver II and four more games, and some features from other forks.
 
 Build with `./build-mac.sh` (needs `brew install sdl3 sdl3_ttf ccache`). The result is `./mame4p`; its settings file is `mame4p.ini`. The VecBeam documents in `docs/vecbeammame` call that file `vbmame.ini`.
 
-This is Release 1.0, the first public release. The program calls itself *MAME4P Release 1.0 (0.289-based)*.
+This is Release 1.1. The program calls itself *MAME4P Release 1.1 (0.289-based)*. For netplay, all players need the same release.
 
 `./package-mac.sh folder icon.icns` makes the folder for a release from the finished build: `MAME4P.app`, with SDL and all data files inside, and the licences. Started from the Finder, the application keeps its settings, saves and `roms` folder in `~/Library/Application Support/mame4p`. Started from a command line, it uses the current folder as MAME usually does.
+
+## New in Release 1.1
+
+- **Gradius IV:** the music at the beginning of the first stage is no longer drowned in echo. See *Konami Hornet*.
+- **Sega Titan Video:** newer emulation from official MAME. Columns '97 has sound. Save states work. See *Sega Titan Video*.
+- **Sega Model 2:** save states work, and Dead or Alive's sound is no longer broken. See *Sega Model 2*.
+- Save states of Titan Video and Model 2 games from Release 1.0 can't be used. They didn't work there either.
 
 ## Konami M2
 
@@ -258,6 +265,7 @@ The board of Gradius IV: Fukkatsu (`gradius4`), NBA Play By Play (`nbapbp`), Ter
 - **The reverb is built like the real chip's.** In the recording, the difference of the two channels answers the sum of both with a pattern of echoes. It comes apart into a delay, two all-pass filters and four feedback loops, with one tap for either channel. Without them, only noise is left. MAME has no reverb here.
 - The chorus is added to the right channel and subtracted from the left one. Notes start and fade out exponentially, with the speed that was measured. The filter has its resonance, which Gradius IV uses in the music of its demo.
 - In the first minute of Gradius IV (a jingle, the title music and the demo), both the sum and the difference of the two channels are within 1 to 2.5 dB of the recording on average, in eight parts of the spectrum and in steps of a few tenths of a second. The treble used to be up to 20 dB too strong, and there was hardly any stereo effect.
+- The chorus makes a few echoes of its own, with a constant level, and one setting (register 0x27) sends the chorus into the reverb. Release 1.0 took that setting for the level of the echoes. Gradius IV turns it up almost eightfold in the opening of the first stage, where the echoes then were louder than the music. Checked with [a recording of an arcade machine](https://www.youtube.com/watch?v=q-zEAYRuWlg): the echoes now have the strength they have there (0.03 of the chorus, 0.52 in Release 1.0).
 - What isn't certain: the echoes were only measured for two of the six reverb types, *Room* and *Hall 1*. The others only differ in one register, which was the length of the delay for these two. The speed of the chorus is an estimate.
 
 ### Speed
@@ -630,6 +638,29 @@ A loaded state goes on with exactly the same pictures as without loading. All fo
 ### Processor fixes
 
 Two later changes of official MAME to the NEC V60/V70 processor were taken over: ab6dc71236 by Damian Rogers (a leftover flag that could crash the emulator, a special case in the LDPR instruction, names in the disassembler) and a40c1f0619 by hap (interrupts read past the end of a table). The processor is also used by Sega Model 1, Jaleco Mega System 32 and Seta SSV. Seventeen games with it were run for 90 seconds each with and without these changes: every picture compared is identical and the speed is the same. In Virtua Racing, the run after loading a state differs slightly from the original run.
+
+## Sega Titan Video
+
+MAME4P takes over the Titan Video (ST-V) and Saturn code of official MAME from December 2026, which is a good four months newer than 0.289: `stv.cpp`, `saturn*.cpp`, `sat_console.cpp`, `smpc.cpp`, the sound chip (`scsp.cpp`), the geometry processor (`scudsp.cpp`), the SH-2 processor and the 315-5838 protection chips. Mostly by Angelo Salese, R. Belmont, Peter Wilhelmsen, Matt and zanac.
+
+- Columns '97 has sound. MAME 0.289 is silent there.
+- The set `sandor` is called `sandr`, as in official MAME.
+- The effects of the sound chip no longer overflow. Dead or Alive (Sega Model 2) has proper sound, and the reverb in Virtua Fighter 2 and Pebble Beach is quieter.
+
+Written for this fork: save states. After loading one in MAME 0.289, the games read the wrong program from the cartridge and stop, because MAME copies the cartridge's ROM into place when the game selects it, and doesn't do so again after loading. MAME4P does. It also saves the pictures of the sprite chip and many smaller values that were missing. 13 games were saved at two points in play and loaded in a fresh start: twenty seconds later, every picture compared is the same as without loading, pixel for pixel.
+
+Games with an SH-2, SH-3 or SH-4 processor on other boards (Psikyo, Cave, Kaneko, Data East, Naomi) use the same code. In short runs they play as before.
+
+Open:
+
+- Columns '97: after about two minutes in one scene, a hum grows until it covers the music. The reverb program of the game has an echo loop with a gain of 1.02, so the real chip must do something that isn't known here. Official MAME has the same fault.
+- DecAthlete and its relatives use the new protection chip code, but weren't tested.
+
+## Sega Model 2
+
+Written for this fork: save states. After loading one in MAME 0.289, the games stand still and lose textures and 3D objects. The main processor and the 3D coprocessor talk through two queues that weren't saved, so each waited for the other. They are saved now, like the coprocessor's registers, the light and texture settings, the last 3D picture, the bank of sound samples and the link board.
+
+16 games were saved by script, loaded in a fresh start, and played on with the same controls for 20 seconds. Fourteen show the same pictures as without loading. Rail Chase 2 and Zero Gunner play on correctly, but drift apart by a picture or so after a while. Not tested: loading a state while two cabinets are linked, and Model 1, which uses the same queues.
 
 ## Taito F3
 
