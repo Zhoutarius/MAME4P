@@ -1,12 +1,17 @@
 # MAME4P
 
-MAME 0.289 for macOS, with emulation improvements for Konami M2, Konami Cobra, Konami NWK-TR, Konami GTI Club, Konami Hornet, Konami GX, SNK Hyper Neo Geo 64, Taito Wolf, Taito F3, Sega System 32, Sega Titan Video, Sega Model 2, IGS PolyGame Master, Cruis'n Exotica, The Grid, Midway Quicksilver II and four more games, and some features from other forks.
+MAME 0.289 for macOS, with emulation improvements for Konami M2, Konami Cobra, Konami NWK-TR, Konami GTI Club, Konami Hornet, Konami GX, SNK Hyper Neo Geo 64, Taito Wolf, Taito F3, Sega System 32, Sega Titan Video, Sega Model 2, IGS PolyGame Master, IGS PGM3, Cruis'n Exotica, The Grid, Midway Quicksilver II and four more games, and some features from other forks.
 
 Build with `./build-mac.sh` (needs `brew install sdl3 sdl3_ttf ccache`). The result is `./mame4p`; its settings file is `mame4p.ini`. The VecBeam documents in `docs/vecbeammame` call that file `vbmame.ini`.
 
-This is Release 1.1. The program calls itself *MAME4P Release 1.1 (0.289-based)*. For netplay, all players need the same release.
+This is Release 1.2. The program calls itself *MAME4P Release 1.2 (0.289-based)*. For netplay, all players need the same release.
 
 `./package-mac.sh folder icon.icns` makes the folder for a release from the finished build: `MAME4P.app`, with SDL and all data files inside, and the licences. Started from the Finder, the application keeps its settings, saves and `roms` folder in `~/Library/Application Support/mame4p`. Started from a command line, it uses the current folder as MAME usually does.
+
+## New in Release 1.2
+
+- **IGS PGM3:** Knights of Valour 3 HD can be played at full speed on an M1, with sound, the intro film and save states. See *IGS PGM3*.
+- **Save states:** games with a lot of memory save and load much faster. See *Other features*.
 
 ## New in Release 1.1
 
@@ -363,6 +368,46 @@ The changes are in `ics2115.cpp`, so Virtua Bowling and Fearless Pinocchio have 
 
 - Not done: the timing of the sprite DMA and of interrupt 4, which MAME has changed since 0.289. White noise, which no game was seen to use.
 
+## IGS PGM3 (Knights of Valour 3 HD)
+
+This is new in Release 1.2. MAME 0.289 only has a skeleton of this board, with a black picture. Official MAME got a working driver in November 2026, by Peter Wilhelmsen and others, which this work is based on. Its author gave a speed of 4 to 10%.
+
+The board is a small Linux computer: an ARM1176 processor with 2 GB of memory, a Mali-200 graphics chip, and a chip for H.264 films. The game is on an SD card.
+
+### What was taken over
+
+The driver `pgm3.cpp` with the parts of the IGS38 chip (`igs38_*.hxx`), the graphics chip (`mali200`), the film chip (`hantro_g1`), the DMA controller (`pl080`), the clock (`s35390a`), the HDMI transmitter (`cat6613`), corrections to the interrupt controller (`vic_pl192`), and the ARM11 processor with its recompiler. [Peter Wilhelmsen, R. Belmont, David Haywood and others, official MAME]
+
+- The processor is a device of its own here: `src/devices/cpu/arm11`. Official MAME changed the ARM7 code for it, which hundreds of other games use. In this fork, those games keep the code that they had.
+- The set needs the two ROMs, the card image, and `iomcu.key`, the 16-byte key of the controls' processor (CRC 736d4d54). `fram_clear.bin`, the settings memory of a real board, isn't needed: an empty one gets what the game's own *System Reset* writes, with the factory rankings.
+
+### Speed
+
+On the M1 iMac, without a window:
+
+| | |
+| --- | --- |
+| Start-up and loading, 64 seconds | 102% on average, slowest second 24% |
+| Intro film | 186% |
+| Demo, 150 seconds with several fights | 218% on average, slowest second 144% |
+| Play in stage 1 | about 215% |
+
+In a window with sound, the game ran at 100%. In about 40 seconds, the sound broke off twice for a moment: when Start was pressed, and once in the film. The first two seconds after loading a state stutter, as the whole program is translated anew.
+
+- **Graphics.** All processor cores draw, each one tile after the other, and the game's program goes on in the meantime. Shaders are translated into operations on whole tiles, the part of a texture that a tile needs is read once, and a sprite's palette once per picture. One core needs 5 to 8 ns per pixel, with Apple's vector instructions. The pictures are those of the official code, to the last bit.
+- **Recompiler.** Translated addresses are kept until the game's Linux discards them, loads and stores take the short way in nearly all cases, and floating-point and media instructions no longer end a piece of code. Code at an address that another program had used before was translated up to 68,000 times per second in some moments; that is fixed.
+- **Waiting.** The game keeps asking Linux for the time until the next picture is due. Each of these questions now takes the 10 µs that a real processor needs for it.
+- **Film.** macOS decodes the intro. Official MAME needs Cisco's OpenH264 library for it, which has to be installed separately.
+- **Card.** Data from the card is decrypted with tables and moved in words.
+
+### Additional information:
+
+- The processor runs at 944 MHz, the clock that Linux works out from the board's registers, and instructions take the time in ARM's documents. Memory has no waiting time. The graphics chip draws one pixel per clock (200 MHz), but never longer than 4 ms per picture. With this, fights have 50 new pictures per second. There was no recording of a real board to compare it with, so that number could be different.
+- Two faults of the official processor code are fixed: signed 16-bit loads from odd addresses, and loads and stores with user rights (`LDRT`, `STRT`) in the recompiler.
+- A state has about 700 MB, as it holds the memory of the board. Saving takes 2.6 seconds and loading 1.2 (see *Other features*).
+- The DIP switch for 800x600 only changes the picture while Linux starts. The game goes back to 1280x720 by itself.
+- Not tested: controls connected by JVS, the four older versions (`kov3hd101` to `kov3hd104`), and Intel Macs, where the drawing has to do without the vector instructions (the code for that was tested on the M1).
+
 ## Taito Wolf (Psychic Force 2012)
 
 A Pentium MMX PC with a 3dfx Voodoo and a sound board by Taito (`pf2012`). In MAME it has no sound and runs at about a sixth of full speed. Here it can be played to the end, and is no longer marked as not working. What isn't credited was written for this fork.
@@ -565,6 +610,7 @@ Offroad Thunder:
 - Games with an ATA hard disk or memory card (the two above, Konami Cobra, Killer Instinct, the G-NET games and others) no longer wait for the Mac's drive while they load. A second thread reads and unpacks what the game asks for, and the next megabyte. While the game loads nothing, it also reads the rest of the image once, if it is smaller than 2 GB, so that everything comes from the Mac's memory from then on. The game itself notices nothing of this: Hydro Thunder and Offroad Thunder gave the same pictures from a slow external drive and from the internal one.
 - About 15 seconds after the start, games stood still once for 25 to 100 ms, which could interrupt the sound: macOS saved the state of MAME's windows, to open them again after a restart of the computer. MAME makes no use of that, so it is turned off.
 - Once in the first seconds after a start, macOS hands out no picture buffers for about a second. Every game stopped for that long, with a gap in the sound. Now only the picture stands still for that moment.
+- States of games with a lot of memory are saved and loaded by all processor cores. Knights of Valour 3 HD would take 34 seconds to save, and takes 2.6. Mushihime-Sama takes 0.07 seconds instead of 1.26, and Fighting Wu-Shu 2nd! 0.1 instead of 0.54. This concerns states of 64 MB and more before packing. The files are a little larger, have the same format, and older versions can read them.
 - Rollback netplay: `-netplay_host <port>` and `-netplay_join <host:port or room code>`. Every player needs the same release of MAME4P. PlayStation-based boards and the Konami M2 may lose sync. [coinmates]
 
 Joining by room code uses public BitTorrent trackers and STUN servers, which see your IP address.
@@ -602,6 +648,8 @@ The scope's new pictures were counted for nine seconds in the first mission of b
 **IGS PolyGame Master.** A script played 23 PGM games for 90 seconds each, and Virtua Bowling and Fearless Pinocchio. The intros of Knights of Valour and Knights of Valour 2 were compared with recordings of a real board (YouTube S9_RasQXjNs and uGVSDOCxjb4, the first one runs 1.8% too fast). Four games went on with the same sound after loading a state. The two exits and the fire sword were checked by the values the game gets from the protection chip, the rooms themselves weren't played.
 
 A script played 21 stages of Flash 3-in-1's spot the difference game, and both card games for about six minutes each with random input. The combined mode was only started. A loaded state went on exactly like the original.
+
+**IGS PGM3.** A script played Knights of Valour 3 HD from power-on for 226 seconds: loading, film, demo, coins, instructions, mode, character and stage selection, and the first fights. Two such runs were the same in all 13,560 pictures and the whole sound. States saved in the film, in the demo, in the menus and in a fight went on with exactly the same pictures and sound in a new program. A second player joined, and the service menu, the income pages and the factory reset were used. About 1,700 drawing jobs, two for each picture, were also done by the official drawing code, without a difference in a single byte. The recompiler was compared with the interpreter in 13,000 random programs, which don't cover Thumb code. Only the first stage was seen in play. Of other games, 31 that share the changed code gave the same pictures and sound as Release 1.1 for 40 to 95 seconds, among them games on PowerPC, SH-2, SH-3, SH-4, MIPS, x86 and ARM processors. 23 of them were also continued from states of Release 1.1, and the speed of six was measured: it's the same.
 
 **Taito Wolf and other Zoom boards.** A script played Psychic Force 2012 on its own: the story mode to the ending with two characters, the normal mode to the entry of the initials with two more, shorter games with four others, two players against each other, losing, continuing and running out of time. The best times are kept after switching off. All pages of the test menu were opened. After loading a state, the game continues like the original: of 76 million bytes, 11 differ after a second, and those are the address of the last floating-point instruction and a timer of the test itself. Three recordings of up to 170 seconds have no clipping, clicks or gaps.
 

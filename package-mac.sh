@@ -28,6 +28,7 @@ mkdir -p $out/Licences
 cp COPYING $out/Licences/MAME.txt
 cp -R docs/legal $out/Licences/legal
 cp ${sdl:h:h}/LICENSE.txt $out/Licences/SDL3.txt
+for d in 3rdparty/aes*; do cp $d/LICENSE $out/Licences/${d:t}.txt; done
 
 minos=$(otool -l mame4p | awk '/minos/ { print $2; exit }')
 cat > $app/Info.plist <<P
@@ -43,8 +44,8 @@ cat > $app/Info.plist <<P
 	<key>CFBundleName</key><string>MAME4P</string>
 	<key>CFBundleDisplayName</key><string>MAME4P</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>1.1</string>
-	<key>CFBundleVersion</key><string>1.1</string>
+	<key>CFBundleShortVersionString</key><string>1.2</string>
+	<key>CFBundleVersion</key><string>1.2</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.arcade-games</string>
 	<key>LSMinimumSystemVersion</key><string>$minos</string>
 	<key>LSSupportsGameMode</key><true/>

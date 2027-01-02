@@ -79,6 +79,7 @@ The rear-view mirror is empty in regular MAME. It works in MAME4P, and the Japan
 - **Sega Titan Video:** Columns '97, and save states in Radiant Silvergun, Cotton 2, Shienryu, Die Hard Arcade and others
 - **Sega Model 2:** save states in Virtua Fighter 2, Daytona USA, The House of the Dead and others; sound in Dead or Alive
 - **IGS PolyGame Master:** Knights of Valour, Knights of Valour Plus, Photo Y2K 2, Flash 3-in-1
+- **IGS PGM3:** Knights of Valour 3 HD
 - **SNK Hyper Neo Geo 64:** Fatal Fury Wild Ambition, Buriki One, Xtreme Rally
 
 Some of these fixes build on work by the MAME team, TrickoUK and aderumier. [FORK.md](FORK.md) says who did what.

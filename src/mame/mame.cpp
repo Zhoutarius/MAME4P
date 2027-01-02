@@ -16,7 +16,7 @@
 #define APPNAME                 "MAME4P"
 #define APPNAME_LOWER           "mame4p"
 #define CONFIGNAME              "mame4p"
-#define RELEASE                 "Release 1.1"
+#define RELEASE                 "Release 1.2"
 #define COPYRIGHT               "Copyright MAMEdev and Contributors\nhttps://mamedev.org"
 #define FORK_CREDITS            "Unofficial fork, with parts of VecBeamMAME, Coinmates and GroovyMAME"
 #define COPYRIGHT_INFO          "Copyright MAMEdev and contributors; unofficial fork"

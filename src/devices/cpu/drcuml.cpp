@@ -153,6 +153,7 @@ drcbe_interface::~drcbe_interface()
 
 drcuml_state::drcuml_state(device_t &device, drc_cache &cache, u32 flags, int modes, int addrbits, int ignorebits, u32 max_sequence_length)
 	: m_device(device)
+	, m_owned_cache()
 	, m_cache(cache)
 	, m_max_sequence_length(max_sequence_length)
 	, m_beintf(device.machine().options().drc_use_c()
@@ -167,6 +168,43 @@ drcuml_state::drcuml_state(device_t &device, drc_cache &cache, u32 flags, int mo
 {
 	if (m_umllog)
 		m_umllog->imbue(std::locale::classic());
+}
+
+drcuml_state::drcuml_state(device_t &device, std::size_t cache_bytes)
+	: m_device(device)
+	, m_owned_cache(std::make_unique<drc_cache>(cache_bytes))
+	, m_cache(*m_owned_cache)
+	, m_max_sequence_length(0)
+	, m_beintf()
+	, m_umllog()
+	, m_blocklist()
+	, m_handlelist()
+	, m_symlist()
+{
+}
+
+
+//-------------------------------------------------
+//  initialize - allocate the owned cache and
+//  create the back-end
+//-------------------------------------------------
+
+void drcuml_state::initialize(u32 flags, int modes, int addrbits, int ignorebits, u32 max_sequence_length)
+{
+	assert(m_owned_cache);
+	assert(!m_beintf);
+
+	m_max_sequence_length = max_sequence_length;
+	m_cache.allocate_cache(device().machine().options().drc_rwx());
+	m_beintf = device().machine().options().drc_use_c()
+			? drc::make_drcbe_c(*this, device(), m_cache, flags, modes, addrbits, ignorebits)
+			: drc::make_drcbe_native(*this, device(), m_cache, flags, modes, addrbits, ignorebits);
+
+	if (device().machine().options().drc_log_uml())
+	{
+		m_umllog.reset(new std::ofstream(uml_log_name(device())));
+		m_umllog->imbue(std::locale::classic());
+	}
 }
 
 

@@ -38,7 +38,7 @@ This driver needs a proper owner.
 
 #include "emu.h"
 
-#include "cpu/arm7/arm7.h"
+#include "cpu/arm11/arm11.h"
 #include "speaker.h"
 #include "screen.h"
 

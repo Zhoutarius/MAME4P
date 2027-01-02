@@ -74,8 +74,6 @@ DEFINE_DEVICE_TYPE(ARM7500,      arm7500_cpu_device,      "arm7500",      "ARM75
 DEFINE_DEVICE_TYPE(ARM9,         arm9_cpu_device,         "arm9",         "ARM9")
 DEFINE_DEVICE_TYPE(ARM920T,      arm920t_cpu_device,      "arm920t",      "ARM920T")
 DEFINE_DEVICE_TYPE(ARM946ES,     arm946es_cpu_device,     "arm946es",     "ARM946ES")
-DEFINE_DEVICE_TYPE(ARM11,        arm11_cpu_device,        "arm11",        "ARM11")
-DEFINE_DEVICE_TYPE(ARM1176JZF_S, arm1176jzf_s_cpu_device, "arm1176jzf_s", "ARM1176JZF-S")
 DEFINE_DEVICE_TYPE(PXA250,       pxa250_cpu_device,       "pxa250",       "Intel XScale PXA250")
 DEFINE_DEVICE_TYPE(PXA255,       pxa255_cpu_device,       "pxa255",       "Intel XScale PXA255")
 DEFINE_DEVICE_TYPE(PXA270,       pxa270_cpu_device,       "pxa270",       "Intel XScale PXA270")
@@ -232,30 +230,6 @@ arm946es_cpu_device::arm946es_cpu_device(const machine_config &mconfig, device_t
 arm946es_cpu_device::arm946es_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: arm946es_cpu_device(mconfig, ARM946ES, tag, owner, clock)
 {
-}
-
-arm11_cpu_device::arm11_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
-	: arm11_cpu_device(mconfig, ARM11, tag, owner, clock, 6, ARCHFLAG_T | ARCHFLAG_E | ARCHFLAG_K, ENDIANNESS_LITTLE)
-{
-}
-
-
-arm11_cpu_device::arm11_cpu_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, uint8_t archRev, uint32_t archFlags, endianness_t endianness)
-	: arm9_cpu_device(mconfig, type, tag, owner, clock, archRev, archFlags, endianness)
-{
-	uint32_t arch = ARM9_COPRO_ID_ARCH_V6;
-
-	m_copro_id = ARM9_COPRO_ID_MFR_ARM | arch | (0xB00 << 4);
-}
-
-arm1176jzf_s_cpu_device::arm1176jzf_s_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
-	: arm11_cpu_device(mconfig, ARM1176JZF_S, tag, owner, clock, 6, ARCHFLAG_T | ARCHFLAG_E | ARCHFLAG_K, ENDIANNESS_LITTLE)
-{
-	m_copro_id = ARM9_COPRO_ID_MFR_ARM
-			   | ARM9_COPRO_ID_SPEC_REV0
-			   | ARM9_COPRO_ID_ARCH_CPUID
-			   | ARM9_COPRO_ID_PART_ARM1176JZF_S
-			   | ARM9_COPRO_ID_STEP_ARM1176JZF_S_R0P7;
 }
 
 // unknown configuration, but uses MPU not MMU, so closer to ARM946ES
@@ -1171,12 +1145,6 @@ void arm7_cpu_device::device_reset()
 	}
 	std::fill(std::begin(m_dtlb_entry_index), std::end(m_dtlb_entry_index), 0);
 	std::fill(std::begin(m_itlb_entry_index), std::end(m_itlb_entry_index), 0);
-}
-
-void arm1176jzf_s_cpu_device::device_reset()
-{
-	arm7_cpu_device::device_reset();
-	m_control = 0x00050078;
 }
 
 void arm7_cpu_device::update_insn_prefetch(uint32_t curr_pc)
@@ -2263,45 +2231,6 @@ void arm7_cpu_device::arm7_dt_w_callback(uint32_t insn, uint32_t *prn)
 	{
 		m_pendingUnd = true;
 		update_irq_state();
-	}
-}
-
-uint32_t arm1176jzf_s_cpu_device::arm7_rt_r_callback(offs_t offset)
-{
-	uint32_t opcode = offset;
-	uint8_t crn = (opcode & INSN_COPRO_CREG) >> INSN_COPRO_CREG_SHIFT;
-	uint8_t op1 = (opcode & INSN_COPRO_OP1) >> INSN_COPRO_OP1_SHIFT;
-	uint8_t op2 = (opcode & INSN_COPRO_OP2)  >> INSN_COPRO_OP2_SHIFT;
-	uint8_t crm =  opcode & INSN_COPRO_OP3;
-	uint8_t cpnum = (opcode & INSN_COPRO_CPNUM) >> INSN_COPRO_CPNUM_SHIFT;
-	uint32_t data = 0;
-
-//  printf("arm7946: copro %d write %x to cReg %d op2 %d op3 %d (mask %08x)\n", cpnum, data, cReg, op2, op3, mem_mask);
-
-	if (cpnum == 15)
-	{
-		if(crn == 0 && op1 == 0 && crm == 0 && op2 == 0) data = 0x410FB767; //ARM1176JZF-S Main ID.
-		if(crn == 1 && op1 == 0 && crm == 0 && op2 == 0) data = m_control;
-	}
-
-	return data;
-}
-
-void arm1176jzf_s_cpu_device::arm7_rt_w_callback(offs_t offset, uint32_t data)
-{
-	uint32_t opcode = offset;
-	uint8_t crn = (opcode & INSN_COPRO_CREG) >> INSN_COPRO_CREG_SHIFT;
-	uint8_t op1 = (opcode & INSN_COPRO_OP1) >> INSN_COPRO_OP1_SHIFT;
-	uint8_t op2 = (opcode & INSN_COPRO_OP2)  >> INSN_COPRO_OP2_SHIFT;
-	uint8_t crm =  opcode & INSN_COPRO_OP3;
-	uint8_t cpnum = (opcode & INSN_COPRO_CPNUM) >> INSN_COPRO_CPNUM_SHIFT;
-
-//  printf("arm7946: copro %d write %x to cReg %d op2 %d op3 %d (mask %08x)\n", cpnum, data, cReg, op2, op3, mem_mask);
-
-	if (cpnum == 15)
-	{
-		LOGMASKED(LOG_COPRO_WRITES, "arm7_rt_w_callback: CP15 CRn %02x Op1 %02x CRm %02x Op2 %02x data %08x\n", crn, op1, crm, op2, data);
-		if(crn == 1 && op1 == 0 && crm == 0 && op2 == 0) m_control = data;
 	}
 }
 

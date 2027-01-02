@@ -13,7 +13,7 @@
 -- Dynamic recompiler objects
 --------------------------------------------------
 
-DRC_CPUS = { "ADSP21062", "DSP16", "DSPP", "E1", "MB86235", "MIPS3", "POWERPC", "SH", "SWP30", "UNSP" }
+DRC_CPUS = { "ADSP21062", "ARM11", "DSP16", "DSPP", "E1", "MB86235", "MIPS3", "POWERPC", "SH", "SWP30", "UNSP" }
 CPU_INCLUDE_DRC = false
 for i, v in ipairs(DRC_CPUS) do
 	if (CPUS[v]~=null) then
@@ -167,6 +167,7 @@ end
 --
 --@src/devices/cpu/arm/arm.h,CPUS["ARM"] = true
 --@src/devices/cpu/arm7/arm7.h,CPUS["ARM7"] = true
+--@src/devices/cpu/arm11/arm11.h,CPUS["ARM11"] = true
 --------------------------------------------------
 
 if CPUS["ARM"] then
@@ -205,6 +206,30 @@ end
 if opt_tool(CPUS, "ARM7") then
 	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/arm7/arm7dasm.cpp")
 	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/arm7/arm7dasm.h")
+end
+
+if CPUS["ARM11"] then
+	files {
+		MAME_DIR .. "src/devices/cpu/arm11/arm11.cpp",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11.h",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11drc.cpp",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11drcops.cpp",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11fe.cpp",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11fe.h",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11ops.cpp",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11thmb.cpp",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11core.h",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11core.hxx",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11help.h",
+		MAME_DIR .. "src/devices/cpu/arm11/arm11v6.hxx",
+		MAME_DIR .. "src/devices/cpu/arm11/arm1176.hxx",
+		MAME_DIR .. "src/devices/cpu/arm11/arm1176vfp.hxx",
+	}
+end
+
+if opt_tool(CPUS, "ARM11") then
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/arm11/arm11dasm.cpp")
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/arm11/arm11dasm.h")
 end
 
 --------------------------------------------------

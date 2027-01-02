@@ -261,6 +261,10 @@ if BASE_TARGETOS=="unix" then
 			"-framework QuartzCore",
 			"-framework OpenGL",
 			"-framework IOKit",
+			"-framework CoreFoundation",
+			"-framework CoreMedia",
+			"-framework CoreVideo",
+			"-framework VideoToolbox",
 		}
 
 

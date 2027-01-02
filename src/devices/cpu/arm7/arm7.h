@@ -438,29 +438,6 @@ private:
 	void RefreshDTCM();
 };
 
-class arm11_cpu_device : public arm9_cpu_device
-{
-public:
-	// construction/destruction
-	arm11_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
-
-protected:
-	arm11_cpu_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, uint8_t archRev, uint32_t archFlags, endianness_t endianness);
-};
-
-class arm1176jzf_s_cpu_device : public arm11_cpu_device
-{
-public:
-	// construction/destruction
-	arm1176jzf_s_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
-
-	virtual uint32_t arm7_rt_r_callback(offs_t offset) override;
-	virtual void arm7_rt_w_callback(offs_t offset, uint32_t data) override;
-
-protected:
-	virtual void device_reset() override ATTR_COLD;
-};
-
 class igs036_cpu_device : public arm946es_cpu_device
 {
 public:
@@ -511,8 +488,6 @@ DECLARE_DEVICE_TYPE(ARM7500,      arm7500_cpu_device)
 DECLARE_DEVICE_TYPE(ARM9,         arm9_cpu_device)
 DECLARE_DEVICE_TYPE(ARM920T,      arm920t_cpu_device)
 DECLARE_DEVICE_TYPE(ARM946ES,     arm946es_cpu_device)
-DECLARE_DEVICE_TYPE(ARM11,        arm11_cpu_device)
-DECLARE_DEVICE_TYPE(ARM1176JZF_S, arm1176jzf_s_cpu_device)
 DECLARE_DEVICE_TYPE(PXA250,       pxa250_cpu_device)
 DECLARE_DEVICE_TYPE(PXA255,       pxa255_cpu_device)
 DECLARE_DEVICE_TYPE(PXA270,       pxa270_cpu_device)

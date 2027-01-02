@@ -28,6 +28,10 @@ links {
 linkoptions {
 	"-framework QuartzCore",
 	"-framework OpenGL",
+	"-framework CoreFoundation",
+	"-framework CoreMedia",
+	"-framework CoreVideo",
+	"-framework VideoToolbox",
 }
 if os_version>=101100 then
 	linkoptions {

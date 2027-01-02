@@ -87,7 +87,16 @@ public:
 		return result;
 	}
 
-	template <typename T, typename... Params>
+	template <typename T> requires (std::is_unbounded_array_v<T>)
+	std::remove_extent_t<T> *alloc_near(std::size_t count)
+	{
+		using Elem = std::remove_extent_t<T>;
+		static_assert(std::is_trivially_constructible_v<Elem>);
+		static_assert(std::is_trivially_destructible_v<Elem>);
+		return reinterpret_cast<Elem *>(alloc_near(sizeof(Elem) * count, std::align_val_t(alignof(Elem))));
+	}
+
+	template <typename T, typename... Params> requires (!std::is_array_v<T>)
 	T *alloc_near(Params &&... args)
 	{
 		auto const result = reinterpret_cast<T *>(alloc_near(sizeof(T), std::align_val_t(alignof(T))));

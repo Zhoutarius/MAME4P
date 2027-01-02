@@ -31,6 +31,7 @@
 #include "util/ioprocs.h"
 #include "util/ioprocsfilter.h"
 #include "util/multibyte.h"
+#include "util/parallelzlib.h"
 
 
 //**************************************************************************
@@ -57,6 +58,9 @@ enum
 };
 
 #define STATE_MAGIC_NUM         "MAMESAVE"
+
+// states from this size on are packed by several threads
+constexpr size_t LARGE_STATE = 64 * 1024 * 1024;
 
 //**************************************************************************
 //  INITIALIZATION
@@ -272,10 +276,14 @@ void save_manager::dispatch_presave()
 save_error save_manager::write_file(util::core_file &file)
 {
 	util::write_stream::ptr writer;
+	std::unique_ptr<util::parallel_zlib_writer> packer;
+	bool large = false;
 	save_error err = do_write(
-			[] (size_t total_size) { return true; },
-			[&writer] (const void *data, size_t size)
+			[&large] (size_t total_size) { large = total_size >= LARGE_STATE; return true; },
+			[&writer, &packer] (const void *data, size_t size)
 			{
+				if (packer)
+					return !packer->write(data, size);
 				auto const [filerr, written] = write(*writer, data, size);
 				return !filerr;
 			},
@@ -288,12 +296,22 @@ save_error save_manager::write_file(util::core_file &file)
 				writer = std::move(proxy);
 				return !filerr && writer;
 			},
-			[&file, &writer] ()
+			[&file, &writer, &packer, &large] ()
 			{
+				if (large)
+				{
+					// the result is an ordinary zlib stream with an index after it
+					if (writer->finalize())
+						return false;
+					packer = std::make_unique<util::parallel_zlib_writer>(file, HEADER_SIZE, 1);
+					return true;
+				}
 				writer = util::zlib_write(file, 6, 16384);
 				return bool(writer);
 			});
-	return (STATERR_NONE != err) ? err : writer->finalize() ? STATERR_WRITE_ERROR : STATERR_NONE;
+	if (STATERR_NONE != err)
+		return err;
+	return (packer ? packer->finalize() : writer->finalize()) ? STATERR_WRITE_ERROR : STATERR_NONE;
 }
 
 
@@ -304,10 +322,14 @@ save_error save_manager::write_file(util::core_file &file)
 save_error save_manager::read_file(util::core_file &file)
 {
 	util::read_stream::ptr reader;
+	std::unique_ptr<util::parallel_zlib_reader> unpacker;
+	bool large = false;
 	return do_read(
-			[] (size_t total_size) { return true; },
-			[&reader] (void *data, size_t size)
+			[&large] (size_t total_size) { large = total_size >= LARGE_STATE; return true; },
+			[&reader, &unpacker] (void *data, size_t size)
 			{
+				if (unpacker)
+					return unpacker->read(data, size);
 				auto const [filerr, actual] = read(*reader, data, size);
 				return !filerr && (actual == size);
 			},
@@ -320,8 +342,13 @@ save_error save_manager::read_file(util::core_file &file)
 				reader = std::move(proxy);
 				return !filerr && reader;
 			},
-			[&file, &reader] ()
+			[&file, &reader, &unpacker, &large] ()
 			{
+				u64 length;
+				if (large && !file.length(length))
+					unpacker = util::parallel_zlib_reader::open(file, HEADER_SIZE, length);
+				if (unpacker)
+					return true;
 				reader = util::zlib_read(file, 16384);
 				return bool(reader);
 			});
