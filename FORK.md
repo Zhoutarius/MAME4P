@@ -12,6 +12,7 @@ This is Release 1.2. The program calls itself *MAME4P Release 1.2 (0.289-based)*
 
 - **IGS PGM3:** Knights of Valour 3 HD can be played at full speed on an M1, with sound, the intro film and save states. See *IGS PGM3*.
 - **Save states:** games with a lot of memory save and load much faster. See *Other features*.
+- **Speed:** showing the picture takes less time from the emulation, in full screen most of all. Ordinary games no longer use HDR, which didn't help them; vector games still do. See *Other features*.
 
 ## New in Release 1.1
 
@@ -392,12 +393,13 @@ On the M1 iMac, without a window:
 | Demo, 150 seconds with several fights | 218% on average, slowest second 144% |
 | Play in stage 1 | about 215% |
 
-In a window with sound, the game ran at 100%. In about 40 seconds, the sound broke off twice for a moment: when Start was pressed, and once in the film. The first two seconds after loading a state stutter, as the whole program is translated anew.
+In full screen with sound, on a 4.5K display, a demo fight reaches 157%. From a cold start at normal speed, the sound had 3 short breaks in 69 seconds of demo, menus and play, and about 5 while the intro film starts. The first two seconds after loading a state stutter, as the whole program is translated anew.
 
 - **Graphics.** All processor cores draw, each one tile after the other, and the game's program goes on in the meantime. Shaders are translated into operations on whole tiles, the part of a texture that a tile needs is read once, and a sprite's palette once per picture. One core needs 5 to 8 ns per pixel, with Apple's vector instructions. The pictures are those of the official code, to the last bit.
 - **Recompiler.** Translated addresses are kept until the game's Linux discards them, loads and stores take the short way in nearly all cases, and floating-point and media instructions no longer end a piece of code. Code at an address that another program had used before was translated up to 68,000 times per second in some moments; that is fixed.
 - **Waiting.** The game keeps asking Linux for the time until the next picture is due. Each of these questions now takes the 10 µs that a real processor needs for it.
 - **Film.** macOS decodes the intro. Official MAME needs Cisco's OpenH264 library for it, which has to be installed separately.
+- **Lists.** The drawing lists are read by the drawing threads as well, which have the same priority as the emulation.
 - **Card.** Data from the card is decrypted with tables and moved in words.
 
 ### Additional information:
@@ -603,7 +605,9 @@ Offroad Thunder:
 - **Loading a saved state during play is reliable**. The threads that draw 3D graphics kept drawing into the picture memory while a state was being loaded into it. MAME then took the file for damaged, gave up in the middle and went on with half of the old and half of the new state; in Psychic Force 2012, about one attempt in four crashed. Loading now waits for these threads, as saving always did. This concerns all games whose graphics are drawn in separate threads.
 - `-run_ahead 1` to `4` hides that many frames of a game's own input lag, at the cost of speed.
 - Vector monitor simulation with HDR: see `docs/vecbeammame`. [VecBeamMAME]
-- On HDR-capable screens, the M1 iMac's included, ordinary games are shown at normal brightness from the first frame. They started up to 1.85 times too bright and took about seven seconds to settle. Fixed for this fork. They gain nothing from HDR; `-bgfx_hdr 0` turns it off.
+- On HDR-capable screens, the M1 iMac's included, ordinary games are shown at normal brightness from the first frame. They started up to 1.85 times too bright and took about seven seconds to settle. Fixed for this fork. They gain nothing from HDR and don't use it any more since Release 1.2: it cost two more passes over the whole screen for each picture, which slowed down the emulation by a fifth on the M1. `-bgfx_hdr 1`, the default, means HDR for vector games only, 2 means all games, 0 none. Recording with `-bgfx_avi_name` works without HDR, too.
+- The picture takes less time from the emulation. MAME asked macOS with every picture to show or hide the mouse pointer, which made macOS set up the pointer's area in the window again; if the pointer was over the window, this could take milliseconds. And the processor no longer sorts the pixels for the graphics chip. This matters for games with little reserve, in full screen most of all.
+- New code is translated a bit faster on Apple silicon: jump labels have numbers instead of names, and the size of the cache lines is asked once.
 - The mouse aims in all lightgun games by default: `lightgun_device` is `mouse` instead of `keyboard`. The arrow keys still work, and other games don't get the mouse. MAME didn't hold on to the pointer in a window when a setting like this turned the mouse on; now it does. *P* pauses and lets go of it. In Teraburst, the right mouse button throws bombs.
 - Sound on the Mac keeps 30 ms in reserve, like MAME on Windows. There was no reserve, so every late picture interrupted the sound. `-audio_latency` changes it, in steps of 20 ms; 0 stands for the 30 ms.
 - Other programs hold up 3D games less. The graphics of many 3D boards are drawn by several threads. On the Mac, these had a lower priority than MAME's main thread, so when a browser or another program was busy, macOS could stop them for up to 100 ms, and the main thread had to wait: the picture jerked and the sound broke off. They have the same priority now. Next to a heavy extra load on the processor, the sound of a race in Hydro Thunder broke off once in 22 seconds, and 50 times in 25 seconds with the lower priority.

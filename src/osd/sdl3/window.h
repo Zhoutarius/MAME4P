@@ -53,6 +53,7 @@ public:
 	virtual void release_pointer() override;
 	virtual void show_pointer() override;
 	virtual void hide_pointer() override;
+	void refresh_cursor() { m_cursor_refresh = true; }
 
 	virtual osd_dim get_size() override;
 	virtual osd_dim get_size_pixels() override;
@@ -122,6 +123,7 @@ private:
 	// monitor info
 	bool                m_mouse_captured;
 	bool                m_mouse_hidden;
+	bool                m_cursor_refresh;       // the system may have changed the pointer's visibility
 
 	// info on currently active pointers - 64 pointers ought to be enough for anyone
 	uint64_t m_pointer_mask;

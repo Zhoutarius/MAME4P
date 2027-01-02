@@ -37,6 +37,7 @@
 #include "config.h"
 #include "render.h"
 #include "rendutil.h"
+#include "screen.h"
 #include "ui/uimain.h"
 
 // complete slider_state type (for core->description access)
@@ -319,6 +320,7 @@ public:
 	video_bgfx()
 		: osd_module(OSD_RENDERER_PROVIDER, "bgfx")
 		, m_bgfx_library_initialized(false)
+		, m_hdr_wanted(false)
 	{
 	}
 	~video_bgfx() { exit(); }
@@ -345,6 +347,7 @@ private:
 	static bool set_platform_data(bgfx::PlatformData &platform_data, osd_window const &window);
 
 	bool m_bgfx_library_initialized;
+	bool m_hdr_wanted; // by the option, and the system has a use for it
 };
 
 //============================================================
@@ -500,6 +503,14 @@ bool video_bgfx::init_bgfx_library(osd_window &window)
 	s_bgfx_hdr_active = false;
 	s_bgfx_edr_active = false;
 
+	// Only the simulation of vector monitors makes use of HDR. It costs two more passes over the whole window with twice the
+	// memory for each pixel, which slows down a processor that shares its memory with the GPU: on an M1 with a 4.5K display,
+	// the emulation of Knights of Valour 3 HD lost a fifth of its speed. So other systems get it only if the option says 2.
+	m_hdr_wanted = m_options->bgfx_hdr_all();
+	if (m_options->bgfx_hdr())
+		for (screen_device const &screen : screen_device_enumerator(window.machine().root_device()))
+			m_hdr_wanted |= screen.screen_type() == SCREEN_TYPE_VECTOR;
+
 	bgfx::Init init;
 	init.type = bgfx::RendererType::Count;
 	init.vendorId = BGFX_PCI_ID_NONE;
@@ -558,7 +569,7 @@ bool video_bgfx::init_bgfx_library(osd_window &window)
 	const bool d3d_hdr_backend = backend == "auto"
 		|| init.type == bgfx::RendererType::Direct3D11
 		|| init.type == bgfx::RendererType::Direct3D12;
-	initial_hdr = m_options->bgfx_hdr() && d3d_hdr_backend && detect_windows_hdr_active(init.platformData.nwh);
+	initial_hdr = m_hdr_wanted && d3d_hdr_backend && detect_windows_hdr_active(init.platformData.nwh);
 	if (initial_hdr)
 	{
 		init.resolution.reset |= BGFX_RESET_HDR10;
@@ -584,7 +595,7 @@ bool video_bgfx::init_bgfx_library(osd_window &window)
 
 	// Enable HDR only after the real renderer/output capability is known. This makes HDR-on-by-default
 	// safe for SDR monitors and unsupported backends: they keep the already-created SDR swapchain.
-	const bool hdr_requested = m_options->bgfx_hdr();
+	const bool hdr_requested = m_hdr_wanted;
 	s_bgfx_hdr_active = hdr_requested && ((bgfx::getCaps()->supported & BGFX_CAPS_HDR10) != 0);
 	if (hdr_requested && !s_bgfx_hdr_active)
 		osd_printf_warning("BGFX: HDR/EDR requested but unavailable; using the SDR swapchain\n");
@@ -627,7 +638,7 @@ bool video_bgfx::init_bgfx_library(osd_window &window)
 	//
 	// An unqualified "= HDR10" on the Vulkan path is therefore a claim nothing can contradict, and
 	// the encode stages downstream act on it regardless. Mark it as a request, not a measurement.
-	if (m_options->bgfx_hdr())
+	if (m_hdr_wanted)
 	{
 		const char *const renderer_name = bgfx::getRendererName(renderer_type);
 		if (s_bgfx_edr_active)
@@ -1118,7 +1129,7 @@ void video_bgfx::resolve_hdr_display_peak(void *nwh)
 		osd_printf_verbose("BGFX: Windows SDR reference white query unavailable; using %0.0f nits\n",
 			m_effective_paper_white_nits);
 #endif
-	if (!m_options->bgfx_hdr())
+	if (!m_hdr_wanted)
 		return;
 
 	// Only meaningful when an HDR present path actually engaged. If the HDR request fell back to SDR
@@ -2321,10 +2332,9 @@ void renderer_bgfx::render_avi_quad()
 	const auto h = uint16_t(s_height[0]);
 	bgfx_view_profile::name(view, "avi_quad");
 
-	if (hdr_composite())
 	{
-		// HDR chain: the present pass already encoded the finished frame into m_avi_target
-		// (draw() redirects present_fb there while recording), so this view is the display
+		// The finished frame is in m_avi_target already: the HDR chain's present pass puts it there (draw() redirects
+		// present_fb while recording), and without HDR, setup_ortho_view() makes everything go there. So this view is the display
 		// copy avi target -> window backbuffer. update_recording()'s blit is keyed to this
 		// same view, which sorts after the present view, so it reads the fresh frame.
 		// The view rect is the window here, not m_avi_bitmap, because this branch draws to the
@@ -2341,14 +2351,6 @@ void renderer_bgfx::render_avi_quad()
 		float proj[16];
 		bx::mtxOrtho(proj, 0.0f, float(w), float(h), 0.0f, 0.0f, 100.0f, 0.0f, bgfx::getCaps()->homogeneousDepth);
 		bgfx::setViewTransform(view, nullptr, proj);
-	}
-	else
-	{
-		m_avi_view->set_index(s_current_view);
-		m_avi_view->setup();
-
-		bgfx::setViewRect(s_current_view, 0, 0, m_avi_bitmap.width(), m_avi_bitmap.height());
-		bgfx::setViewClear(s_current_view, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
 	}
 
 	bgfx::TransientVertexBuffer buffer;
@@ -5582,6 +5584,17 @@ int renderer_bgfx::draw(int update)
 		bgfx::setViewMode(clear_view, bgfx::ViewMode::Sequential);
 		bgfx::touch(clear_view);
 
+		if (!s_bgfx_hdr_active && m_avi_writer && m_avi_writer->recording() && m_avi_target)
+		{
+			// the capture target takes the place of the backbuffer, see setup_ortho_view()
+			const uint16_t avi_clear_view = uint16_t(s_current_view++);
+			bgfx_view_profile::name(avi_clear_view, "avi_clear");
+			bgfx::setViewFrameBuffer(avi_clear_view, m_avi_target->target());
+			bgfx::setViewRect(avi_clear_view, 0, 0, cw, ch);
+			bgfx::setViewClear(avi_clear_view, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x000000ff, 1.0f, 0);
+			bgfx::setViewMode(avi_clear_view, bgfx::ViewMode::Sequential);
+			bgfx::touch(avi_clear_view);
+		}
 	}
 
 	// Release the vector FBOs while a chain without the analytic-engine opt-in is active: the
@@ -9412,8 +9425,10 @@ void renderer_bgfx::setup_ortho_view()
 		return;
 	}
 
-	// SDR / non-HDR chain: single late view on the default backbuffer (stock behaviour).
-	m_ortho_view->set_backbuffer(m_framebuffer);
+	// SDR / non-HDR chain: single late view on the default backbuffer (stock behaviour), or on the capture
+	// target while recording, which render_avi_quad() shows in the window afterwards.
+	bool const avi_recording = window().index() == 0 && m_avi_writer && m_avi_writer->recording() && m_avi_target;
+	m_ortho_view->set_backbuffer(avi_recording ? m_avi_target : m_framebuffer);
 	if (m_ortho_view->get_index() == UINT_MAX)
 	{
 		bgfx_view_profile::name(s_current_view, "ui_artwork");

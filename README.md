@@ -19,6 +19,12 @@ Regular MAME 0.289 is on the left, MAME4P on the right. Both ran on the same M1 
 
 Regular MAME stops at a black screen before either game loads. In MAME4P, both can be played at full speed with sound.
 
+### Knights of Valour 3 HD
+
+![Knights of Valour 3 HD](docs/showcase/knights-of-valour-3-hd.jpg)
+
+Regular MAME 0.289 only shows a black screen. In MAME4P, the game can be played at full speed on an M1, with sound, the intro film and save states. It's based on the new driver that official MAME got after 0.289.
+
 ### Battle Tryst
 
 ![Battle Tryst](docs/showcase/battle-tryst.jpg)

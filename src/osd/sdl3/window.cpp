@@ -284,6 +284,7 @@ void sdl_window_info::update_cursor_state()
 	if (!(machine().debug_flags & DEBUG_FLAG_OSD_ENABLED))
 	{
 		bool should_hide_mouse = downcast<sdl_osd_interface&>(machine().osd()).should_hide_mouse();
+		bool const was_hidden = m_mouse_hidden, was_captured = m_mouse_captured;
 
 		if (!fullscreen() && !should_hide_mouse)
 		{
@@ -296,7 +297,13 @@ void sdl_window_info::update_cursor_state()
 			capture_pointer();
 		}
 
-		SDL_SetCursor(nullptr); // Force an update in case the underlying driver has changed visibility
+		// Force an update in case the underlying driver has changed visibility. Not with every picture: on the Mac, each
+		// call makes the system set up the window's tracking of the pointer again, which takes up to several milliseconds.
+		if (m_cursor_refresh || (was_hidden != m_mouse_hidden) || (was_captured != m_mouse_captured))
+		{
+			m_cursor_refresh = false;
+			SDL_SetCursor(nullptr);
+		}
 	}
 #endif
 }
@@ -1366,6 +1373,7 @@ sdl_window_info::sdl_window_info(
 	, m_rendered_event(0, 1)
 	, m_mouse_captured(false)
 	, m_mouse_hidden(false)
+	, m_cursor_refresh(true)
 	, m_pointer_mask(0)
 	, m_next_pointer(0)
 	, m_mouse_inside(false)

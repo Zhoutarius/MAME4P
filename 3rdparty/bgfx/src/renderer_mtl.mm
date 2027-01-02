@@ -3130,6 +3130,20 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 
 			m_ptr.replaceRegion(region, _mip, slice, data, srcpitch, srcpitch * _rect.m_height);
 		}
+		else if (!bimg::isCompressed(bimg::TextureFormat::Enum(m_textureFormat) )
+			 &&  1 == _depth
+			 &&  m_type != Texture3D
+			 &&  !bimg::isDepth(bimg::TextureFormat::Enum(m_textureFormat) ) )
+		{
+			// Hand over the rows as they are, in a buffer. Putting them into another texture first makes the processor
+			// sort them into the order that the GPU wants, which takes more than a millisecond for 1280x720 pixels.
+			BlitCommandEncoder bce = s_renderMtl->getBlitCommandEncoder();
+			const uint32_t size = srcpitch * (_rect.m_height - 1) + rectpitch;
+			Buffer buffer = s_renderMtl->m_device.newBufferWithBytes(data, size, 0);
+			bce.copyFromBuffer(buffer, 0, srcpitch, srcpitch * _rect.m_height, MTLSizeMake(_rect.m_width, _rect.m_height, 1),
+								m_ptr, slice, _mip, MTLOriginMake(_rect.m_x, _rect.m_y, zz) );
+			release(buffer);
+		}
 		else
 		{
 			BlitCommandEncoder bce = s_renderMtl->getBlitCommandEncoder();
@@ -3406,6 +3420,14 @@ BX_STATIC_ASSERT(BX_COUNTOF(s_accessNames) == Access::Count, "Invalid s_accessNa
 				BX_TRACE("Metal: EDR swapchain enabled (RGBA16Float, extendedLinearSRGB, wantsEDR=YES).");
 				edrConfigured = true;
 			}
+		}
+		if (!edrConfigured)
+		{
+			// MAME4P: say what the colors are, as the EDR layer above does. Without that, they take on the
+			// stronger primaries of the display.
+			CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+			m_metalLayer.colorspace = colorSpace;
+			CGColorSpaceRelease(colorSpace);
 		}
 		if (!edrConfigured)
 #endif // BX_PLATFORM_OSX

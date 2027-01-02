@@ -18,12 +18,12 @@ public:
 	tile_renderer(mali200_device &device);
 	~tile_renderer();
 
-	bool prepare(); // reads the registers and lists of a job; false if something in them isn't known here
-	void start(); // starts drawing
+	void start(); // takes over a job; the threads read its lists and draw it
+	void prepare_only(); // for comparisons: reads the lists
 	bool finish(); // waits for the threads; false if the functional model has to draw the job
 	u64 fragments() const; // how many the last job had
 	void forget() { finish(); m_failed = false; } // for loaded states, whose jobs are complete
-	void mappings_changed() { ++m_mapping; }
+	void mappings_changed() { ++m_new_mapping; }
 	char const *unknown() const { return m_unknown; } // what made the last job one for the functional model
 
 	std::vector<u8> read_target(); // for comparisons: the pixels of the job's surfaces
@@ -321,6 +321,9 @@ private:
 	static float evaluate(opcode code, float a, float b, float c, float scale);
 
 	void thread_main(u32 number);
+	void copy_registers();
+	void prepare();
+	bool prepare_job();
 	void draw_tiles(worker &w);
 	bool draw(worker &w, primitive const &prim);
 	void execute(worker &w, program const &shader, int count);
@@ -342,7 +345,7 @@ private:
 	std::vector<std::unique_ptr<worker> > m_workers; // the first is for the emulation's thread, when it has to wait
 	std::vector<std::thread> m_threads;
 	std::mutex m_mutex;
-	std::condition_variable m_wake, m_done;
+	std::condition_variable m_wake, m_prepared, m_done;
 	u32 m_job; // these three are protected by the mutex
 	u32 m_busy;
 	bool m_quit;
@@ -364,6 +367,9 @@ private:
 	std::atomic<bool> m_failed;
 	char const *m_unknown;
 	bool m_running;
+	u32 m_new_mapping; // for the next job
+	std::atomic<bool> m_claimed; // somebody reads the lists
+	bool m_ready; // they are complete; protected by the mutex
 };
 
 
@@ -382,13 +388,23 @@ mali200_device::tile_renderer::tile_renderer(mali200_device &device)
 	, m_failed(false)
 	, m_unknown(nullptr)
 	, m_running(false)
+	, m_new_mapping(0)
+	, m_claimed(true)
+	, m_ready(true)
 {
 	// One thread for each core: MAME's work queues stop at four.
 	u32 const threads = std::clamp(std::thread::hardware_concurrency(), 1U, 16U);
 	for (u32 i = 0; i < threads; ++i)
 		m_workers.emplace_back(std::make_unique<worker>(*this));
+#if defined(__APPLE__)
+	// The emulation waits for these threads. With the usual lower class, macOS lets other programs go first.
+	qos_class_t const qos = qos_class_self();
+	for (u32 i = 1; i < threads; ++i)
+		m_threads.emplace_back([this, i, qos] { pthread_set_qos_class_self_np(qos, 0); thread_main(i); });
+#else
 	for (u32 i = 1; i < threads; ++i)
 		m_threads.emplace_back([this, i] { thread_main(i); });
+#endif
 }
 
 mali200_device::tile_renderer::~tile_renderer()
@@ -2677,6 +2693,7 @@ void mali200_device::tile_renderer::thread_main(u32 number)
 			return;
 		seen = m_job;
 		lock.unlock();
+		prepare();
 		draw_tiles(*m_workers[number]);
 		lock.lock();
 		if (!--m_busy)
@@ -2684,15 +2701,30 @@ void mali200_device::tile_renderer::thread_main(u32 number)
 	}
 }
 
-bool mali200_device::tile_renderer::prepare()
+// The first thread to get here reads the lists, the others wait for it.
+void mali200_device::tile_renderer::prepare()
 {
-	finish();
-	std::copy_n(m_device.m_pp, std::size(m_pp), m_pp);
-	std::copy_n(m_device.m_mmu, std::size(m_mmu), m_mmu);
+	if (!m_claimed.exchange(true))
+	{
+		m_failed = !prepare_job();
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			m_ready = true;
+		}
+		m_prepared.notify_all();
+	}
+	else
+	{
+		std::unique_lock<std::mutex> lock(m_mutex);
+		m_prepared.wait(lock, [this] { return m_ready; });
+	}
+}
+
+bool mali200_device::tile_renderer::prepare_job()
+{
 	m_memory.begin(m_mapping);
 	if (m_textures.size() > 4096)
 		m_textures.clear();
-	m_failed = true;
 	m_unknown = nullptr;
 	if (std::endian::native != std::endian::little)
 		return false;
@@ -2703,17 +2735,34 @@ bool mali200_device::tile_renderer::prepare()
 		if ((wb[0] & 3) && (wb[3] || wb[7] || (format > 8 && format < 13) || (wb[4] & 3) == 3))
 			return unknown("writeback");
 	}
-	m_failed = !read_lists();
-	return !m_failed;
+	return read_lists();
+}
+
+// the emulation goes on and may change these
+void mali200_device::tile_renderer::copy_registers()
+{
+	finish();
+	std::copy_n(m_device.m_pp, std::size(m_pp), m_pp);
+	std::copy_n(m_device.m_mmu, std::size(m_mmu), m_mmu);
+	m_mapping = m_new_mapping;
+}
+
+void mali200_device::tile_renderer::prepare_only()
+{
+	copy_registers();
+	m_failed = !prepare_job();
 }
 
 void mali200_device::tile_renderer::start()
 {
+	copy_registers();
 	m_next_tile = 0;
 	m_running = true;
 	m_workers[0]->fragments = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ready = false;
+		m_claimed = false;
 		++m_job;
 		m_busy = m_threads.size();
 	}
@@ -2724,6 +2773,7 @@ bool mali200_device::tile_renderer::finish()
 {
 	if (m_running)
 	{
+		prepare();
 		draw_tiles(*m_workers[0]);
 		std::unique_lock<std::mutex> lock(m_mutex);
 		m_done.wait(lock, [this] { return !m_busy; });

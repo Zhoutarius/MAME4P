@@ -132,6 +132,7 @@ TODO:
 #include <string>
 #include <sstream>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -538,6 +539,7 @@ private:
 
 	void op_handle(a64::Assembler &a, const uml::instruction &inst);
 	void op_hash(a64::Assembler &a, const uml::instruction &inst);
+	asmjit::Label code_label(a64::Assembler &a, u32 number);
 	void op_label(a64::Assembler &a, const uml::instruction &inst);
 	void op_comment(a64::Assembler &a, const uml::instruction &inst);
 	void op_mapvar(a64::Assembler &a, const uml::instruction &inst);
@@ -672,6 +674,7 @@ private:
 
 	drc_hash_table m_hash;
 	drc_map_variables m_map;
+	std::unordered_map<u32, asmjit::Label> m_code_labels; // of the current block
 	FILE *m_log_asmjit;
 	handle_ref_vector m_block_handles;
 	carry_state m_carry_state;
@@ -1748,6 +1751,15 @@ int drcbe_arm64::execute(code_handle &entry)
 	return (*m_entry)(entry.codeptr());
 }
 
+// the label for a number in the current block; names are only for the log, and take a good part of the time
+asmjit::Label drcbe_arm64::code_label(a64::Assembler &a, u32 number)
+{
+	auto const [entry, added] = m_code_labels.try_emplace(number);
+	if (added)
+		entry->second = m_log_asmjit ? a.new_named_label(util::string_format("PC$%x", number).c_str()) : a.new_label();
+	return entry->second;
+}
+
 void drcbe_arm64::generate(drcuml_block &block, const instruction *instlist, uint32_t numinst)
 {
 	// do this here because device.debug() isn't initialised at construction time
@@ -1762,11 +1774,13 @@ void drcbe_arm64::generate(drcuml_block &block, const instruction *instlist, uin
 	m_hash.block_begin(block, instlist, numinst);
 	m_map.block_begin(block);
 	m_block_handles.clear();
+	m_code_labels.clear();
 	m_carry_state = carry_state::POISON;
 	m_invariant_block = block.invariant();
 
 	// compute the base by aligning the cache top to a cache line
-	auto [err, linesize] = osd_get_cache_line_size();
+	static auto const s_line_size = osd_get_cache_line_size(); // a system call
+	auto const &[err, linesize] = s_line_size;
 	uintptr_t linemask = 63;
 	if (err)
 	{
@@ -1940,12 +1954,7 @@ void drcbe_arm64::op_label(a64::Assembler &a, const uml::instruction &inst)
 
 	m_carry_state = carry_state::POISON;
 
-	std::string labelName = util::string_format("PC$%x", inst.param(0).label());
-	Label label = a.label_by_name(labelName.c_str());
-	if (!label.is_valid())
-		label = a.new_named_label(labelName.c_str());
-
-	a.bind(label);
+	a.bind(code_label(a, inst.param(0).label()));
 }
 
 void drcbe_arm64::op_comment(a64::Assembler &a, const uml::instruction &inst)
@@ -2168,10 +2177,7 @@ void drcbe_arm64::op_jmp(a64::Assembler &a, const uml::instruction &inst)
 	const parameter &labelp = inst.param(0);
 	assert(labelp.is_code_label());
 
-	std::string labelName = util::string_format("PC$%x", labelp.label());
-	Label jmptarget = a.label_by_name(labelName.c_str());
-	if (!jmptarget.is_valid())
-		jmptarget = a.new_named_label(labelName.c_str());
+	Label const jmptarget = code_label(a, labelp.label());
 
 	if (inst.condition() == uml::COND_ALWAYS)
 	{

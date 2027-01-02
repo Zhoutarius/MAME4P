@@ -26,6 +26,9 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 #define LOG_REGS (1U << 1)
 #define LOG_JOBS (1U << 2)
@@ -527,9 +530,9 @@ TIMER_CALLBACK_MEMBER(mali200_device::pp_run)
 	{
 	case 0:
 		m_pp_start = machine().time();
-		if (m_tiles->prepare())
-		{
 #if MALI_COMPARE
+		{
+			m_tiles->prepare_only(); // where the surfaces are
 			std::vector<u8> const before = m_tiles->read_target();
 			m_tiles->start();
 			if (m_tiles->finish())
@@ -547,13 +550,12 @@ TIMER_CALLBACK_MEMBER(mali200_device::pp_run)
 				}
 				osd_printf_info("COMPARE job %u reference %d: %u of %u bytes differ, by up to %u\n", m_pp_jobs, reference, different, u32(mine.size()), largest);
 			}
-#else
-			m_tiles->start();
-#endif
-			m_pp_timer->adjust(clocks_to_attotime(std::min(m_pp_clocks[0], m_pp_clocks[1])), 1);
-			break;
 		}
-		[[fallthrough]];
+#else
+		m_tiles->start();
+#endif
+		m_pp_timer->adjust(clocks_to_attotime(std::min(m_pp_clocks[0], m_pp_clocks[1])), 1);
+		break;
 
 	case 1:
 	{

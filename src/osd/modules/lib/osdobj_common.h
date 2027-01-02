@@ -184,6 +184,7 @@ public:
 	int bgfx_vec_supersample() const { return int_value(OSDOPTION_BGFX_VEC_SUPERSAMPLE); }
 	const char *bgfx_vec_line_shader() const { return value(OSDOPTION_BGFX_VEC_LINE_SHADER); }
 	bool bgfx_hdr() const { return int_value(OSDOPTION_BGFX_HDR) != 0; }
+	bool bgfx_hdr_all() const { return int_value(OSDOPTION_BGFX_HDR) > 1; }
 	int bgfx_hdr_paper_white() const { return int_value(OSDOPTION_BGFX_HDR_PAPER_WHITE); }
 	const char *bgfx_hdr_display_peak() const { return value(OSDOPTION_BGFX_HDR_DISPLAY_PEAK); }
 	bool bgfx_macos_force_composited() const { return bool_value(OSDOPTION_BGFX_MACOS_FORCE_COMPOSITED); }

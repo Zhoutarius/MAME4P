@@ -804,6 +804,7 @@ void sdl_osd_interface::process_window_event(SDL_Event const &event)
 
 	case SDL_EVENT_WINDOW_FOCUS_GAINED:
 		m_focus_window = window;
+		window->refresh_cursor();
 		window->target()->push_window_focus_event();
 		break;
 

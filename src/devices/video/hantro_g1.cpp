@@ -568,17 +568,19 @@ bool hantro_g1_device::post_process(u8 const *const *planes, u32 width, u32 heig
 	{
 		std::vector<int> luma(out_width), cb(out_width), cr(out_width);
 		std::vector<u32> row(out_width);
+		std::vector<u16> halves(out_width);
 		for (u32 y = 0; y < out_height; ++y)
 		{
 			if (planes)
 			{
 				u8 const *const from[3] = { planes[0] + y * strides[0], planes[1] + (y / 2) * strides[1], planes[2] + (y / 2) * strides[2] };
 				for (u32 x = 0; x < out_width; ++x)
-				{
 					luma[x] = from[0][x];
-					cb[x] = from[1][x / 2] - 128;
-					cr[x] = from[2][x / 2] - 128;
-				}
+				// the width is a multiple of 16
+				for (u32 x = 0; x < out_width / 2; ++x)
+					cb[x * 2] = cb[x * 2 + 1] = from[1][x] - 128;
+				for (u32 x = 0; x < out_width / 2; ++x)
+					cr[x * 2] = cr[x * 2 + 1] = from[2][x] - 128;
 			}
 			else
 			{
@@ -603,20 +605,29 @@ bool hantro_g1_device::post_process(u8 const *const *planes, u32 width, u32 heig
 			if (bytes == 4)
 			{
 				u32 const other = (outswap & 4) >> 2;
-				for (u32 x = 0; x < out_width; ++x)
-				{
-					u32 const pixel = (outswap & 3) ? swapendian_int32(row[x]) : row[x];
-					std::memcpy(to + (x ^ other) * 4, &pixel, 4);
-				}
+				if (outswap & 3)
+					for (u32 x = 0; x < out_width; ++x)
+						row[x] = swapendian_int32(row[x]);
+				if (!other)
+					std::memcpy(to, row.data(), out_width * 4);
+				else
+					for (u32 x = 0; x < out_width; ++x)
+						std::memcpy(to + (x ^ other) * 4, &row[x], 4);
 			}
 			else
 			{
 				u32 const other = (outswap & 6) >> 1;
-				for (u32 x = 0; x < out_width; ++x)
-				{
-					u16 const half = row[x] >> 16, pixel = (outswap & 1) ? swapendian_int16(half) : half;
-					std::memcpy(to + (x ^ other) * 2, &pixel, 2);
-				}
+				if (outswap & 1)
+					for (u32 x = 0; x < out_width; ++x)
+						halves[x] = swapendian_int16(u16(row[x] >> 16));
+				else
+					for (u32 x = 0; x < out_width; ++x)
+						halves[x] = row[x] >> 16;
+				if (!other)
+					std::memcpy(to, halves.data(), out_width * 2);
+				else
+					for (u32 x = 0; x < out_width; ++x)
+						std::memcpy(to + (x ^ other) * 2, &halves[x], 2);
 			}
 		}
 		LOGJOBS("PP %ux%u RGB%u output=%08x\n", out_width, out_height, bytes * 8, m_regs[66]);
